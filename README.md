@@ -13,6 +13,7 @@
 </div>
 
 ---
+<img width="3840" height="2112" alt="2026-12-07_00-20-41" src="https://github.com/user-attachments/assets/723b9f36-af3e-4667-81fa-bbc685bb4765" />
 
 ## 1. Design Philosophy & Lightplate Pipeline
 
