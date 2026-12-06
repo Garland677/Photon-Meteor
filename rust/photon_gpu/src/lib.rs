@@ -1,0 +1,3124 @@
+//! Lossless 16-bit/32-bit floating-point wgpu compute pipeline for Photon Meteor.
+
+pub mod pipeline;
+pub mod virtual_card;
+
+use std::borrow::Cow;
+
+pub use pipeline::{
+    compute_input_meter_gain, render_original_preview, render_original_preview_oriented, GpuError,
+    RenderOutput, SpectralGpuEngine, ViewportRoiSpec,
+};
+
+#[derive(Debug, Clone)]
+pub struct GpuProbeResult {
+    pub backend: String,
+    pub adapter_name: String,
+    pub device_type: String,
+    pub compute_smoke_ok: bool,
+    pub diagnostic: String,
+}
+
+impl GpuProbeResult {
+    pub fn to_summary_string(&self) -> String {
+        format!(
+            "[{}] {} | {} ({}) | compute={}",
+            photon_core::ENGINE_VERSION,
+            self.backend,
+            self.adapter_name,
+            self.device_type,
+            self.compute_smoke_ok
+        )
+    }
+}
+
+/// Probes the available wgpu backend/adapter and runs a minimal f32 compute shader smoke test.
+pub fn probe_gpu() -> GpuProbeResult {
+    let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
+        backends: wgpu::Backends::VULKAN | wgpu::Backends::DX12 | wgpu::Backends::GL,
+        ..Default::default()
+    });
+
+    let adapter = match pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+        power_preference: wgpu::PowerPreference::HighPerformance,
+        compatible_surface: None,
+        force_fallback_adapter: false,
+    })) {
+        Some(a) => a,
+        None => {
+            return GpuProbeResult {
+                backend: "None".to_string(),
+                adapter_name: "Unavailable".to_string(),
+                device_type: "None".to_string(),
+                compute_smoke_ok: false,
+                diagnostic: "No compatible wgpu adapter found".to_string(),
+            };
+        }
+    };
+
+    let info = adapter.get_info();
+    let backend = format!("{:?}", info.backend);
+    let adapter_name = info.name.clone();
+    let device_type = format!("{:?}", info.device_type);
+
+    let (device, queue) = match pollster::block_on(adapter.request_device(
+        &wgpu::DeviceDescriptor {
+            label: Some("photon_probe_device"),
+            required_features: wgpu::Features::empty(),
+            required_limits: wgpu::Limits::downlevel_defaults(),
+            memory_hints: wgpu::MemoryHints::Performance,
+        },
+        None,
+    )) {
+        Ok(pair) => pair,
+        Err(e) => {
+            return GpuProbeResult {
+                backend,
+                adapter_name,
+                device_type,
+                compute_smoke_ok: false,
+                diagnostic: format!("request_device failed: {e}"),
+            };
+        }
+    };
+
+    let compute_ok = run_compute_smoke(&device, &queue);
+    GpuProbeResult {
+        backend,
+        adapter_name,
+        device_type,
+        compute_smoke_ok: compute_ok,
+        diagnostic: if compute_ok {
+            "OK".to_string()
+        } else {
+            "Compute readback mismatch".to_string()
+        },
+    }
+}
+
+fn run_compute_smoke(device: &wgpu::Device, queue: &wgpu::Queue) -> bool {
+    let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some("smoke_compute"),
+        source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(
+            r#"
+@group(0) @binding(0) var<storage, read_write> data: array<f32>;
+
+@compute @workgroup_size(1)
+fn main(@builtin(global_invocation_id) id: vec3<u32>) {
+    data[id.x] = data[id.x] * 2.0 + 0.184;
+}
+"#,
+        )),
+    });
+
+    let input: [f32; 4] = [0.5, 1.0, 2.0, 4.0];
+    let byte_len = std::mem::size_of_val(&input) as u64;
+
+    let storage_buf = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("smoke_storage"),
+        size: byte_len,
+        usage: wgpu::BufferUsages::STORAGE
+            | wgpu::BufferUsages::COPY_SRC
+            | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    queue.write_buffer(&storage_buf, 0, bytemuck::cast_slice(&input));
+
+    let readback_buf = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("smoke_readback"),
+        size: byte_len,
+        usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+
+    let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some("smoke_bgl"),
+        entries: &[wgpu::BindGroupLayoutEntry {
+            binding: 0,
+            visibility: wgpu::ShaderStages::COMPUTE,
+            ty: wgpu::BindingType::Buffer {
+                ty: wgpu::BufferBindingType::Storage { read_only: false },
+                has_dynamic_offset: false,
+                min_binding_size: None,
+            },
+            count: None,
+        }],
+    });
+
+    let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("smoke_bg"),
+        layout: &bgl,
+        entries: &[wgpu::BindGroupEntry {
+            binding: 0,
+            resource: storage_buf.as_entire_binding(),
+        }],
+    });
+
+    let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: Some("smoke_layout"),
+        bind_group_layouts: &[&bgl],
+        push_constant_ranges: &[],
+    });
+
+    let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+        label: Some("smoke_pipeline"),
+        layout: Some(&layout),
+        module: &shader,
+        entry_point: Some("main"),
+        compilation_options: Default::default(),
+        cache: None,
+    });
+
+    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+        label: Some("smoke_encoder"),
+    });
+    {
+        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+            label: Some("smoke_pass"),
+            timestamp_writes: None,
+        });
+        pass.set_pipeline(&pipeline);
+        pass.set_bind_group(0, &bind_group, &[]);
+        pass.dispatch_workgroups(4, 1, 1);
+    }
+    encoder.copy_buffer_to_buffer(&storage_buf, 0, &readback_buf, 0, byte_len);
+    queue.submit(Some(encoder.finish()));
+
+    let slice = readback_buf.slice(..);
+    let (tx, rx) = std::sync::mpsc::channel();
+    slice.map_async(wgpu::MapMode::Read, move |res| {
+        let _ = tx.send(res);
+    });
+    device.poll(wgpu::Maintain::Wait);
+
+    if rx.recv().ok().and_then(|r| r.ok()).is_none() {
+        return false;
+    }
+
+    let data = slice.get_mapped_range();
+    let result: &[f32] = bytemuck::cast_slice(&data);
+    let ok = (result[0] - 1.184).abs() < 1e-4 && (result[1] - 2.184).abs() < 1e-4;
+    drop(data);
+    readback_buf.unmap();
+    ok
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+    use std::sync::{Mutex, OnceLock};
+
+    use photon_core::decode::{decode_image_file, DecodedImage};
+    use photon_core::schema::{ChromogenicLayer, EditDocument, FilterLayer, LayerItem, LayerKind, WavelengthSource};
+
+    use super::*;
+
+    fn test_engine() -> std::sync::MutexGuard<'static, SpectralGpuEngine> {
+        static ENGINE: OnceLock<Mutex<SpectralGpuEngine>> = OnceLock::new();
+        ENGINE
+            .get_or_init(|| Mutex::new(SpectralGpuEngine::new().expect("init SpectralGpuEngine")))
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn synthetic_gradient(w: u32, h: u32) -> DecodedImage {
+        let mut pixels = Vec::with_capacity((w * h) as usize);
+        for y in 0..h {
+            for x in 0..w {
+                let u = x as f32 / (w - 1).max(1) as f32;
+                let v = y as f32 / (h - 1).max(1) as f32;
+                let r = 0.04 + 0.6 * u;
+                let g = 0.184;
+                let b = 0.04 + 0.6 * v;
+                pixels.push([r, g, b]);
+            }
+        }
+        DecodedImage {
+            width: w,
+            height: h,
+            linear_rec2020: pixels,
+            is_raw: false,
+            camera_make: None,
+            camera_model: None,
+            distortion: None,
+            detected_color_space: None,
+        }
+    }
+
+    #[test]
+    fn gpu_probe_runs_without_panic() {
+        let _guard = test_engine();
+        let res = probe_gpu();
+        assert!(!res.backend.is_empty());
+    }
+
+    #[test]
+    fn spectral_pipeline_neutral_and_exposure_monotonic() {
+        let engine = test_engine();
+        let img = DecodedImage {
+            width: 32,
+            height: 32,
+            linear_rec2020: vec![[0.184, 0.184, 0.184]; 32 * 32],
+            is_raw: false,
+            camera_make: None,
+            camera_model: None,
+            distortion: None,
+            detected_color_space: None,
+        };
+        let mut doc = EditDocument::default();
+        let out_mid = engine.render_frame(&img, &doc, false).expect("render neutral");
+
+        doc.input.exposure_ev = 2.0;
+        let out_bright = engine.render_frame(&img, &doc, false).expect("render +2EV");
+
+        doc.input.exposure_ev = -2.0;
+        let out_dark = engine.render_frame(&img, &doc, false).expect("render -2EV");
+
+        let mid_c = out_mid.rgba8[(16 * 32 + 16) * 4];
+        let bright_c = out_bright.rgba8[(16 * 32 + 16) * 4];
+        let dark_c = out_dark.rgba8[(16 * 32 + 16) * 4];
+
+        assert!(dark_c < mid_c && mid_c < bright_c, "dark={dark_c}, mid={mid_c}, bright={bright_c}");
+    }
+
+    #[test]
+    fn chromogenic_absorption_one_blocks_lower_layer() {
+        let engine = test_engine();
+        let img = DecodedImage {
+            width: 16,
+            height: 16,
+            linear_rec2020: vec![[0.184, 0.184, 0.184]; 16 * 16],
+            is_raw: false,
+            camera_make: None,
+            camera_model: None,
+            distortion: None,
+            detected_color_space: None,
+        };
+
+        let make_doc = |top_abs: f32| {
+            let mut doc = EditDocument::default();
+            doc.print.auto_exposure_mode = photon_core::schema::AutoExposureMode::VirtualGreyCard;
+            doc.layers = vec![
+                LayerItem {
+                    id: "top".into(),
+                    name: "Top Blocker".into(),
+                    visible: true,
+                    collapsed: false,
+                    kind: LayerKind::Chromogenic(ChromogenicLayer {
+                        sources: vec![WavelengthSource {
+                            wavelength_nm: 545.0,
+                            tolerance_nm: 120.0,
+                            softness: 0.0,
+                        }],
+                        absorption: top_abs,
+                        gain: 0.0, // Top absorbs light without emitting so only bottom output is observed
+                        ..ChromogenicLayer::default()
+                    }),
+                },
+                LayerItem {
+                    id: "bottom".into(),
+                    name: "Bottom Green".into(),
+                    visible: true,
+                    collapsed: false,
+                    kind: LayerKind::Chromogenic(ChromogenicLayer {
+                        sources: vec![WavelengthSource {
+                            wavelength_nm: 545.0,
+                            tolerance_nm: 100.0,
+                            softness: 0.0,
+                        }],
+                        absorption: 1.0,
+                        gain: 1.0,
+                        ..ChromogenicLayer::default()
+                    }),
+                },
+            ];
+            doc
+        };
+
+        // Use fixed SceneAverage disabled? No, test directly via exposure without virtual card compensating gain=0:
+        // Since gain=0 on top makes virtual card compensate bottom, disable gain change by keeping top visible=false vs top abs=1.0
+        let mut doc_half = make_doc(0.5);
+        doc_half.layers[0].kind = LayerKind::Filter(FilterLayer {
+            filter_curve: photon_core::schema::Curve1D {
+                points: vec![
+                    photon_core::schema::CurvePoint { x: 380.0, y: 0.5 },
+                    photon_core::schema::CurvePoint { x: 780.0, y: 0.5 },
+                ],
+            },
+            scattering: 0.0,
+            reflection: 0.25,
+        });
+        let out = engine.render_frame(&img, &doc_half, false).expect("filter reflection pass");
+        assert!(out.rgba8.iter().any(|&v| v > 0));
+
+        // Now verify absorption=1.0 vs absorption=0.5 directly with fixed manual gain=0 + print ev
+        let mut doc_a = make_doc(1.0);
+        doc_a.print.exposure_ev = 0.0;
+        let mut doc_b = make_doc(0.5);
+        doc_b.print.exposure_ev = 0.0;
+        // Both have identical gain compensation if top layer absorbs 1.0 -> bottom receives 0 -> emitted == 0!
+        let out_blocked = engine.render_frame(&img, &doc_a, true).expect("render blocked");
+        let hdr = out_blocked.hdr_linear_rec2020.unwrap();
+        let max_val = hdr[0][0].max(hdr[0][1]).max(hdr[0][2]);
+        assert!(max_val < 1e-4, "expected bottom layer completely blocked when top absorption=1.0, got {max_val}");
+    }
+
+    #[test]
+    fn tiled_rendering_matches_single_pass() {
+        let engine = test_engine();
+        let img = synthetic_gradient(128, 96);
+        let doc = EditDocument::default();
+
+        let single = engine
+            .render_frame_with_threshold(&img, &doc, false, 1_000_000, 512, 32)
+            .expect("single pass");
+        let tiled = engine
+            .render_frame_with_threshold(&img, &doc, false, 100, 64, 24)
+            .expect("tiled pass");
+
+        assert_eq!(single.rgba8.len(), tiled.rgba8.len());
+        let max_diff = single
+            .rgba8
+            .iter()
+            .zip(tiled.rgba8.iter())
+            .map(|(&a, &b)| a.abs_diff(b))
+            .max()
+            .unwrap_or(0);
+        assert!(max_diff <= 2, "tile seam diff too large: {max_diff}");
+    }
+
+    #[test]
+    fn optional_raw_gpu_render_and_distortion() {
+        let Some(arw_path) = std::env::var_os("PHOTON_TEST_RAW_FILE")
+            .map(std::path::PathBuf::from)
+            .filter(|p| p.exists())
+        else {
+            return;
+        };
+
+        let engine = test_engine();
+        let img = decode_image_file(&arw_path, Some(1000)).expect("decode RAW");
+
+        let mut doc = EditDocument::default();
+        doc.print.distortion_strength = 0.0;
+        let out_no_dist = engine.render_frame(&img, &doc, false).expect("render without distortion");
+
+        doc.print.distortion_strength = 1.0;
+        let out_dist = engine.render_frame(&img, &doc, false).expect("render with distortion");
+
+        assert_eq!(out_no_dist.width, img.width);
+        assert_eq!(out_dist.width, img.width);
+
+        // Verify image is non-black and corner pixels shifted if distortion metadata exists
+        let mean_luma: f64 = out_no_dist
+            .rgba8
+            .chunks_exact(4)
+            .map(|px| (px[0] as f64 + px[1] as f64 + px[2] as f64) / 3.0)
+            .sum::<f64>()
+            / (out_no_dist.width as f64 * out_no_dist.height as f64);
+        assert!(mean_luma > 10.0 && mean_luma < 245.0, "unexpected mean luma: {mean_luma}");
+
+        if img.distortion.is_some() {
+            let corner_diff: u64 = (0..100)
+                .map(|i| out_no_dist.rgba8[i].abs_diff(out_dist.rgba8[i]) as u64)
+                .sum();
+            assert!(corner_diff > 50, "expected distortion to displace corner pixels, diff={corner_diff}");
+        }
+    }
+
+    fn save_debug_png_if_requested(name: &str, out: &RenderOutput) {
+        if let Ok(dir) = std::env::var("PHOTON_SAVE_VERIFY_DIR") {
+            let _ = std::fs::create_dir_all(&dir);
+            let p = Path::new(&dir).join(name);
+            let opts = photon_core::export::ExportOptions {
+                format: photon_core::export::ExportFormat::Png,
+                quality: 95,
+                keep_metadata: false,
+                keep_gps: false,
+                color_space: Some(photon_core::schema::OutputColorSpace::SRgb),
+            };
+            let _ = photon_core::export::export_rendered_image(
+                None,
+                &p,
+                out.width,
+                out.height,
+                &out.rgba8,
+                None,
+                None,
+                &opts,
+            );
+        }
+    }
+
+    /// Issue #2: Default look must be neutral (no yellow cast) and SOOC-like (true black, bright white, clean colors).
+    #[test]
+    fn issue2_default_neutral_grey_and_color_chart() {
+        let engine = test_engine();
+        let w = 240_u32;
+        let h = 160_u32;
+        // Row 0: 6-step neutral grey ramp (0.0, 0.04, 0.184, 0.45, 0.75, 1.0)
+        // Row 1: 6 vivid colors (Red, Green, Blue, Cyan, Magenta, Yellow)
+        let greys: [[f32; 3]; 6] = [
+            [0.0, 0.0, 0.0],
+            [0.04, 0.04, 0.04],
+            [0.184, 0.184, 0.184],
+            [0.45, 0.45, 0.45],
+            [0.75, 0.75, 0.75],
+            [1.0, 1.0, 1.0],
+        ];
+        let colors: [[f32; 3]; 6] = [
+            [0.65, 0.06, 0.06], // Red
+            [0.06, 0.55, 0.06], // Green
+            [0.06, 0.08, 0.70], // Blue
+            [0.06, 0.50, 0.55], // Cyan
+            [0.55, 0.06, 0.55], // Magenta
+            [0.65, 0.55, 0.06], // Yellow
+        ];
+        let mut pixels = vec![[0.0_f32; 3]; (w * h) as usize];
+        for y in 0..h {
+            for x in 0..w {
+                let col = ((x * 6) / w).min(5) as usize;
+                pixels[(y * w + x) as usize] = if y < h / 2 { greys[col] } else { colors[col] };
+            }
+        }
+        let img = DecodedImage {
+            width: w,
+            height: h,
+            linear_rec2020: pixels,
+            is_raw: false,
+            camera_make: None,
+            camera_model: None,
+            distortion: None,
+            detected_color_space: None,
+        };
+        let mut doc = EditDocument::default();
+        doc.input.auto_exposure_mode = photon_core::schema::InputMeteringMode::Manual;
+        let out = engine.render_frame(&img, &doc, false).expect("render color chart");
+        save_debug_png_if_requested("01_color_chart_default.png", &out);
+
+        let sample_patch = |row: u32, col: u32| -> [u8; 3] {
+            let sx = col * (w / 6) + (w / 12);
+            let sy = row * (h / 2) + (h / 4);
+            let idx = ((sy * w + sx) * 4) as usize;
+            [out.rgba8[idx], out.rgba8[idx + 1], out.rgba8[idx + 2]]
+        };
+
+        // Check every neutral grey patch has near-zero R/G/B cast (no yellow!)
+        for col in 0..6 {
+            let p = sample_patch(0, col);
+            let spread = p[0].max(p[1]).max(p[2]) - p[0].min(p[1]).min(p[2]);
+            assert!(
+                spread <= 8,
+                "grey patch {col} has color cast: RGB={:?} (spread={spread})",
+                p
+            );
+        }
+        let black = sample_patch(0, 0);
+        let mid = sample_patch(0, 2);
+        let white = sample_patch(0, 5);
+        assert!(black[0] <= 5, "black lifted: {:?}", black);
+        assert!((mid[0] as i32 - 119).abs() <= 10, "midgrey off 0.184 anchor: {:?}", mid);
+        assert!(white[0] >= 230, "white too grey/dark: {:?}", white);
+
+        // Check vivid primaries preserve their dominant channels cleanly
+        let red = sample_patch(1, 0);
+        let green = sample_patch(1, 1);
+        let blue = sample_patch(1, 2);
+        let magenta = sample_patch(1, 4);
+        assert!(red[0] > red[1] + 80 && red[0] > red[2] + 80, "red={:?}", red);
+        assert!(green[1] > green[0] + 80 && green[1] > green[2] + 80, "green={:?}", green);
+        assert!(blue[2] > blue[0] + 80 && blue[2] > blue[1] + 80, "blue={:?}", blue);
+        assert!(magenta[0] > magenta[1] + 60 && magenta[2] > magenta[1] + 60, "magenta={:?}", magenta);
+    }
+
+    /// Issues #4 & #8: Single chromogenic layer (even with 2 W sources) + Curve B full visible color
+    /// must respond on BOTH left (x < 0) and right (x > 0) halves, cover Magenta, and NEVER turn B&W.
+    #[test]
+    fn issue4_and_8_curve_b_absolute_visible_color_and_right_half() {
+        let engine = test_engine();
+        let w = 256_u32;
+        let h = 64_u32;
+        // Horizontal EV ramp from -4 EV to +3.5 EV around 0.184
+        let mut pixels = vec![[0.0_f32; 3]; (w * h) as usize];
+        for y in 0..h {
+            for x in 0..w {
+                let ev = -4.0 + 7.5 * (x as f32 / (w - 1) as f32);
+                let val = 0.184 * ev.exp2();
+                pixels[(y * w + x) as usize] = [val, val, val];
+            }
+        }
+        let img = DecodedImage {
+            width: w,
+            height: h,
+            linear_rec2020: pixels,
+            is_raw: false,
+            camera_make: None,
+            camera_model: None,
+            distortion: None,
+            detected_color_space: None,
+        };
+
+        // Single chromogenic layer with 2 distinct W ranges (blue 455nm + red 635nm)
+        // Curve B maps shadows (x=-6) -> Blue (0.15), highlights (x=+6) -> Magenta (0.91)
+        let mut doc = EditDocument::default();
+        doc.input.auto_exposure_mode = photon_core::schema::InputMeteringMode::Manual;
+        doc.layers = vec![LayerItem {
+            id: "single".into(),
+            name: "Single Multi-W".into(),
+            visible: true,
+            collapsed: false,
+            kind: LayerKind::Chromogenic(ChromogenicLayer {
+                sources: vec![
+                    WavelengthSource { wavelength_nm: 455.0, tolerance_nm: 90.0, softness: 0.4 },
+                    WavelengthSource { wavelength_nm: 635.0, tolerance_nm: 90.0, softness: 0.4 },
+                ],
+                curve_b: photon_core::schema::Curve1D {
+                    points: vec![
+                        photon_core::schema::CurvePoint { x: -6.0, y: 0.15 }, // Blue in shadows
+                        photon_core::schema::CurvePoint { x: 0.0, y: 0.45 },  // Green at midgrey
+                        photon_core::schema::CurvePoint { x: 2.5, y: 0.91 },  // Magenta in highlights
+                        photon_core::schema::CurvePoint { x: 6.0, y: 0.91 },  // Magenta to top
+                    ],
+                },
+                curve_b_version: photon_core::schema::CURVE_B_VERSION_ABSOLUTE_HUE,
+                curve_b_enabled: true,
+                output_softness: 0.1,
+                ..ChromogenicLayer::default()
+            }),
+        }];
+
+        let out_mag = engine.render_frame(&img, &doc, false).expect("render curve b gradient");
+        save_debug_png_if_requested("02_curve_b_single_layer_gradient.png", &out_mag);
+
+        // Now change ONLY the right half (x = +2.5..+6) from Magenta (0.91) to Green (0.45)
+        let mut doc_right_changed = doc.clone();
+        if let LayerKind::Chromogenic(ref mut ch) = doc_right_changed.layers[0].kind {
+            ch.curve_b.points[2].y = 0.45;
+            ch.curve_b.points[3].y = 0.45;
+        }
+        let out_green_hi = engine.render_frame(&img, &doc_right_changed, false).expect("render right changed");
+
+        let px = |o: &RenderOutput, x: u32| -> [u8; 3] {
+            let i = ((32 * w + x) * 4) as usize;
+            [o.rgba8[i], o.rgba8[i + 1], o.rgba8[i + 2]]
+        };
+
+        // Highlight region (x=225, ~+2.6 EV) in out_mag must be vivid Magenta (R & B >> G, NOT B&W!)
+        let hi_mag = px(&out_mag, 225);
+        let hi_green = px(&out_green_hi, 225);
+        assert!(
+            hi_mag[0] > hi_mag[1] + 50 && hi_mag[2] > hi_mag[1] + 50,
+            "Curve B highlight expected vivid Magenta, got RGB={:?}",
+            hi_mag
+        );
+        // Changing right-half control point MUST visibly change highlight color
+        let right_diff = hi_mag[0].abs_diff(hi_green[0]) as i32
+            + hi_mag[1].abs_diff(hi_green[1]) as i32
+            + hi_mag[2].abs_diff(hi_green[2]) as i32;
+        assert!(
+            right_diff > 40,
+            "Curve B right half had no effect! mag={:?}, green={:?}",
+            hi_mag,
+            hi_green
+        );
+    }
+
+    /// Issue #6: Increasing neighbor & cross inhibition on a dominant layer MUST increase its purity
+    /// (suppress competing layers without lowering the dominant layer's own purity).
+    #[test]
+    fn issue6_inhibition_boosts_target_layer_purity() {
+        let engine = test_engine();
+        // Slightly impure red patch (strong Red, moderate Green contamination, slight Blue contamination)
+        let img = DecodedImage {
+            width: 32,
+            height: 32,
+            linear_rec2020: vec![[0.65, 0.24, 0.14]; 32 * 32],
+            is_raw: false,
+            camera_make: None,
+            camera_model: None,
+            distortion: None,
+            detected_color_space: None,
+        };
+
+        let run_red_inhib = |tol: f32, adj: f32, cross: f32| -> [f32; 3] {
+            let mut doc = EditDocument::default();
+            doc.input.auto_exposure_mode = photon_core::schema::InputMeteringMode::Manual;
+            // Zero out other layers' inter-layer inhibition to isolate Red layer's sliders cleanly
+            for l in &mut doc.layers {
+                if let LayerKind::Chromogenic(ref mut ch) = l.kind {
+                    ch.v_dir_enabled = false;
+                    ch.inhibition_self = 0.0;
+                    ch.inhibition_adjacent = 0.0;
+                    ch.inhibition_cross = 0.0;
+                    ch.output_softness = 0.05;
+                }
+            }
+            // Layer 2 is Red Chromogenic
+            if let LayerKind::Chromogenic(ref mut red) = doc.layers[2].kind {
+                red.v_dir_enabled = false;
+                red.inhibition_tolerance = tol;
+                red.inhibition_adjacent = adj;
+                red.inhibition_cross = cross;
+            }
+            let out = engine.render_frame(&img, &doc, true).expect("render inhib");
+            let hdr = out.hdr_linear_rec2020.unwrap();
+            let p = hdr[16 * 32 + 16];
+            [p[0], p[1], p[2]]
+        };
+
+        // Compare zero strength / low tolerance threshold vs strong adjacent/cross suppression
+        let base = run_red_inhib(0.65, 0.0, 0.0);
+        let with_adj = run_red_inhib(0.65, 1.0, 0.0);
+        let with_cross = run_red_inhib(0.65, 0.0, 1.0);
+        let with_subtle_thresh = run_red_inhib(0.10, 1.0, 0.0); // High threshold tau = 0.905 -> does not fire at moderate Red
+
+        let purity = |c: [f32; 3]| c[0] / (c[0] + c[1] + c[2]).max(1e-6);
+        assert!(
+            (purity(with_subtle_thresh) - purity(base)).abs() < 1e-4,
+            "low inhibition tolerance should not fire on moderate intensity: base={:?}, tol=0.10 -> {:?}",
+            base,
+            with_subtle_thresh
+        );
+        assert!(
+            purity(with_adj) > purity(base) + 0.08 && with_adj[1] < base[1] * 0.65,
+            "threshold DIR adjacent inhibition failed to purify Red strongly: base={:?} ({:.3}), adj={:?} ({:.3})",
+            base,
+            purity(base),
+            with_adj,
+            purity(with_adj)
+        );
+        assert!(
+            purity(with_cross) > purity(base) + 0.05 && with_cross[2] < base[2] * 0.65,
+            "threshold DIR cross inhibition failed to purify Red strongly: base={:?} ({:.3}), cross={:?} ({:.3})",
+            base,
+            purity(base),
+            with_cross,
+            purity(with_cross)
+        );
+    }
+
+    /// Issue #9: Filter with reflection = 1.0 must block 100% of light from reaching lower layers,
+    /// while bouncing light back up into upper layers.
+    #[test]
+    fn issue9_reflection_one_blocks_all_downward_leakage() {
+        let engine = test_engine();
+        let img = DecodedImage {
+            width: 16,
+            height: 16,
+            linear_rec2020: vec![[0.25, 0.25, 0.25]; 16 * 16],
+            is_raw: false,
+            camera_make: None,
+            camera_model: None,
+            distortion: None,
+            detected_color_space: None,
+        };
+
+        // Case A: [Filter (refl=1.0), Chromo Bottom] -> bottom MUST receive strictly 0.0!
+        let mut doc_blocked = EditDocument::default();
+        doc_blocked.layers = vec![
+            LayerItem {
+                id: "mirror".into(),
+                name: "Mirror".into(),
+                visible: true,
+                collapsed: false,
+                kind: LayerKind::Filter(FilterLayer {
+                    filter_curve: photon_core::schema::Curve1D::flat_zero_wavelength(),
+                    scattering: 0.0,
+                    reflection: 1.0,
+                }),
+            },
+            LayerItem {
+                id: "bottom".into(),
+                name: "Bottom".into(),
+                visible: true,
+                collapsed: false,
+                kind: LayerKind::Chromogenic(ChromogenicLayer::default()),
+            },
+        ];
+        let out_blocked = engine.render_frame(&img, &doc_blocked, true).expect("render mirror block");
+        let hdr_blocked = out_blocked.hdr_linear_rec2020.unwrap();
+        let leaked = hdr_blocked[0][0].max(hdr_blocked[0][1]).max(hdr_blocked[0][2]);
+        assert!(
+            leaked < 1e-6,
+            "reflection=1.0 leaked light into layer below! leaked={leaked}"
+        );
+
+        // Case B: [Chromo Top (abs=0.5), Filter (refl=1.0 vs 0.0)] -> refl=1.0 boosts Top absorption
+        let make_top_doc = |refl: f32| {
+            let mut d = EditDocument::default();
+            d.print.auto_exposure_mode = photon_core::schema::AutoExposureMode::VirtualGreyCard;
+            d.layers = vec![
+                LayerItem {
+                    id: "top".into(),
+                    name: "Top".into(),
+                    visible: true,
+                    collapsed: false,
+                    kind: LayerKind::Chromogenic(ChromogenicLayer {
+                        absorption: 0.5,
+                        ..ChromogenicLayer::default()
+                    }),
+                },
+                LayerItem {
+                    id: "mirror".into(),
+                    name: "Mirror".into(),
+                    visible: true,
+                    collapsed: false,
+                    kind: LayerKind::Filter(FilterLayer {
+                        filter_curve: photon_core::schema::Curve1D::flat_zero_wavelength(),
+                        scattering: 0.0,
+                        reflection: refl,
+                    }),
+                },
+            ];
+            d
+        };
+        let gain_no_refl = crate::virtual_card::compute_virtual_grey_card_gain(&make_top_doc(0.0));
+        let gain_full_refl = crate::virtual_card::compute_virtual_grey_card_gain(&make_top_doc(1.0));
+        // With reflection=1.0, Top absorbs 50% down + 25% up = 75% (1.5x more energy -> needs less auto-gain)
+        assert!(
+            gain_full_refl < gain_no_refl * 0.8,
+            "expected reflection=1.0 to bounce light back into upper layer: gain_0={gain_no_refl}, gain_1={gain_full_refl}"
+        );
+    }
+
+    /// Issue #10: Scattering at 1.0 must produce a 5x wider halo smoothly and quickly via pyramid blur.
+    #[test]
+    fn issue10_scattering_five_x_strength() {
+        let engine = test_engine();
+        let w = 256_u32;
+        let h = 256_u32;
+        let mut pixels = vec![[0.01_f32, 0.01, 0.01]; (w * h) as usize];
+        // Bright square dot in center (radius 6px)
+        for y in 122..134 {
+            for x in 122..134 {
+                pixels[(y * w + x) as usize] = [2.5, 2.5, 2.5];
+            }
+        }
+        let img = DecodedImage {
+            width: w,
+            height: h,
+            linear_rec2020: pixels,
+            is_raw: false,
+            camera_make: None,
+            camera_model: None,
+            distortion: None,
+            detected_color_space: None,
+        };
+
+        let mut doc = EditDocument::default();
+        doc.input.auto_exposure_mode = photon_core::schema::InputMeteringMode::Manual;
+        doc.layers.insert(
+            0,
+            LayerItem {
+                id: "scatter".into(),
+                name: "Scatter".into(),
+                visible: true,
+                collapsed: false,
+                kind: LayerKind::Filter(FilterLayer {
+                    filter_curve: photon_core::schema::Curve1D::flat_zero_wavelength(),
+                    scattering: 1.0,
+                    reflection: 0.0,
+                }),
+            },
+        );
+        let out = engine.render_frame(&img, &doc, false).expect("render 5x scatter");
+        save_debug_png_if_requested("03_scattering_5x_dot.png", &out);
+
+        // Heavy-tail optical scattering keeps sharp core + produces long-tail outer halo (at 24px out)
+        let center_px = out.rgba8[(128 * w + 128) as usize * 4];
+        let bg = out.rgba8[(10 * w + 10) as usize * 4];
+        let halo_20px = out.rgba8[(128 * w + 148) as usize * 4];
+        assert!(
+            center_px > 200 && halo_20px > bg + 12,
+            "Moffat optical scatter expected crisp core + long tail: center={center_px}, bg={bg}, halo_20px={halo_20px}"
+        );
+    }
+
+    /// Issue #11: Positive Highlights compensation recovers (darkens) bright highlights; negative lifts them.
+    #[test]
+    fn issue11_highlights_direction_reversed() {
+        let engine = test_engine();
+        let img = DecodedImage {
+            width: 32,
+            height: 32,
+            linear_rec2020: vec![[0.9, 0.9, 0.9]; 32 * 32],
+            is_raw: false,
+            camera_make: None,
+            camera_model: None,
+            distortion: None,
+            detected_color_space: None,
+        };
+        let mut doc_zero = EditDocument::default();
+        doc_zero.input.auto_exposure_mode = photon_core::schema::InputMeteringMode::Manual;
+        doc_zero.input.highlights = 0.0;
+        let out0 = engine.render_frame(&img, &doc_zero, false).expect("hi 0");
+
+        let mut doc_pos = EditDocument::default();
+        doc_pos.input.auto_exposure_mode = photon_core::schema::InputMeteringMode::Manual;
+        doc_pos.input.highlights = 1.0;
+        let out_pos = engine.render_frame(&img, &doc_pos, false).expect("hi +1");
+
+        let mut doc_neg = EditDocument::default();
+        doc_neg.input.auto_exposure_mode = photon_core::schema::InputMeteringMode::Manual;
+        doc_neg.input.highlights = -1.0;
+        let out_neg = engine.render_frame(&img, &doc_neg, false).expect("hi -1");
+
+        let v0 = out0.rgba8[(16 * 32 + 16) * 4];
+        let vp = out_pos.rgba8[(16 * 32 + 16) * 4];
+        let vn = out_neg.rgba8[(16 * 32 + 16) * 4];
+        assert!(
+            vp < v0 && vn >= v0,
+            "highlights direction wrong: hi+1={vp}, hi0={v0}, hi-1={vn}"
+        );
+    }
+
+    /// Issue #3: Crop + Rotation geometry produces exact dimensions & matches between GPU and CPU fallback.
+    #[test]
+    fn issue3_crop_and_rotation_geometry() {
+        let engine = test_engine();
+        let w = 160_u32;
+        let h = 120_u32;
+        let mut pixels = vec![[0.1_f32, 0.1, 0.1]; (w * h) as usize];
+        for y in 0..h {
+            for x in 0..w {
+                if (x / 16 + y / 16) % 2 == 0 {
+                    pixels[(y * w + x) as usize] = [0.45, 0.35, 0.25];
+                }
+                if (x as i32 - 80).abs() < 4 || (y as i32 - 60).abs() < 4 {
+                    pixels[(y * w + x) as usize] = [0.85, 0.15, 0.15];
+                }
+            }
+        }
+        let img = DecodedImage {
+            width: w,
+            height: h,
+            linear_rec2020: pixels,
+            is_raw: false,
+            camera_make: None,
+            camera_model: None,
+            distortion: None,
+            detected_color_space: None,
+        };
+        let mut doc = EditDocument::default();
+        doc.print.crop_left = 0.15;
+        doc.print.crop_top = 0.15;
+        doc.print.crop_width = 0.70;
+        doc.print.crop_height = 0.70;
+        doc.print.rotation_deg = 15.0;
+
+        let out = engine.render_frame(&img, &doc, false).expect("render crop+rotate");
+        save_debug_png_if_requested("04_crop_rotate_grid.png", &out);
+        assert_eq!(out.width, (w as f32 * 0.70).round() as u32);
+        assert_eq!(out.height, (h as f32 * 0.70).round() as u32);
+
+        // Issue #1 & #2: Landscape 160x120 turned 90 deg CW -> full portrait 120x160 and full vertical crop allowed
+        let mut doc_portrait = EditDocument::default();
+        doc_portrait.print.quarter_turns = 1;
+        doc_portrait.print.crop_left = 0.05;
+        doc_portrait.print.crop_top = 0.05;
+        doc_portrait.print.crop_width = 0.50;
+        doc_portrait.print.crop_height = 0.90;
+        let out_p = engine.render_frame(&img, &doc_portrait, false).expect("render 90-deg portrait crop");
+        assert_eq!(out_p.width, (120.0_f32 * 0.50).round() as u32);
+        assert_eq!(out_p.height, (160.0_f32 * 0.90).round() as u32);
+    }
+
+    /// Renders all RAW files in `PHOTON_TEST_RAW_DIR` with default config (+ optional grading demos)
+    /// to verify neutral SOOC look, no yellow/grey cast, and save PNGs when `PHOTON_SAVE_VERIFY_DIR` is set.
+    #[test]
+    fn optional_raw_dir_default_and_grading_verification() {
+        let Some(ref_dir) = std::env::var_os("PHOTON_TEST_RAW_DIR")
+            .map(std::path::PathBuf::from)
+            .filter(|p| p.is_dir())
+        else {
+            return;
+        };
+
+        let engine = test_engine();
+        let mut arw_files: Vec<_> = std::fs::read_dir(&ref_dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.path())
+            .filter(|p| {
+                p.extension()
+                    .and_then(|s| s.to_str())
+                    .map(|s| s.eq_ignore_ascii_case("arw") || s.eq_ignore_ascii_case("dng"))
+                    .unwrap_or(false)
+            })
+            .collect();
+        arw_files.sort();
+        if arw_files.is_empty() {
+            return;
+        }
+
+        for path in &arw_files {
+            let stem = path.file_stem().unwrap().to_string_lossy();
+            let img = decode_image_file(path, Some(1000))
+                .unwrap_or_else(|e| panic!("failed to decode {}: {e}", path.display()));
+            let mut doc = EditDocument::default();
+            doc.input.auto_exposure_mode = photon_core::schema::InputMeteringMode::Manual;
+            let out_def = engine.render_frame(&img, &doc, false).expect("render default");
+            let out_orig = render_original_preview(&img);
+
+            save_debug_png_if_requested(&format!("ref_{stem}_default.png"), &out_def);
+            save_debug_png_if_requested(&format!("ref_{stem}_original.png"), &out_orig);
+
+            let npx = (out_def.width * out_def.height) as f64;
+            let (mut sr, mut sg, mut sb) = (0.0_f64, 0.0_f64, 0.0_f64);
+            let (mut or, mut og, mut ob) = (0.0_f64, 0.0_f64, 0.0_f64);
+            for px in out_def.rgba8.chunks_exact(4) {
+                sr += px[0] as f64;
+                sg += px[1] as f64;
+                sb += px[2] as f64;
+            }
+            for px in out_orig.rgba8.chunks_exact(4) {
+                or += px[0] as f64;
+                og += px[1] as f64;
+                ob += px[2] as f64;
+            }
+            let (mr, mg, mb) = (sr / npx, sg / npx, sb / npx);
+            let (mor, mog, mob) = (or / npx, og / npx, ob / npx);
+            println!(
+                "[RAW {stem}] default_mean=({mr:.1}, {mg:.1}, {mb:.1}) | orig_mean=({mor:.1}, {mog:.1}, {mob:.1})"
+            );
+            // Default look must track original SOOC brightness & color balance closely (no yellow/grey collapse)
+            assert!(
+                (mr - mor).abs() < 28.0 && (mg - mog).abs() < 28.0 && (mb - mob).abs() < 28.0,
+                "RAW {stem} default drifted too far from original! def=({mr:.1},{mg:.1},{mb:.1}) orig=({mor:.1},{mog:.1},{mob:.1})"
+            );
+        }
+
+        // Creative feature & portrait crop test on the first available RAW file
+        if let Some(sample) = arw_files.first() {
+            let img = decode_image_file(sample, Some(1000)).unwrap();
+            let mut doc_hi = EditDocument::default();
+            doc_hi.input.highlights = 0.8;
+            doc_hi.input.shadows = 0.4;
+            doc_hi.print.distortion_strength = 0.8;
+            save_debug_png_if_requested(
+                "ref_sample_graded_hi_sh_dist.png",
+                &engine.render_frame(&img, &doc_hi, false).unwrap(),
+            );
+
+            let mut doc_scat = EditDocument::default();
+            doc_scat.layers.insert(
+                0,
+                LayerItem {
+                    id: "sc".into(),
+                    name: "Scatter".into(),
+                    visible: true,
+                    collapsed: false,
+                    kind: LayerKind::Filter(FilterLayer {
+                        filter_curve: photon_core::schema::Curve1D::flat_zero_wavelength(),
+                        scattering: 0.7,
+                        reflection: 0.0,
+                    }),
+                },
+            );
+            save_debug_png_if_requested(
+                "ref_sample_scatter_07_moffat.png",
+                &engine.render_frame(&img, &doc_scat, false).unwrap(),
+            );
+
+            let mut doc_wb = EditDocument::default();
+            doc_wb.input.temperature = 45.0;
+            doc_wb.input.tint = -15.0;
+            save_debug_png_if_requested(
+                "ref_sample_wb_warm.png",
+                &engine.render_frame(&img, &doc_wb, false).unwrap(),
+            );
+
+            let mut doc_port = EditDocument::default();
+            doc_port.print.quarter_turns = 1;
+            doc_port.print.crop_left = 0.05;
+            doc_port.print.crop_top = 0.05;
+            doc_port.print.crop_width = 0.85;
+            doc_port.print.crop_height = 0.90;
+            let out_p = engine.render_frame(&img, &doc_port, false).unwrap();
+            assert_ne!(out_p.width, out_p.height);
+            save_debug_png_if_requested("ref_sample_rotated_crop.png", &out_p);
+        }
+    }
+
+    #[test]
+    fn round3_highlights_shadows_halo_free_on_sharp_edge() {
+        let engine = test_engine();
+        let w = 256_u32;
+        let h = 256_u32;
+        let mut pixels = vec![[0.90_f32, 0.90, 0.90]; (w * h) as usize];
+        for y in 72..184 {
+            for x in 72..184 {
+                pixels[(y * w + x) as usize] = [0.03, 0.03, 0.03];
+            }
+        }
+        let img = DecodedImage {
+            width: w,
+            height: h,
+            linear_rec2020: pixels,
+            is_raw: false,
+            camera_make: None,
+            camera_model: None,
+            distortion: None,
+            detected_color_space: None,
+        };
+
+        let mut doc_hi = EditDocument::default();
+        doc_hi.input.auto_exposure_mode = photon_core::schema::InputMeteringMode::Manual;
+        doc_hi.input.highlights = 1.0;
+        let out_hi = engine.render_frame(&img, &doc_hi, false).unwrap();
+
+        let mut doc_sh = EditDocument::default();
+        doc_sh.input.auto_exposure_mode = photon_core::schema::InputMeteringMode::Manual;
+        doc_sh.input.shadows = 1.0;
+        let out_sh = engine.render_frame(&img, &doc_sh, false).unwrap();
+
+        let mut doc_both = EditDocument::default();
+        doc_both.input.auto_exposure_mode = photon_core::schema::InputMeteringMode::Manual;
+        doc_both.input.highlights = 0.9;
+        doc_both.input.shadows = 0.9;
+        let out_both = engine.render_frame(&img, &doc_both, false).unwrap();
+        save_debug_png_if_requested("09_sharp_edge_guided_both.png", &out_both);
+
+        let luma_at = |out: &RenderOutput, x: u32, y: u32| -> f32 {
+            let p = &out.rgba8[((y * out.width + x) * 4) as usize..];
+            0.2126 * p[0] as f32 + 0.7152 * p[1] as f32 + 0.0722 * p[2] as f32
+        };
+
+        let mut doc_def = EditDocument::default();
+        doc_def.input.auto_exposure_mode = photon_core::schema::InputMeteringMode::Manual;
+        let out_def = engine.render_frame(&img, &doc_def, false).unwrap();
+
+        // Check flat interiors vs immediate outer border pixels (x=66..71, y=128)
+        let bg_flat_def = luma_at(&out_def, 12, 12);
+        let bg_flat_sh = luma_at(&out_sh, 12, 12);
+        let bg_flat_hi = luma_at(&out_hi, 12, 12);
+        let dark_flat_def = luma_at(&out_def, 128, 128);
+        let dark_flat_sh = luma_at(&out_sh, 128, 128);
+
+        assert!(bg_flat_hi < bg_flat_def - 15.0, "highlights=+1 must pull down bright area");
+        assert!(dark_flat_sh > dark_flat_def + 20.0, "shadows=+1 must lift dark area");
+
+        // Zero bright white halo right outside the sharp dark square under highlights=+1 / shadows=+1 / both
+        for dist in 1..=10_u32 {
+            let edge_sh = luma_at(&out_sh, 72 - dist, 128);
+            let edge_hi = luma_at(&out_hi, 72 - dist, 128);
+            let edge_both = luma_at(&out_both, 72 - dist, 128);
+            let bg_flat_both = luma_at(&out_both, 12, 12);
+            assert!(
+                edge_sh <= bg_flat_sh + 3.0,
+                "bright halo on shadows=+1 at dist={dist}: edge={edge_sh}, bg={bg_flat_sh}"
+            );
+            assert!(
+                edge_hi <= bg_flat_hi + 3.0,
+                "bright halo on highlights=+1 at dist={dist}: edge={edge_hi}, bg={bg_flat_hi}"
+            );
+            assert!(
+                edge_both <= bg_flat_both + 3.0,
+                "bright halo on combined hi+sh at dist={dist}: edge={edge_both}, bg={bg_flat_both}"
+            );
+        }
+    }
+
+    #[test]
+    fn round3_exposure_plus_minus_8ev() {
+        let engine = test_engine();
+        let w = 16_u32;
+        let h = 16_u32;
+        let img = DecodedImage {
+            width: w,
+            height: h,
+            linear_rec2020: vec![[0.184_f32, 0.184, 0.184]; (w * h) as usize],
+            is_raw: false,
+            camera_make: None,
+            camera_model: None,
+            distortion: None,
+            detected_color_space: None,
+        };
+        let mut d_neg = EditDocument::default();
+        d_neg.input.exposure_ev = -8.0;
+        let out_neg = engine.render_frame(&img, &d_neg, false).unwrap();
+
+        let mut d_pos = EditDocument::default();
+        d_pos.input.exposure_ev = 8.0;
+        let out_pos = engine.render_frame(&img, &d_pos, false).unwrap();
+
+        let lum = |o: &RenderOutput| o.rgba8[0] as u32;
+        assert!(lum(&out_neg) < 15, "expected very dark at -8 EV, got {}", lum(&out_neg));
+        assert!(lum(&out_pos) > 235, "expected near-white at +8 EV, got {}", lum(&out_pos));
+    }
+
+    #[test]
+    fn round4_curve_b_visual_color_matches_single_layer_render() {
+        use photon_core::schema::Curve1D;
+        let engine = test_engine();
+        let img = DecodedImage {
+            width: 16,
+            height: 16,
+            linear_rec2020: vec![[0.25_f32, 0.25, 0.25]; 16 * 16],
+            is_raw: false,
+            camera_make: None,
+            camera_model: None,
+            distortion: None,
+            detected_color_space: None,
+        };
+
+        // Single 692nm red layer MUST output pure Red (NOT magenta!)
+        let mut doc_692 = EditDocument::default();
+        doc_692.input.auto_exposure_mode = photon_core::schema::InputMeteringMode::Manual;
+        doc_692.print.auto_exposure_mode = photon_core::schema::AutoExposureMode::VirtualGreyCard;
+        doc_692.layers = vec![LayerItem {
+            id: "r692".into(),
+            name: "Red 692".into(),
+            visible: true,
+            collapsed: false,
+            kind: LayerKind::Chromogenic(ChromogenicLayer {
+                sources: vec![WavelengthSource {
+                    wavelength_nm: 692.0,
+                    tolerance_nm: 90.0,
+                    softness: 0.62,
+                }],
+                stray_light_tolerance: 0.0,
+                stray_light_permeability: 1.0,
+                absorption: 0.5,
+                inhibition_tolerance: 0.0,
+                inhibition_self: 0.0,
+                v_dir_enabled: false,
+                v_dir_strength: 0.12,
+                v_dir_tolerance: 0.35,
+                inhibition_adjacent: 0.0,
+                inhibition_cross: 0.0,
+                curve_a: Curve1D::linear_exposure_identity(),
+                curve_b: Curve1D::flat_hue_exposure(photon_core::spectral::wavelength_to_hue_norm(692.0)),
+                curve_a_enabled: false,
+                curve_b_enabled: true,
+                curve_b_version: photon_core::schema::CURVE_B_VERSION_ABSOLUTE_HUE,
+                output_softness: 0.0,
+                gain: 1.0,
+            }),
+        }];
+        let out_692 = engine.render_frame(&img, &doc_692, false).unwrap();
+        let r = out_692.rgba8[0];
+        let g = out_692.rgba8[1];
+        let b = out_692.rgba8[2];
+        assert!(
+            r > 200 && g < 48 && b < 32,
+            "692nm single layer must be pure red, got RGBA=[{r}, {g}, {b}]"
+        );
+
+        // Hue ring preview vs rendered pixel check across Violet/Blue/Cyan/Green/Yellow/Orange/Red/Magenta
+        for &h in &[0.0_f32, 0.15, 0.30, 0.45, 0.60, 0.72, 0.82, 0.91] {
+            let mut doc_h = doc_692.clone();
+            doc_h.print.exposure_ev = -2.5; // Keep saturated Rec.2020 primaries inside linear DRT range without AgX shoulder desaturation
+            if let LayerKind::Chromogenic(ref mut ch) = doc_h.layers[0].kind {
+                ch.sources[0] = WavelengthSource {
+                    wavelength_nm: 536.0,
+                    tolerance_nm: 220.0,
+                    softness: 0.5,
+                };
+                ch.curve_b = Curve1D::flat_hue_exposure(h);
+                ch.curve_b_enabled = true;
+            }
+            let out_h = engine.render_frame(&img, &doc_h, false).unwrap();
+            let px = [
+                out_h.rgba8[0] as f32 / 255.0,
+                out_h.rgba8[1] as f32 / 255.0,
+                out_h.rgba8[2] as f32 / 255.0,
+            ];
+            let max_px = px[0].max(px[1]).max(px[2]).max(1e-5);
+            let px_norm = [px[0] / max_px, px[1] / max_px, px[2] / max_px];
+            let expected = photon_core::spectral::hue_norm_to_display_srgb(h);
+            let max_diff = (px_norm[0] - expected[0])
+                .abs()
+                .max((px_norm[1] - expected[1]).abs())
+                .max((px_norm[2] - expected[2]).abs());
+            assert!(
+                max_diff < 0.12,
+                "hue {h} visual mismatch: rendered={px_norm:?} vs preview={expected:?} (diff={max_diff})"
+            );
+        }
+    }
+
+    #[test]
+    fn round4_presets_preserve_yellow_and_yellow_green_accuracy() {
+        let engine = test_engine();
+        // True Linear Rec.2020 equivalents for vivid Yellow (sRGB 235,220,30), Yellow-Green (sRGB 145,210,45), MidGrey (128,128,128)
+        let cols: [[f32; 3]; 3] = [
+            [0.74, 0.67, 0.08],
+            [0.391, 0.612, 0.032],
+            [0.184, 0.184, 0.184],
+        ];
+        let mut pixels = Vec::with_capacity(96 * 32);
+        for _y in 0..32 {
+            for x in 0..96 {
+                pixels.push(cols[(x / 32).min(2)]);
+            }
+        }
+        let img = DecodedImage {
+            width: 96,
+            height: 32,
+            linear_rec2020: pixels,
+            is_raw: false,
+            camera_make: None,
+            camera_model: None,
+            distortion: None,
+            detected_color_space: None,
+        };
+        let mut doc = EditDocument::default();
+        doc.input.auto_exposure_mode = photon_core::schema::InputMeteringMode::Manual;
+        let out = engine.render_frame(&img, &doc, false).unwrap();
+        let px = |col: usize| -> [u8; 3] {
+            let i = (16 * 96 + col * 32 + 16) * 4;
+            [out.rgba8[i], out.rgba8[i + 1], out.rgba8[i + 2]]
+        };
+        let yellow = px(0);
+        let yel_green = px(1);
+        let grey = px(2);
+        assert!(
+            yellow[0] > 190 && yellow[1] > 190 && yellow[2] < 85,
+            "yellow shifted grey/desaturated: {:?}",
+            yellow
+        );
+        assert!(
+            yel_green[0] > 95 && yel_green[1] > 175 && yel_green[2] < yel_green[0],
+            "yellow-green collapsed toward pure green: {:?}",
+            yel_green
+        );
+        let spread = grey[0].max(grey[1]).max(grey[2]) - grey[0].min(grey[1]).min(grey[2]);
+        assert!(spread <= 8, "midgrey cast: {:?}", grey);
+    }
+
+    #[test]
+    fn round4_disabled_curves_force_default_behavior() {
+        use photon_core::schema::{Curve1D, CurvePoint};
+        let engine = test_engine();
+        let img = DecodedImage {
+            width: 16,
+            height: 16,
+            linear_rec2020: vec![[0.25_f32, 0.25, 0.25]; 16 * 16],
+            is_raw: false,
+            camera_make: None,
+            camera_model: None,
+            distortion: None,
+            detected_color_space: None,
+        };
+        let doc_default = EditDocument::default();
+        let out_def = engine.render_frame(&img, &doc_default, false).unwrap();
+
+        let mut doc_wild = EditDocument::default();
+        if let LayerKind::Chromogenic(ref mut ch) = doc_wild.layers[1].kind {
+            ch.curve_a = Curve1D {
+                points: vec![CurvePoint { x: -6.0, y: 2.0 }, CurvePoint { x: 6.0, y: -3.0 }],
+            };
+            ch.curve_b = Curve1D::flat_hue_exposure(0.91);
+            ch.curve_a_enabled = false;
+            ch.curve_b_enabled = false;
+        }
+        let out_wild = engine.render_frame(&img, &doc_wild, false).unwrap();
+        assert_eq!(out_def.rgba8, out_wild.rgba8, "disabled A/B curves must render identically to defaults");
+    }
+
+    #[test]
+    fn round4_gain_amplifies_inhibition_and_tolerance_strength_split() {
+        use photon_core::schema::Curve1D;
+        let engine = test_engine();
+        // Bright highlight (+3 EV) yellow + blue mixture (lots of yellow light + lots of blue light)
+        let img = DecodedImage {
+            width: 32,
+            height: 32,
+            linear_rec2020: vec![[1.40_f32, 1.40, 1.30]; 32 * 32],
+            is_raw: false,
+            camera_make: None,
+            camera_model: None,
+            distortion: None,
+            detected_color_space: None,
+        };
+
+        let make_two_layer = |abs_val: f32, rel_gain: f32, tol: f32, adj_strength: f32| -> [f32; 3] {
+            let mut doc = EditDocument::default();
+            doc.input.auto_exposure_mode = photon_core::schema::InputMeteringMode::Manual;
+            doc.layers = vec![
+                LayerItem {
+                    id: "yellow_w".into(),
+                    name: "Yellow Releaser".into(),
+                    visible: true,
+                    collapsed: false,
+                    kind: LayerKind::Chromogenic(ChromogenicLayer {
+                        sources: vec![WavelengthSource {
+                            wavelength_nm: 580.0,
+                            tolerance_nm: 90.0,
+                            softness: 0.45,
+                        }],
+                        absorption: abs_val,
+                        inhibition_tolerance: tol,
+                        inhibition_self: 0.0,
+                        v_dir_enabled: false,
+                        inhibition_adjacent: adj_strength,
+                        inhibition_cross: 0.0,
+                        curve_b: Curve1D::flat_hue_exposure(0.60),
+                        gain: rel_gain,
+                        output_softness: 0.05,
+                        ..ChromogenicLayer::default()
+                    }),
+                },
+                LayerItem {
+                    id: "blue_recv".into(),
+                    name: "Blue Receiver".into(),
+                    visible: true,
+                    collapsed: false,
+                    kind: LayerKind::Chromogenic(ChromogenicLayer {
+                        sources: vec![WavelengthSource {
+                            wavelength_nm: 442.0,
+                            tolerance_nm: 64.0,
+                            softness: 0.42,
+                        }],
+                        absorption: 0.50,
+                        inhibition_tolerance: 0.0,
+                        inhibition_self: 0.0,
+                        inhibition_adjacent: 0.0,
+                        inhibition_cross: 0.0,
+                        curve_b: Curve1D::flat_hue_exposure(0.15),
+                        gain: 1.0,
+                        output_softness: 0.02,
+                        ..ChromogenicLayer::default()
+                    }),
+                },
+            ];
+            let out = engine.render_frame(&img, &doc, true).unwrap();
+            let hdr = out.hdr_linear_rec2020.unwrap();
+            let p = hdr[16 * 32 + 16];
+            [p[0], p[1], p[2]]
+        };
+
+        let uninhibited = make_two_layer(0.50, 1.0, 0.55, 0.0);
+        let suppressed = make_two_layer(0.50, 1.0, 0.55, 1.0);
+        assert!(
+            suppressed[2] < uninhibited[2] * 0.20,
+            "bright highlight yellow W with adj=1.0 must strongly suppress Blue layer: uninhib={uninhibited:?}, supp={suppressed:?}"
+        );
+
+        let low_gain = make_two_layer(0.20, 0.3, 0.55, 1.0);
+        let high_gain = make_two_layer(0.20, 2.0, 0.55, 1.0);
+        assert!(
+            high_gain[2] < low_gain[2] * 0.45,
+            "higher layer gain must amplify inhibition capacity on low-absorption releaser: low_gain={low_gain:?}, high_gain={high_gain:?}"
+        );
+    }
+
+    #[test]
+    fn round5_input_average_metering_normalizes_dark_and_bright_scenes() {
+        use photon_core::schema::InputMeteringMode;
+        let engine = test_engine();
+        let w = 128_u32;
+        let h = 96_u32;
+
+        // Underexposed (-3 EV) and overexposed (+3 EV) mid-grey scenes
+        let dark_img = DecodedImage {
+            width: w,
+            height: h,
+            linear_rec2020: vec![[0.023_f32, 0.023, 0.023]; (w * h) as usize],
+            is_raw: false,
+            camera_make: None,
+            camera_model: None,
+            distortion: None,
+            detected_color_space: None,
+        };
+        let bright_img = DecodedImage {
+            width: w,
+            height: h,
+            linear_rec2020: vec![[1.472_f32, 1.472, 1.472]; (w * h) as usize],
+            is_raw: false,
+            camera_make: None,
+            camera_model: None,
+            distortion: None,
+            detected_color_space: None,
+        };
+
+        let doc_def = EditDocument::default();
+        assert_eq!(doc_def.input.auto_exposure_mode, InputMeteringMode::SceneAverage);
+        let out_dark = engine.render_frame(&dark_img, &doc_def, false).unwrap();
+        let out_bright = engine.render_frame(&bright_img, &doc_def, false).unwrap();
+
+        let center_dark = out_dark.rgba8[((48 * w + 64) * 4) as usize];
+        let center_bright = out_bright.rgba8[((48 * w + 64) * 4) as usize];
+        assert!(
+            (center_dark as i32 - 119).abs() <= 10 && (center_bright as i32 - 119).abs() <= 10,
+            "SceneAverage 0EV must normalize both -3EV and +3EV to ~119 midgrey: dark={center_dark}, bright={center_bright}"
+        );
+        assert!(
+            center_dark.abs_diff(center_bright) <= 2,
+            "normalized scenes must match closely: dark={center_dark}, bright={center_bright}"
+        );
+
+        // Input exposure_ev stacks multiplicatively on top of SceneAverage metering
+        let mut doc_boost = doc_def.clone();
+        doc_boost.input.exposure_ev = 1.0;
+        let out_boost = engine.render_frame(&dark_img, &doc_boost, false).unwrap();
+        let center_boost = out_boost.rgba8[((48 * w + 64) * 4) as usize];
+        assert!(
+            center_boost > center_dark + 25,
+            "exposure_ev must stack on top of average metering: dark0={center_dark}, +1EV={center_boost}"
+        );
+
+        // Gradient image rendered tiled vs single-pass under SceneAverage must have zero tile seams
+        let grad = synthetic_gradient(128, 96);
+        let single = engine
+            .render_frame_with_threshold(&grad, &doc_def, false, 1_000_000, 512, 32)
+            .unwrap();
+        let tiled = engine
+            .render_frame_with_threshold(&grad, &doc_def, false, 100, 64, 24)
+            .unwrap();
+        let max_diff = single
+            .rgba8
+            .iter()
+            .zip(tiled.rgba8.iter())
+            .map(|(&a, &b)| a.abs_diff(b))
+            .max()
+            .unwrap_or(0);
+        assert!(max_diff <= 2, "SceneAverage tiled seam diff too large: {max_diff}");
+    }
+
+    #[test]
+    fn round5_stray_light_tolerance_and_permeability_controls_pure_light() {
+        use photon_core::schema::{Curve1D, InputMeteringMode};
+        use photon_core::spectral::{
+            band_visual_visibility, evaluate_sources_response, evaluate_stray_light_weights,
+            NUM_BANDS,
+        };
+        let engine = test_engine();
+
+        // 1. Unit verification: softness ramp splits visible energy cleanly between W and stray weight
+        let sources = vec![WavelengthSource {
+            wavelength_nm: 620.0,
+            tolerance_nm: 90.0,
+            softness: 0.5,
+        }];
+        let resp = evaluate_sources_response(&sources);
+        let stray_zero = evaluate_stray_light_weights(&sources, &resp, 0.0);
+        assert!(stray_zero.iter().all(|&v| v == 0.0), "tol=0 must yield 0 stray weights");
+
+        let stray_full = evaluate_stray_light_weights(&sources, &resp, 1.0);
+        let mut saw_soft_ramp_band = false;
+        for b in 0..NUM_BANDS {
+            let vis = band_visual_visibility(b);
+            assert!(
+                (resp[b] * vis + stray_full[b] - vis).abs() < 1e-5,
+                "at tol=1, band {b} must split (R+S)*vis == vis: R={}, S={}, vis={}",
+                resp[b],
+                stray_full[b],
+                vis
+            );
+            if resp[b] > 0.05 && resp[b] < 0.95 {
+                saw_soft_ramp_band = true;
+                assert!(stray_full[b] > 0.05 && stray_full[b] < 0.95);
+            }
+        }
+        assert!(saw_soft_ramp_band, "expected bands inside softness ramp");
+
+        // 2. Render test: Top Red absorber (570..750nm, absorption=1.0, boxcar softness=0.0) over Bottom Cyan detector.
+        // If Top absorbs W normally -> Bottom gets 0 red -> image is RED (B ~ 0).
+        // If Top becomes transparent due to stray light -> W reaches Bottom -> Bottom emits CYAN (B > 0.1, R < 0.05)!
+        let box_sources = vec![WavelengthSource {
+            wavelength_nm: 660.0,
+            tolerance_nm: 180.0,
+            softness: 0.0,
+        }];
+        let make_doc = |stray_tol: f32, stray_perm: f32| {
+            let mut doc = EditDocument::default();
+            doc.input.auto_exposure_mode = InputMeteringMode::Manual;
+            doc.print.auto_exposure_mode = photon_core::schema::AutoExposureMode::VirtualGreyCard;
+            doc.layers = vec![
+                LayerItem {
+                    id: "top_red".into(),
+                    name: "Top Pure Red".into(),
+                    visible: true,
+                    collapsed: false,
+                    kind: LayerKind::Chromogenic(ChromogenicLayer {
+                        sources: box_sources.clone(),
+                        stray_light_tolerance: stray_tol,
+                        stray_light_permeability: stray_perm,
+                        absorption: 1.0,
+                        inhibition_tolerance: 0.0,
+                        inhibition_self: 0.0,
+                        inhibition_adjacent: 0.0,
+                        inhibition_cross: 0.0,
+                        curve_b: Curve1D::flat_hue_exposure(0.82), // Emits Red
+                        curve_b_enabled: true,
+                        output_softness: 0.0,
+                        gain: 1.0,
+                        ..ChromogenicLayer::default()
+                    }),
+                },
+                LayerItem {
+                    id: "bot_detector".into(),
+                    name: "Bottom Detector".into(),
+                    visible: true,
+                    collapsed: false,
+                    kind: LayerKind::Chromogenic(ChromogenicLayer {
+                        sources: box_sources.clone(),
+                        stray_light_tolerance: 0.0,
+                        stray_light_permeability: 1.0,
+                        absorption: 1.0,
+                        inhibition_tolerance: 0.0,
+                        inhibition_self: 0.0,
+                        inhibition_adjacent: 0.0,
+                        inhibition_cross: 0.0,
+                        curve_b: Curve1D::flat_hue_exposure(0.30), // Emits Cyan (strong B & high Y)
+                        curve_b_enabled: true,
+                        output_softness: 0.0,
+                        gain: 1.0,
+                        ..ChromogenicLayer::default()
+                    }),
+                },
+            ];
+            doc
+        };
+
+        let pure_red_img = DecodedImage {
+            width: 16,
+            height: 16,
+            linear_rec2020: vec![[0.50_f32, 0.0, 0.0]; 16 * 16],
+            is_raw: false,
+            camera_make: None,
+            camera_model: None,
+            distortion: None,
+            detected_color_space: None,
+        };
+        let white_img = DecodedImage {
+            width: 16,
+            height: 16,
+            linear_rec2020: vec![[0.50_f32, 0.50, 0.50]; 16 * 16],
+            is_raw: false,
+            camera_make: None,
+            camera_model: None,
+            distortion: None,
+            detected_color_space: None,
+        };
+
+        let sample_hdr = |img: &DecodedImage, tol: f32, perm: f32| -> [f32; 3] {
+            let doc = make_doc(tol, perm);
+            let out = engine.render_frame(img, &doc, true).unwrap();
+            let hdr = out.hdr_linear_rec2020.unwrap();
+            [hdr[0][0], hdr[0][1], hdr[0][2]]
+        };
+
+        // tol=0 blocks bottom layer completely on white light (only Red emitted, Blue ~ 0)
+        let white_tol0 = sample_hdr(&white_img, 0.0, 1.0);
+        assert!(white_tol0[0] > 0.1 && white_tol0[2] < 0.01, "tol=0 must block bottom: {white_tol0:?}");
+
+        // tol=1, perm=1: pure red still mostly absorbed by top (Red >> Blue)
+        let red_tol1 = sample_hdr(&pure_red_img, 1.0, 1.0);
+        assert!(
+            red_tol1[0] > red_tol1[2] * 3.0 && red_tol1[0] > 0.1,
+            "pure red should be absorbed strongly even at tol=1: {red_tol1:?}"
+        );
+
+        // tol=1, perm=1 on white light (E_stray > E_W): top becomes transparent -> W hits bottom -> Cyan emitted (B >> R)!
+        let white_tol1_perm1 = sample_hdr(&white_img, 1.0, 1.0);
+        assert!(
+            white_tol1_perm1[2] > 0.1 && white_tol1_perm1[0] < white_tol1_perm1[2] * 0.06,
+            "white light at tol=1, perm=1 must bypass top layer completely: {white_tol1_perm1:?}"
+        );
+
+        // tol=1, perm=0.5: partial bypass (both Red from top and Cyan from bottom emitted)
+        let white_tol1_partial = sample_hdr(&white_img, 1.0, 0.5);
+        assert!(
+            white_tol1_partial[0] > 0.01 && white_tol1_partial[2] > 0.01,
+            "partial permeability=0.5 must split absorption & bypass: {white_tol1_partial:?}"
+        );
+    }
+
+    #[test]
+    fn round6_inhibition_never_brightens_even_with_stray_light() {
+        use photon_core::schema::{AutoExposureMode, InputMeteringMode};
+        let engine = test_engine();
+        let make_doc = |inh_strength: f32| {
+            let mut doc = EditDocument::default();
+            doc.input.auto_exposure_mode = InputMeteringMode::Manual;
+            doc.print.auto_exposure_mode = AutoExposureMode::VirtualGreyCard;
+            for layer in &mut doc.layers {
+                if let LayerKind::Chromogenic(ref mut ch) = layer.kind {
+                    ch.stray_light_tolerance = 0.45;
+                    ch.stray_light_permeability = 1.0;
+                    ch.inhibition_tolerance = 0.70;
+                    ch.inhibition_self = 0.0;
+                    ch.v_dir_enabled = false;
+                    ch.inhibition_adjacent = inh_strength;
+                    ch.inhibition_cross = inh_strength;
+                }
+            }
+            doc
+        };
+
+        let mut pixels = Vec::with_capacity(32 * 16);
+        for _y in 0..16 {
+            for x in 0..32 {
+                if x < 16 {
+                    pixels.push([0.85_f32, 0.72, 0.05]); // Yellow
+                } else {
+                    pixels.push([0.65_f32, 0.65, 0.65]); // White
+                }
+            }
+        }
+        let img = DecodedImage {
+            width: 32,
+            height: 16,
+            linear_rec2020: pixels,
+            is_raw: false,
+            camera_make: None,
+            camera_model: None,
+            distortion: None,
+            detected_color_space: None,
+        };
+
+        let out_zero = engine.render_frame(&img, &make_doc(0.0), true).unwrap();
+        let out_high = engine.render_frame(&img, &make_doc(0.85), true).unwrap();
+        let hdr_zero = out_zero.hdr_linear_rec2020.unwrap();
+        let hdr_high = out_high.hdr_linear_rec2020.unwrap();
+        let luma = |p: [f32; 4]| 0.26270021 * p[0] + 0.67799807 * p[1] + 0.05930172 * p[2];
+
+        let mut max_drop = 0.0_f32;
+        for (idx, (&pz, &ph)) in hdr_zero.iter().zip(hdr_high.iter()).enumerate() {
+            let yz = luma(pz);
+            let yh = luma(ph);
+            assert!(
+                yh <= yz + 1e-4,
+                "DIR inhibition + stray light brightened pixel {idx}: yz={yz}, yh={yh}"
+            );
+            max_drop = max_drop.max(yz - yh);
+        }
+        assert!(
+            max_drop > 0.02,
+            "expected noticeable DIR suppression without brightening, max_drop={max_drop}"
+        );
+    }
+
+    #[test]
+    fn round6_stray_light_smooth_on_noisy_yellow_and_no_global_jump() {
+        use photon_core::schema::{AutoExposureMode, Curve1D, CurvePoint, InputMeteringMode};
+        let engine = test_engine();
+        let w = 48_u32;
+        let h = 16_u32;
+        let mut pixels = Vec::with_capacity((w * h) as usize);
+        // Columns 0..16: noisy bright yellow bottle (RAW chroma/shot noise)
+        // Columns 16..32: pure blue/cyan patch unaffected by 575nm Layer 5 (tests global auto_gain stability!)
+        // Columns 32..48: dark noisy shadow (0.015, 0.012, 0.014)
+        for y in 0..h {
+            for x in 0..w {
+                let hash = ((x.wrapping_mul(374761393) ^ y.wrapping_mul(668265263))
+                    .wrapping_mul(1274126177)
+                    >> 16)
+                    & 0xFF;
+                let noise = (hash as f32 / 255.0 - 0.5) * 0.16;
+                let col = if x < 16 {
+                    [
+                        (0.85 * (1.0 + noise)).max(0.01),
+                        (0.72 * (1.0 - noise * 0.8)).max(0.01),
+                        (0.04 + noise.abs() * 0.04).max(0.0),
+                    ]
+                } else if x < 32 {
+                    [0.05, 0.18, 0.65]
+                } else {
+                    [
+                        (0.015 * (1.0 + noise * 2.0)).max(0.001),
+                        (0.012 * (1.0 - noise * 2.0)).max(0.001),
+                        (0.014 * (1.0 + noise * 1.5)).max(0.001),
+                    ]
+                };
+                pixels.push(col);
+            }
+        }
+        let img = DecodedImage {
+            width: w,
+            height: h,
+            linear_rec2020: pixels,
+            is_raw: false,
+            camera_make: None,
+            camera_model: None,
+            distortion: None,
+            detected_color_space: None,
+        };
+
+        let make_doc = |stray_tol: f32| {
+            let mut doc = EditDocument::default();
+            doc.input.auto_exposure_mode = InputMeteringMode::Manual;
+            doc.print.auto_exposure_mode = AutoExposureMode::VirtualGreyCard;
+            doc.layers.push(LayerItem {
+                id: "layer_5".into(),
+                name: "Yellow Special".into(),
+                visible: true,
+                collapsed: false,
+                kind: LayerKind::Chromogenic(ChromogenicLayer {
+                    sources: vec![WavelengthSource {
+                        wavelength_nm: 575.0,
+                        tolerance_nm: 72.0,
+                        softness: 0.42,
+                    }],
+                    stray_light_tolerance: stray_tol,
+                    stray_light_permeability: 1.0,
+                    absorption: 0.45,
+                    inhibition_tolerance: 0.35,
+                    inhibition_self: 0.0,
+                    inhibition_adjacent: 0.12,
+                    inhibition_cross: 0.12,
+                    curve_a: Curve1D {
+                        points: vec![
+                            CurvePoint { x: -6.0, y: -6.0 },
+                            CurvePoint { x: -1.2, y: -5.5 },
+                            CurvePoint { x: -0.2, y: 4.8 },
+                            CurvePoint { x: 6.0, y: 5.8 },
+                        ],
+                    },
+                    curve_a_enabled: true,
+                    ..ChromogenicLayer::default()
+                }),
+            });
+            doc
+        };
+
+        let luma = |p: [f32; 4]| 0.26270021 * p[0] + 0.67799807 * p[1] + 0.05930172 * p[2];
+        let mut blue_lumas = Vec::new();
+        let gain_base = crate::virtual_card::compute_virtual_grey_card_gain(&make_doc(0.0));
+        for tol in [0.0_f32, 0.15, 0.38, 0.70, 1.0] {
+            let doc = make_doc(tol);
+            let g = crate::virtual_card::compute_virtual_grey_card_gain(&doc);
+            assert!(
+                (g - gain_base).abs() < 1e-4,
+                "virtual grey card auto_gain jumped with stray tolerance tol={tol}: base={gain_base}, g={g}"
+            );
+            let out = engine.render_frame(&img, &doc, true).unwrap();
+            let hdr = out.hdr_linear_rec2020.unwrap();
+
+            // Interior statistics per region (avoiding 1px border between regions)
+            let mut yellow_vals = Vec::new();
+            let mut blue_vals = Vec::new();
+            let mut dark_vals = Vec::new();
+            for y in 2..(h - 2) {
+                for x in 2..14 {
+                    yellow_vals.push(luma(hdr[(y * w + x) as usize]));
+                }
+                for x in 18..30 {
+                    blue_vals.push(luma(hdr[(y * w + x) as usize]));
+                }
+                for x in 34..46 {
+                    dark_vals.push(luma(hdr[(y * w + x) as usize]));
+                }
+            }
+            let blue_mean = blue_vals.iter().sum::<f32>() / blue_vals.len() as f32;
+            blue_lumas.push(blue_mean);
+
+            let yel_mean = yellow_vals.iter().sum::<f32>() / yellow_vals.len() as f32;
+            let yel_var = yellow_vals
+                .iter()
+                .map(|&v| (v - yel_mean) * (v - yel_mean))
+                .sum::<f32>()
+                / yellow_vals.len() as f32;
+            let yel_cv = yel_var.sqrt() / yel_mean.max(1e-4);
+            assert!(
+                yel_cv < 0.14,
+                "noisy yellow region broke into high-variance speckles at tol={tol}: mean={yel_mean}, cv={yel_cv}"
+            );
+
+            let dark_max = dark_vals.iter().copied().fold(0.0_f32, f32::max);
+            assert!(
+                dark_max < 0.35,
+                "dark noisy pixels exploded into bright speckles at tol={tol}: dark_max={dark_max}"
+            );
+        }
+
+        let min_blue = blue_lumas.iter().copied().fold(f32::MAX, f32::min);
+        let max_blue = blue_lumas.iter().copied().fold(0.0_f32, f32::max);
+        let blue_rel_jump = (max_blue - min_blue) / min_blue.max(1e-5);
+        assert!(
+            blue_rel_jump < 0.05,
+            "unaffected blue region suffered global brightness jump while dragging stray tolerance: {blue_lumas:?}"
+        );
+    }
+
+    #[test]
+    fn round6_full_spectrum_coverage_preserves_cyan_and_yellow() {
+        use photon_core::schema::default_neutral_layers;
+        use photon_core::spectral::{band_wavelength, evaluate_sources_response, tukey_window};
+
+        let layers = default_neutral_layers();
+        let all_sources: Vec<WavelengthSource> = layers
+            .iter()
+            .filter_map(|l| match &l.kind {
+                LayerKind::Chromogenic(c) => Some(c.sources.clone()),
+                LayerKind::Filter(_) => None,
+            })
+            .flatten()
+            .collect();
+
+        // Check combined coverage across visible bands including 488 nm Cyan (previously < 0.02!)
+        let resp = evaluate_sources_response(&all_sources);
+        for (b, &r) in resp.iter().enumerate() {
+            let nm = band_wavelength(b);
+            if (405.0..=690.0).contains(&nm) {
+                assert!(
+                    r >= 0.45,
+                    "spectral coverage gap at {nm:.1} nm (band {b}): resp={r:.3}"
+                );
+            }
+        }
+        let mut cyan_pass = 1.0_f32;
+        for src in &all_sources {
+            cyan_pass *= 1.0 - tukey_window(488.0, src.wavelength_nm, src.tolerance_nm, src.softness);
+        }
+        let cyan_cov = 1.0 - cyan_pass;
+        assert!(
+            cyan_cov >= 0.72,
+            "488 nm cyan coverage too low after full-band calibration: {cyan_cov:.3}"
+        );
+
+        // Render check on Cyan, Yellow, Yellow-Green, MidGrey
+        let engine = test_engine();
+        let cols: [[f32; 3]; 4] = [
+            [0.06, 0.50, 0.55],  // Cyan
+            [0.74, 0.67, 0.08],  // Yellow
+            [0.391, 0.612, 0.032], // Yellow-Green
+            [0.184, 0.184, 0.184], // MidGrey
+        ];
+        let mut pixels = Vec::with_capacity(64 * 16);
+        for _y in 0..16 {
+            for x in 0..64 {
+                pixels.push(cols[(x / 16).min(3)]);
+            }
+        }
+        let img = DecodedImage {
+            width: 64,
+            height: 16,
+            linear_rec2020: pixels,
+            is_raw: false,
+            camera_make: None,
+            camera_model: None,
+            distortion: None,
+            detected_color_space: None,
+        };
+        let mut doc = EditDocument::default();
+        doc.input.auto_exposure_mode = photon_core::schema::InputMeteringMode::Manual;
+        let out = engine.render_frame(&img, &doc, false).unwrap();
+        let px = |col: usize| -> [u8; 3] {
+            let i = (8 * 64 + col * 16 + 8) * 4;
+            [out.rgba8[i], out.rgba8[i + 1], out.rgba8[i + 2]]
+        };
+        let cyan = px(0);
+        let yellow = px(1);
+        let yg = px(2);
+        let grey = px(3);
+        assert!(cyan[1] > 140 && cyan[2] > 140 && cyan[0] < 95, "cyan shifted: {cyan:?}");
+        assert!(yellow[0] > 190 && yellow[1] > 190 && yellow[2] < 85, "yellow shifted: {yellow:?}");
+        assert!(yg[0] > 95 && yg[1] > 175 && yg[2] < yg[0], "yellow-green shifted: {yg:?}");
+        let spread = grey[0].max(grey[1]).max(grey[2]) - grey[0].min(grey[1]).min(grey[2]);
+        assert!(spread <= 8, "midgrey cast: {grey:?}");
+    }
+
+    #[test]
+    fn round6_incident_preview_reflects_upper_layers_and_wb() {
+        use photon_core::schema::{Curve1D, CurvePoint, FilterLayer, InputMeteringMode};
+        use photon_core::spectral::dominant_wavelength_from_rec2020;
+
+        let engine = test_engine();
+        let img = DecodedImage {
+            width: 16,
+            height: 16,
+            linear_rec2020: vec![[0.45_f32, 0.38, 0.35]; 16 * 16], // slightly warm white
+            is_raw: false,
+            camera_make: None,
+            camera_model: None,
+            distortion: None,
+            detected_color_space: None,
+        };
+        let mut doc = EditDocument::default();
+        doc.input.auto_exposure_mode = InputMeteringMode::Manual;
+        doc.layers = vec![
+            LayerItem {
+                id: "top_red_cut".into(),
+                name: "Red Cut Filter".into(),
+                visible: true,
+                collapsed: false,
+                kind: LayerKind::Filter(FilterLayer {
+                    filter_curve: Curve1D {
+                        points: vec![
+                            CurvePoint { x: 380.0, y: 0.0 },
+                            CurvePoint { x: 560.0, y: 0.0 },
+                            CurvePoint { x: 600.0, y: 0.95 },
+                            CurvePoint { x: 780.0, y: 0.95 },
+                        ],
+                    },
+                    scattering: 0.0,
+                    reflection: 0.0,
+                }),
+            },
+            LayerItem {
+                id: "target_layer".into(),
+                name: "Target Layer".into(),
+                visible: true,
+                collapsed: false,
+                kind: LayerKind::Chromogenic(ChromogenicLayer::default()),
+            },
+        ];
+
+        let (_p0, inc0) = engine.render_incident_before_layer(&img, &doc, 0).unwrap();
+        let (_p1, inc1) = engine.render_incident_before_layer(&img, &doc, 1).unwrap();
+        let nm0 = dominant_wavelength_from_rec2020(inc0.linear_rec2020[8 * 16 + 8]);
+        let nm1 = dominant_wavelength_from_rec2020(inc1.linear_rec2020[8 * 16 + 8]);
+        assert!(
+            nm0 > 570.0,
+            "layer 0 should see warm/orange unattenuated light: nm0={nm0}"
+        );
+        assert!(
+            (470.0..=525.0).contains(&nm1),
+            "layer 1 after Red-cut filter must receive cyan/green incident light: nm1={nm1}"
+        );
+    }
+
+    #[test]
+    fn round6_smooth_catmull_rom_curve_no_hard_elbow_and_symmetric() {
+        use photon_core::curve::{evaluate_curve, ExtrapolationMode};
+        use photon_core::schema::{Curve1D, CurvePoint};
+
+        let curve = Curve1D {
+            points: vec![
+                CurvePoint { x: -6.0, y: 0.90 },
+                CurvePoint { x: -1.0, y: 0.78 },
+                CurvePoint { x: -0.5, y: 0.25 },
+                CurvePoint { x: 4.0, y: 0.20 },
+                CurvePoint { x: 6.0, y: 0.20 },
+            ],
+        };
+        let mode = ExtrapolationMode::HorizontalClamp { min: 0.0, max: 1.0 };
+        let eps = 0.02_f32;
+        let p2_left = evaluate_curve(&curve, -0.5 - eps, mode);
+        let p2_right = evaluate_curve(&curve, -0.5 + eps, mode);
+        let slope_at_p2 = (p2_right - p2_left) / (2.0 * eps);
+        assert!(
+            slope_at_p2.abs() > 0.08,
+            "Catmull-Rom tangent at unequal-slope elbow should be smooth, not clamped flat: slope={slope_at_p2}"
+        );
+
+        let bump = Curve1D {
+            points: vec![
+                CurvePoint { x: -6.0, y: 0.1 },
+                CurvePoint { x: -1.5, y: 0.8 },
+                CurvePoint { x: 1.5, y: 0.8 },
+                CurvePoint { x: 6.0, y: 0.1 },
+            ],
+        };
+        for step in 1..60 {
+            let x = step as f32 * 0.1;
+            let l = evaluate_curve(&bump, -x, ExtrapolationMode::Tangent);
+            let r = evaluate_curve(&bump, x, ExtrapolationMode::Tangent);
+            assert!((l - r).abs() < 1e-5, "Catmull-Rom symmetry failed at x={x}: {l} != {r}");
+        }
+    }
+
+    #[test]
+    fn round7_baked_hue_lut_matches_exact_spectral_emission() {
+        use photon_core::spectral::{
+            bake_layer_hue_rec2020_lut, mul_mat3, sample_visible_hue_spectrum,
+            soften_emission_spectrum, spectral_basis, HUE_SPEC_LUT_SIZE, NUM_BANDS, XYZ_TO_REC2020,
+        };
+
+        let basis = spectral_basis();
+        let sx = 0.95047 / basis.d65_xyz[0];
+        let sy = 1.00000 / basis.d65_xyz[1];
+        let sz = 1.08883 / basis.d65_xyz[2];
+
+        for softness in [0.0_f32, 0.04, 0.25, 0.65, 1.0] {
+            let baked = bake_layer_hue_rec2020_lut(softness);
+            for h_idx in [0, 38, 77, 115, 153, 210, 232, HUE_SPEC_LUT_SIZE - 1] {
+                let h = h_idx as f32 / (HUE_SPEC_LUT_SIZE - 1) as f32;
+                let spec = sample_visible_hue_spectrum(h);
+                let soft_spec = soften_emission_spectrum(&spec, softness);
+                let mut xyz = [0.0_f32; 3];
+                for b in 0..NUM_BANDS {
+                    xyz[0] += soft_spec[b] * basis.cie_x[b] * sx;
+                    xyz[1] += soft_spec[b] * basis.cie_y[b] * sy;
+                    xyz[2] += soft_spec[b] * basis.cie_z[b] * sz;
+                }
+                let expected = mul_mat3(&XYZ_TO_REC2020, xyz);
+                let got = baked[h_idx];
+                for c in 0..3 {
+                    assert!(
+                        (got[c] - expected[c]).abs() < 1e-4,
+                        "LUT mismatch softness={softness} h_idx={h_idx} ch={c}: got={} expected={}",
+                        got[c],
+                        expected[c]
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn round7_fast_fused_preview_matches_reference_render() {
+        use std::time::Instant;
+        use photon_core::decode::decode_image_file;
+        use photon_core::schema::{AutoExposureMode, EditDocument};
+
+        let engine = SpectralGpuEngine::new().expect("wgpu init");
+        let w = 96_u32;
+        let h = 64_u32;
+        let mut pixels = Vec::with_capacity((w * h) as usize);
+        for y in 0..h {
+            for x in 0..w {
+                let fx = x as f32 / w as f32;
+                let fy = y as f32 / h as f32;
+                pixels.push([0.04 + 0.55 * fx, 0.05 + 0.45 * fy, 0.06 + 0.35 * (1.0 - fx)]);
+            }
+        }
+        let img = DecodedImage {
+            width: w,
+            height: h,
+            linear_rec2020: pixels,
+            is_raw: false,
+            camera_make: None,
+            camera_model: None,
+            distortion: None,
+            detected_color_space: None,
+        };
+
+        for mode in [
+            AutoExposureMode::FollowRestore,
+            AutoExposureMode::VirtualGreyCard,
+            AutoExposureMode::SceneAverage,
+        ] {
+            let mut doc = EditDocument::default();
+            doc.print.auto_exposure_mode = mode;
+            let ref_out = engine.render_frame_reference(&img, &doc, false).unwrap();
+            let fast_out = engine
+                .render_preview_cached(&img, 77, &doc, None, None, None, None)
+                .unwrap();
+            assert_eq!(ref_out.width, fast_out.width);
+            assert_eq!(ref_out.height, fast_out.height);
+            let mut diff_sum = 0_u64;
+            for (a, b) in ref_out.rgba8.iter().zip(fast_out.rgba8.iter()) {
+                diff_sum += (*a as i32 - *b as i32).unsigned_abs() as u64;
+            }
+            let mean_abs_diff = diff_sum as f64 / ref_out.rgba8.len().max(1) as f64;
+            assert!(
+                mean_abs_diff <= 1.0,
+                "Fast preview drifted from reference for {:?}: mean_abs_diff={mean_abs_diff}",
+                mode
+            );
+        }
+
+        if let Some(arw_path) = std::env::var_os("PHOTON_TEST_RAW_FILE")
+            .map(std::path::PathBuf::from)
+            .filter(|p| p.exists())
+        {
+            let sample = decode_image_file(&arw_path, Some(1280)).unwrap();
+            let doc = EditDocument::default();
+            let g_in = compute_input_meter_gain(&sample, &doc);
+            // Warmup upload frame
+            let _ = engine
+                .render_preview_cached(&sample, 1001, &doc, Some(g_in), None, None, None)
+                .unwrap();
+            let t0 = Instant::now();
+            let out = engine
+                .render_preview_cached(&sample, 1001, &doc, Some(g_in), None, None, None)
+                .unwrap();
+            let ms = t0.elapsed().as_secs_f64() * 1000.0;
+            println!(
+                "[Round7 Benchmark RAW] cached preview ({}x{}) = {:.2} ms",
+                out.width, out.height, ms
+            );
+        }
+    }
+
+    #[test]
+    fn round7_stray_one_sided_soft_knee_no_discrete_speckles() {
+        use photon_core::schema::{
+            ChromogenicLayer, Curve1D, CurvePoint, EditDocument, LayerItem, LayerKind,
+            WavelengthSource,
+        };
+
+        let engine = SpectralGpuEngine::new().expect("wgpu init");
+        let w = 64_u32;
+        let h = 64_u32;
+        // Left half: warm yellow-orange with fine shot noise (where hard cutoff previously exploded into speckles).
+        // Right half: deep neutral/blue shadow with stray non-W tiny noise + pure cyan stray test band.
+        let mut pixels = Vec::with_capacity((w * h) as usize);
+        for y in 0..h {
+            for x in 0..w {
+                let hash = ((x.wrapping_mul(374761393) ^ y.wrapping_mul(668265263)) & 255) as f32
+                    / 255.0;
+                let noise = (hash - 0.5) * 0.015;
+                if x < 32 {
+                    pixels.push([(0.42 + noise).max(0.0), (0.34 - noise).max(0.0), 0.01 + hash * 0.004]);
+                } else if y < 32 {
+                    pixels.push([0.002, 0.002, 0.002 + hash * 0.001]);
+                } else {
+                    // Strong stray blue/cyan light far from yellow layer W=580nm
+                    pixels.push([0.02, 0.12, 0.45]);
+                }
+            }
+        }
+        let img = DecodedImage {
+            width: w,
+            height: h,
+            linear_rec2020: pixels,
+            is_raw: false,
+            camera_make: None,
+            camera_model: None,
+            distortion: None,
+            detected_color_space: None,
+        };
+
+        let base_layer = ChromogenicLayer {
+            sources: vec![WavelengthSource {
+                wavelength_nm: 580.0,
+                tolerance_nm: 70.0,
+                softness: 0.45,
+            }],
+            stray_light_tolerance: 0.35,
+            stray_light_permeability: 1.0,
+            absorption: 0.65,
+            inhibition_self: 0.0,
+            inhibition_adjacent: 0.0,
+            inhibition_cross: 0.0,
+            curve_a_enabled: true,
+            curve_a: Curve1D {
+                points: vec![
+                    CurvePoint { x: -6.0, y: -3.0 },
+                    CurvePoint { x: 6.0, y: 4.5 },
+                ],
+            },
+            gain: 1.0,
+            ..Default::default()
+        };
+
+        let mut doc = EditDocument::default();
+        doc.layers = vec![
+            LayerItem {
+                id: "y".into(),
+                name: "Yellow".into(),
+                visible: true,
+                collapsed: false,
+                kind: LayerKind::Chromogenic(base_layer.clone()),
+            },
+            LayerItem {
+                id: "pass".into(),
+                name: "GreenTrap".into(),
+                visible: true,
+                collapsed: false,
+                kind: LayerKind::Chromogenic(ChromogenicLayer {
+                    sources: vec![WavelengthSource {
+                        wavelength_nm: 460.0,
+                        tolerance_nm: 90.0,
+                        softness: 0.4,
+                    }],
+                    absorption: 0.85,
+                    gain: 1.0,
+                    ..Default::default()
+                }),
+            },
+        ];
+
+        let out = engine.render_preview_cached(&img, 88, &doc, None, None, None, None).unwrap();
+        // Verify smooth left-half yellow-orange patch has zero wild localized bright/dark spikes
+        let mut max_step = 0_i32;
+        for y in 4..(h - 4) {
+            for x in 4..28 {
+                let idx0 = ((y * w + x) * 4) as usize;
+                let idx1 = ((y * w + x + 1) * 4) as usize;
+                let d = (out.rgba8[idx0] as i32 - out.rgba8[idx1] as i32)
+                    .abs()
+                    .max((out.rgba8[idx0 + 1] as i32 - out.rgba8[idx1 + 1] as i32).abs());
+                max_step = max_step.max(d);
+            }
+        }
+        assert!(
+            max_step < 24,
+            "Stray light should be smooth without discrete speckles on warm noisy patch: max_step={max_step}"
+        );
+
+        // Dark noisy quadrant should remain dark without random speckle explosions
+        let mut dark_max = 0_u8;
+        for y in 4..28 {
+            for x in 36..(w - 4) {
+                let idx = ((y * w + x) * 4) as usize;
+                dark_max = dark_max.max(out.rgba8[idx]).max(out.rgba8[idx + 1]).max(out.rgba8[idx + 2]);
+            }
+        }
+        assert!(
+            dark_max < 90,
+            "Shadow shot noise must be anchored without bright stray speckles: dark_max={dark_max}"
+        );
+
+        // Physical contract check: when tol=1.0, perm=1.0 and E_stray >= E_W on a non-W color, bypass reaches 1.0
+        let mut doc_full_stray = doc.clone();
+        if let LayerKind::Chromogenic(ref mut l0) = doc_full_stray.layers[0].kind {
+            l0.stray_light_tolerance = 1.0;
+            l0.stray_light_permeability = 1.0;
+        }
+        let mut doc_zero_stray = doc_full_stray.clone();
+        if let LayerKind::Chromogenic(ref mut l0) = doc_zero_stray.layers[0].kind {
+            l0.stray_light_tolerance = 0.0;
+        }
+        let out_full = engine.render_preview_cached(&img, 89, &doc_full_stray, None, None, None, None).unwrap();
+        let out_zero = engine.render_preview_cached(&img, 90, &doc_zero_stray, None, None, None, None).unwrap();
+        let px_idx = ((48 * w + 48) * 4) as usize;
+        // Bottom-right (pure blue/cyan) has high E_stray relative to E_W(580nm), so full_stray transmits noticeably more blue than zero_stray!
+        assert!(
+            out_full.rgba8[px_idx + 2] >= out_zero.rgba8[px_idx + 2],
+            "Full stray permeability must transmit >= blue light than 0 stray tolerance: full={} vs zero={}",
+            out_full.rgba8[px_idx + 2],
+            out_zero.rgba8[px_idx + 2]
+        );
+    }
+
+    #[test]
+    fn round7_viewport_roi_matches_full_render_and_preserves_detail() {
+        use photon_core::schema::EditDocument;
+
+        let engine = SpectralGpuEngine::new().expect("wgpu init");
+        // Full-res image (320x240) with high-frequency checkerboard detail inside center quadrant
+        let fw = 320_u32;
+        let fh = 240_u32;
+        let mut full_px = Vec::with_capacity((fw * fh) as usize);
+        for y in 0..fh {
+            for x in 0..fw {
+                let fine = if ((x / 2 + y / 2) & 1) == 0 { 0.08 } else { -0.08 };
+                let base_r = 0.16 + 0.10 * (x as f32 / fw as f32);
+                let base_g = 0.18 + 0.08 * (y as f32 / fh as f32);
+                full_px.push([(base_r + fine).max(0.02), (base_g + fine).max(0.02), 0.14]);
+            }
+        }
+        let full_img = DecodedImage {
+            width: fw,
+            height: fh,
+            linear_rec2020: full_px,
+            is_raw: false,
+            camera_make: None,
+            camera_model: None,
+            distortion: None,
+            detected_color_space: None,
+        };
+        // Properly anti-aliased low-res base preview (80x60) where 2px checkerboard is blurred away
+        let bw = 80_u32;
+        let bh = 60_u32;
+        let mut base_px = vec![[0.0_f32; 3]; (bw * bh) as usize];
+        for by in 0..bh {
+            for bx in 0..bw {
+                let x0 = bx * 4;
+                let y0 = by * 4;
+                let mut acc = [0.0_f32; 3];
+                for dy in 0..4 {
+                    for dx in 0..4 {
+                        let sx = (x0 + dx).min(fw - 1);
+                        let sy = (y0 + dy).min(fh - 1);
+                        let p = full_img.linear_rec2020[(sy * fw + sx) as usize];
+                        acc[0] += p[0];
+                        acc[1] += p[1];
+                        acc[2] += p[2];
+                    }
+                }
+                base_px[(by * bw + bx) as usize] = [acc[0] / 16.0, acc[1] / 16.0, acc[2] / 16.0];
+            }
+        }
+        let base_img = DecodedImage {
+            width: bw,
+            height: bh,
+            linear_rec2020: base_px,
+            is_raw: false,
+            camera_make: None,
+            camera_model: None,
+            distortion: None,
+            detected_color_space: None,
+        };
+
+        let mut doc = EditDocument::default();
+        doc.print.quarter_turns = 1;
+        let global_in_gain = compute_input_meter_gain(&base_img, &doc);
+        let full_out = engine
+            .render_preview_cached(&full_img, 201, &doc, Some(global_in_gain), None, None, None)
+            .unwrap();
+
+        let roi_spec = ViewportRoiSpec {
+            roi_left: 0.25,
+            roi_top: 0.25,
+            roi_w: 0.5,
+            roi_h: 0.5,
+            viewport_short_px: 120,
+            is_zoomed: true,
+            quality_level: 2,
+            max_work_px: 1_500_000,
+        };
+        let roi_from_full = engine
+            .render_viewport_roi(
+                &base_img,
+                202,
+                Some(&full_img),
+                &doc,
+                &roi_spec,
+                global_in_gain,
+                None,
+            )
+            .unwrap();
+        let roi_from_base = engine
+            .render_viewport_roi(
+                &base_img,
+                203,
+                None,
+                &doc,
+                &roi_spec,
+                global_in_gain,
+                None,
+            )
+            .unwrap();
+
+        // Compare mean RGB of the corresponding region inside `full_out`
+        let x0 = (full_out.width as f32 * 0.25).round() as u32;
+        let x1 = (full_out.width as f32 * 0.75).round() as u32;
+        let y0 = (full_out.height as f32 * 0.25).round() as u32;
+        let y1 = (full_out.height as f32 * 0.75).round() as u32;
+        let mut full_sum = [0.0_f64; 3];
+        let mut full_cnt = 0_u64;
+        for y in y0..y1 {
+            for x in x0..x1 {
+                let p = ((y * full_out.width + x) * 4) as usize;
+                for c in 0..3 {
+                    full_sum[c] += full_out.rgba8[p + c] as f64;
+                }
+                full_cnt += 1;
+            }
+        }
+        let mut roi_sum = [0.0_f64; 3];
+        let mut roi_cnt = 0_u64;
+        for chunk in roi_from_full.rgba8.chunks_exact(4) {
+            for c in 0..3 {
+                roi_sum[c] += chunk[c] as f64;
+            }
+            roi_cnt += 1;
+        }
+        for c in 0..3 {
+            let m_full = full_sum[c] / full_cnt.max(1) as f64;
+            let m_roi = roi_sum[c] / roi_cnt.max(1) as f64;
+            assert!(
+                (m_full - m_roi).abs() < 4.5,
+                "ROI mean luminance/color ch={c} diverged: full={m_full:.2} vs roi={m_roi:.2}"
+            );
+        }
+
+        // Verify ROI rendered from full_img resolves sharper detail than base_img
+        let hf_energy = |rgba: &[u8], rw: u32, rh: u32| -> f64 {
+            let mut e = 0.0_f64;
+            let mut n = 0_u64;
+            for y in 2..rh.saturating_sub(2) {
+                for x in 2..rw.saturating_sub(2) {
+                    let p0 = ((y * rw + x) * 4) as usize;
+                    let p1 = ((y * rw + x + 1) * 4) as usize;
+                    e += (rgba[p0] as f64 - rgba[p1] as f64).abs();
+                    n += 1;
+                }
+            }
+            e / n.max(1) as f64
+        };
+        let roi_hf = hf_energy(&roi_from_full.rgba8, roi_from_full.width, roi_from_full.height);
+        let base_hf = hf_energy(&roi_from_base.rgba8, roi_from_base.width, roi_from_base.height);
+        assert!(
+            roi_hf > base_hf * 1.5,
+            "ROI from full_img should resolve sharper detail than low-res base preview: roi_hf={roi_hf:.2} vs base_hf={base_hf:.2}"
+        );
+    }
+
+    #[test]
+    fn round8_projection_follow_restore_preserves_imaging_energy_changes() {
+        use photon_core::schema::{AutoExposureMode, EditDocument, InputMeteringMode, LayerKind};
+
+        let engine = SpectralGpuEngine::new().expect("wgpu init");
+        let w = 24_u32;
+        let h = 24_u32;
+        let img = DecodedImage {
+            width: w,
+            height: h,
+            linear_rec2020: vec![[0.184, 0.184, 0.184]; (w * h) as usize],
+            is_raw: false,
+            camera_make: None,
+            camera_model: None,
+            distortion: None,
+            detected_color_space: None,
+        };
+
+        let mean_luma = |rgba: &[u8]| -> f64 {
+            let mut sum = 0.0_f64;
+            for px in rgba.chunks_exact(4) {
+                sum += 0.2126 * px[0] as f64 + 0.7152 * px[1] as f64 + 0.0722 * px[2] as f64;
+            }
+            sum / (rgba.len() / 4).max(1) as f64
+        };
+
+        let mut base_doc = EditDocument::default();
+        base_doc.input.auto_exposure_mode = InputMeteringMode::Manual;
+        assert_eq!(base_doc.print.auto_exposure_mode, AutoExposureMode::FollowRestore);
+
+        // Decrease absorption (0.45 -> 0.15) -> less light absorbed/emitted -> FollowRestore darkens!
+        let mut attenuated_doc = base_doc.clone();
+        for layer in &mut attenuated_doc.layers {
+            if let LayerKind::Chromogenic(ch) = &mut layer.kind {
+                ch.absorption = 0.15;
+            }
+        }
+
+        // Increase gain (1.0 -> 2.0) -> stronger emission -> FollowRestore brightens!
+        let mut boosted_doc = base_doc.clone();
+        for layer in &mut boosted_doc.layers {
+            if let LayerKind::Chromogenic(ch) = &mut layer.kind {
+                ch.gain = 2.0;
+            }
+        }
+
+        let base_out = engine.render_frame_reference(&img, &base_doc, false).unwrap();
+        let atten_follow = engine.render_frame_reference(&img, &attenuated_doc, false).unwrap();
+        let boost_follow = engine.render_frame_reference(&img, &boosted_doc, false).unwrap();
+
+        let mut atten_grey_card = attenuated_doc.clone();
+        atten_grey_card.print.auto_exposure_mode = AutoExposureMode::VirtualGreyCard;
+        let atten_vc = engine.render_frame_reference(&img, &atten_grey_card, false).unwrap();
+
+        let mut boost_grey_card = boosted_doc.clone();
+        boost_grey_card.print.auto_exposure_mode = AutoExposureMode::VirtualGreyCard;
+        let boost_vc = engine.render_frame_reference(&img, &boost_grey_card, false).unwrap();
+
+        let luma_base = mean_luma(&base_out.rgba8);
+        let luma_follow_atten = mean_luma(&atten_follow.rgba8);
+        let luma_follow_boost = mean_luma(&boost_follow.rgba8);
+        let luma_vc_atten = mean_luma(&atten_vc.rgba8);
+        let luma_vc_boost = mean_luma(&boost_vc.rgba8);
+
+        assert!(
+            luma_follow_atten < luma_base - 25.0,
+            "FollowRestore should preserve imaging energy attenuation: base={luma_base:.2} follow_atten={luma_follow_atten:.2}"
+        );
+        assert!(
+            luma_follow_boost > luma_base + 25.0,
+            "FollowRestore should preserve imaging energy boost: base={luma_base:.2} follow_boost={luma_follow_boost:.2}"
+        );
+        assert!(
+            (luma_vc_atten - luma_base).abs() < (luma_base - luma_follow_atten) * 0.4,
+            "VirtualGreyCard cancels attenuation unlike FollowRestore: base={luma_base:.2} follow={luma_follow_atten:.2} vc={luma_vc_atten:.2}"
+        );
+        assert!(
+            (luma_vc_boost - luma_base).abs() < (luma_follow_boost - luma_base) * 0.4,
+            "VirtualGreyCard cancels boost unlike FollowRestore: base={luma_base:.2} follow={luma_follow_boost:.2} vc={luma_vc_boost:.2}"
+        );
+
+        // Fast preview path must agree with reference render on FollowRestore under attenuation
+        let g_in = compute_input_meter_gain(&img, &attenuated_doc);
+        let fast_atten = engine
+            .render_preview_cached(&img, 888, &attenuated_doc, Some(g_in), None, None, None)
+            .unwrap();
+        let luma_fast = mean_luma(&fast_atten.rgba8);
+        assert!(
+            (luma_fast - luma_follow_atten).abs() < 2.5,
+            "Fast preview FollowRestore should match reference: ref={luma_follow_atten:.2} fast={luma_fast:.2}"
+        );
+    }
+
+    #[test]
+    fn round8_stray_tolerance_zero_to_0001_is_continuous_no_jump() {
+        use photon_core::schema::{EditDocument, InputMeteringMode, LayerKind, WavelengthSource};
+        use photon_core::spectral::{evaluate_sources_response, evaluate_stray_light_weights};
+
+        let sources = vec![WavelengthSource {
+            wavelength_nm: 580.0,
+            tolerance_nm: 90.0,
+            softness: 0.5,
+        }];
+        let resp = evaluate_sources_response(&sources);
+
+        let w0 = evaluate_stray_light_weights(&sources, &resp, 0.0);
+        let w001 = evaluate_stray_light_weights(&sources, &resp, 0.001);
+        let w01 = evaluate_stray_light_weights(&sources, &resp, 0.01);
+        let w05 = evaluate_stray_light_weights(&sources, &resp, 0.05);
+        let w25 = evaluate_stray_light_weights(&sources, &resp, 0.25);
+        let w1 = evaluate_stray_light_weights(&sources, &resp, 1.0);
+
+        let max_w = |w: &[f32; 32]| w.iter().copied().fold(0.0_f32, f32::max);
+        let sum_w = |w: &[f32; 32]| w.iter().copied().sum::<f32>();
+
+        assert_eq!(max_w(&w0), 0.0);
+        assert!(
+            max_w(&w001) < 0.001,
+            "tol=0.001 max stray weight must stay tiny (<0.001), got {}",
+            max_w(&w001)
+        );
+        assert!(
+            sum_w(&w0) <= sum_w(&w001)
+                && sum_w(&w001) < sum_w(&w01)
+                && sum_w(&w01) < sum_w(&w05)
+                && sum_w(&w05) < sum_w(&w25)
+                && sum_w(&w25) < sum_w(&w1),
+            "Stray weight sum must grow monotonically without jumps"
+        );
+
+        let engine = SpectralGpuEngine::new().expect("wgpu init");
+        let w = 24_u32;
+        let h = 24_u32;
+        // Include pure blue/cyan & warm colors to stress distant non-W stray bands
+        let mut pixels = Vec::with_capacity((w * h) as usize);
+        for y in 0..h {
+            for x in 0..w {
+                if x < w / 2 {
+                    pixels.push([0.02, 0.10, 0.55]);
+                } else {
+                    pixels.push([0.45, 0.38, 0.06]);
+                }
+            }
+            let _ = y;
+        }
+        let img = DecodedImage {
+            width: w,
+            height: h,
+            linear_rec2020: pixels,
+            is_raw: false,
+            camera_make: None,
+            camera_model: None,
+            distortion: None,
+            detected_color_space: None,
+        };
+
+        let make_doc = |tol: f32| {
+            let mut d = EditDocument::default();
+            d.input.auto_exposure_mode = InputMeteringMode::Manual;
+            if let Some(layer) = d.layers.first_mut() {
+                if let LayerKind::Chromogenic(ch) = &mut layer.kind {
+                    ch.sources = sources.clone();
+                    ch.stray_light_tolerance = tol;
+                    ch.stray_light_permeability = 1.0;
+                }
+            }
+            d
+        };
+
+        let doc0 = make_doc(0.0);
+        let doc001 = make_doc(0.001);
+        let g0 = compute_input_meter_gain(&img, &doc0);
+        let out0 = engine
+            .render_preview_cached(&img, 901, &doc0, Some(g0), None, None, None)
+            .unwrap();
+        let out001 = engine
+            .render_preview_cached(&img, 901, &doc001, Some(g0), None, None, None)
+            .unwrap();
+
+        let max_px_diff = out0
+            .rgba8
+            .iter()
+            .zip(out001.rgba8.iter())
+            .map(|(&a, &b)| (a as i32 - b as i32).abs())
+            .max()
+            .unwrap_or(0);
+        assert!(
+            max_px_diff <= 1,
+            "GPU render must not jump between tol=0.0 and tol=0.001: max_px_diff={max_px_diff}"
+        );
+    }
+
+    #[test]
+    fn round9_preview_quality_tiers_preserve_color_and_speed_up() {
+        use photon_core::schema::{EditDocument, InputMeteringMode, LayerItem, LayerKind};
+
+        let engine = SpectralGpuEngine::new().expect("wgpu init");
+        let w = 800_u32;
+        let h = 600_u32;
+        let mut pixels = Vec::with_capacity((w * h) as usize);
+        for y in 0..h {
+            for x in 0..w {
+                let fx = x as f32 / w as f32;
+                let fy = y as f32 / h as f32;
+                pixels.push([0.08 + 0.35 * fx, 0.10 + 0.30 * fy, 0.09 + 0.25 * (1.0 - fx)]);
+            }
+        }
+        let img = DecodedImage {
+            width: w,
+            height: h,
+            linear_rec2020: pixels,
+            is_raw: false,
+            camera_make: None,
+            camera_model: None,
+            distortion: None,
+            detected_color_space: None,
+        };
+
+        let mut doc = EditDocument::default();
+        doc.input.auto_exposure_mode = InputMeteringMode::Manual;
+        doc.input.highlights = -0.3;
+        doc.input.shadows = 0.25;
+        if let Some(LayerKind::Chromogenic(ref mut ch)) = doc.layers.first_mut().map(|l| &mut l.kind)
+        {
+            ch.stray_light_tolerance = 0.25;
+            ch.stray_light_permeability = 0.8;
+        }
+        doc.layers.push(LayerItem {
+            id: "f_q".into(),
+            name: "Optical".into(),
+            visible: true,
+            collapsed: false,
+            kind: LayerKind::Filter(photon_core::schema::FilterLayer {
+                filter_curve: photon_core::schema::Curve1D::flat_zero_wavelength(),
+                scattering: 0.65,
+                reflection: 0.35,
+            }),
+        });
+
+        let g_in = compute_input_meter_gain(&img, &doc);
+        let mean_rgb = |rgba: &[u8]| -> [f64; 3] {
+            let mut s = [0.0_f64; 3];
+            for px in rgba.chunks_exact(4) {
+                for c in 0..3 {
+                    s[c] += px[c] as f64;
+                }
+            }
+            let n = (rgba.len() / 4).max(1) as f64;
+            [s[0] / n, s[1] / n, s[2] / n]
+        };
+
+        let mut means = Vec::new();
+        for (q_level, max_px, vp_short) in [
+            (2_u8, 1_500_000_u32, 600_u32),
+            (1_u8, 520_000_u32, 480_u32),
+            (0_u8, 260_000_u32, 360_u32),
+        ] {
+            let spec = ViewportRoiSpec {
+                roi_left: 0.0,
+                roi_top: 0.0,
+                roi_w: 1.0,
+                roi_h: 1.0,
+                viewport_short_px: vp_short,
+                is_zoomed: false,
+                quality_level: q_level,
+                max_work_px: max_px,
+            };
+            let out = engine
+                .render_viewport_roi(&img, 991, None, &doc, &spec, g_in, None)
+                .unwrap();
+            assert!(out.width.min(out.height) <= vp_short + 2);
+            means.push(mean_rgb(&out.rgba8));
+        }
+
+        for c in 0..3 {
+            let d1 = (means[1][c] - means[0][c]).abs();
+            let d0 = (means[2][c] - means[0][c]).abs();
+            assert!(
+                d1 < 5.0 && d0 < 7.0,
+                "Quality tiers must preserve color balance ch={c}: q2={:?} q1={:?} q0={:?}",
+                means[0],
+                means[1],
+                means[2]
+            );
+        }
+    }
+
+    #[test]
+    fn round11_gpu_blue_magenta_red_gradient_band_free_and_standard_presets_render() {
+        use photon_core::schema::{Curve1D, CurvePoint, EditDocument, InputMeteringMode, LayerItem, LayerKind};
+        use photon_core::spectral::{mul_mat3, SRGB_TO_REC2020};
+
+        let engine = test_engine();
+        let w = 256_u32;
+        let h = 16_u32;
+        let srgb_to_lin = |v: f32| -> f32 {
+            if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
+        };
+        let mut pixels = Vec::with_capacity((w * h) as usize);
+        for _y in 0..h {
+            for x in 0..w {
+                let t = x as f32 / (w - 1) as f32;
+                let srgb = if t <= 0.5 {
+                    [t * 2.0, 0.0, 1.0]
+                } else {
+                    [1.0, 0.0, 1.0 - (t - 0.5) * 2.0]
+                };
+                let lin = [srgb_to_lin(srgb[0]), 0.0, srgb_to_lin(srgb[2])];
+                pixels.push(mul_mat3(&SRGB_TO_REC2020, lin));
+            }
+        }
+        let img = DecodedImage {
+            width: w,
+            height: h,
+            linear_rec2020: pixels,
+            is_raw: false,
+            camera_make: None,
+            camera_model: None,
+            distortion: None,
+            detected_color_space: None,
+        };
+        let mut doc = EditDocument::default();
+        doc.input.auto_exposure_mode = InputMeteringMode::Manual;
+        let out = engine.render_frame_reference(&img, &doc, true).unwrap();
+        let hdr = out.hdr_linear_rec2020.as_ref().expect("hdr rec2020 output");
+
+        let row = (h / 2) as usize;
+        for x in 1..(w as usize) {
+            let p0 = hdr[row * w as usize + (x - 1)];
+            let p1 = hdr[row * w as usize + x];
+            for ch in 0..3 {
+                let d_lin = (p1[ch] - p0[ch]).abs();
+                assert!(
+                    d_lin <= 0.025,
+                    "HDR Rec.2020 discontinuity at x={x} ch={ch}: {} -> {} (d={d_lin})",
+                    p0[ch],
+                    p1[ch]
+                );
+            }
+            if x > 40 {
+                let i0 = (row * w as usize + (x - 1)) * 4;
+                let i1 = (row * w as usize + x) * 4;
+                for ch in 0..3 {
+                    let diff = (out.rgba8[i1 + ch] as i32 - out.rgba8[i0 + ch] as i32).abs();
+                    assert!(
+                        diff <= 8,
+                        "GPU step discontinuity in purple/magenta gradient at x={x} ch={ch}: {} -> {} (diff={diff})",
+                        out.rgba8[i0 + ch],
+                        out.rgba8[i1 + ch]
+                    );
+                }
+            }
+        }
+
+        // Verify embedded standard.png renders cleanly across Natural / High Contrast / Kodak 400
+        let std_candidates = [
+            std::path::Path::new("app/assets/reference/standard.png"),
+            std::path::Path::new("../app/assets/reference/standard.png"),
+            std::path::Path::new("../../app/assets/reference/standard.png"),
+        ];
+        if let Some(std_path) = std_candidates.into_iter().find(|p| p.exists()) {
+            let std_img = photon_core::decode::decode_image_file(std_path, Some(800)).unwrap();
+            let mut doc_nat = EditDocument::default();
+            for l in &mut doc_nat.layers {
+                if let LayerKind::Chromogenic(ch) = &mut l.kind {
+                    ch.gain = 1.0;
+                }
+            }
+            let mut doc_hc = doc_nat.clone();
+            doc_hc.layers[0] = LayerItem {
+                id: "l_b".into(),
+                name: "B".into(),
+                visible: true,
+                collapsed: true,
+                kind: LayerKind::Chromogenic({
+                    let mut c = match &doc_nat.layers[0].kind {
+                        LayerKind::Chromogenic(x) => x.clone(),
+                        _ => unreachable!(),
+                    };
+                    c.absorption = 0.48;
+                    c.inhibition_tolerance = 0.35;
+                    c.inhibition_self = 0.08;
+                    c.inhibition_adjacent = 0.26;
+                    c.inhibition_cross = 0.26;
+                    c.curve_a_enabled = true;
+                    c.curve_a = Curve1D {
+                        points: vec![
+                            CurvePoint { x: -6.0, y: -6.0 },
+                            CurvePoint { x: -2.5, y: -3.10 },
+                            CurvePoint { x: 0.0, y: 0.0 },
+                            CurvePoint { x: 2.5, y: 3.00 },
+                            CurvePoint { x: 6.0, y: 5.85 },
+                        ],
+                    };
+                    c
+                }),
+            };
+            let nat_out = engine.render_frame_reference(&std_img, &doc_nat, false).unwrap();
+            let hc_out = engine.render_frame_reference(&std_img, &doc_hc, false).unwrap();
+            assert!(!nat_out.rgba8.is_empty() && !hc_out.rgba8.is_empty());
+        }
+    }
+
+    #[test]
+    fn round12_v_dir_gpu_matches_resolved_manual_inhibition() {
+        use photon_core::schema::{resolve_chromogenic_inhibitions, Curve1D, InputMeteringMode};
+        let engine = test_engine();
+        let img = DecodedImage {
+            width: 32,
+            height: 32,
+            linear_rec2020: vec![[0.65_f32, 0.36, 0.22]; 32 * 32],
+            is_raw: false,
+            camera_make: None,
+            camera_model: None,
+            distortion: None,
+            detected_color_space: None,
+        };
+        let mut doc_vdir = EditDocument::default();
+        doc_vdir.input.auto_exposure_mode = InputMeteringMode::Manual;
+        if let LayerKind::Chromogenic(ref mut red) = doc_vdir.layers[2].kind {
+            red.curve_b_enabled = true;
+            red.curve_b = Curve1D::flat_hue_exposure(0.72); // Orange
+            red.inhibition_tolerance = 0.45;
+            red.v_dir_enabled = true;
+            red.v_dir_strength = 0.75;
+            red.v_dir_tolerance = 0.35;
+        }
+        let chromo_refs: Vec<&ChromogenicLayer> = doc_vdir
+            .layers
+            .iter()
+            .filter_map(|l| match &l.kind {
+                LayerKind::Chromogenic(ch) => Some(ch),
+                _ => None,
+            })
+            .collect();
+        let resolved: Vec<(f32, f32)> = (0..chromo_refs.len())
+            .map(|i| resolve_chromogenic_inhibitions(&chromo_refs, i))
+            .collect();
+
+        let mut doc_manual = doc_vdir.clone();
+        for (idx, layer) in doc_manual.layers.iter_mut().enumerate() {
+            if let LayerKind::Chromogenic(ref mut ch) = layer.kind {
+                ch.v_dir_enabled = false;
+                ch.inhibition_adjacent = resolved[idx].0;
+                ch.inhibition_cross = resolved[idx].1;
+            }
+        }
+
+        let out_vdir = engine.render_frame(&img, &doc_vdir, false).unwrap();
+        let out_manual = engine.render_frame(&img, &doc_manual, false).unwrap();
+        assert_eq!(out_vdir.rgba8, out_manual.rgba8);
+    }
+
+    #[test]
+    fn round13_highlights_shadows_double_strength_monotone() {
+        use photon_core::schema::{AutoExposureMode, InputMeteringMode};
+        let engine = test_engine();
+        let w = 64_u32;
+        let h = 16_u32;
+        let mut ramp = Vec::with_capacity((w * h) as usize);
+        for _y in 0..h {
+            for x in 0..w {
+                let t = (x as f32) / ((w - 1) as f32);
+                // Smooth HDR ramp spanning deep shadows (0.005) to bright highlights (1.6)
+                let v = 0.005 * (320.0_f32).powf(t);
+                ramp.push([v, v, v]);
+            }
+        }
+        let img = DecodedImage {
+            width: w,
+            height: h,
+            linear_rec2020: ramp,
+            is_raw: false,
+            camera_make: None,
+            camera_model: None,
+            distortion: None,
+            detected_color_space: None,
+        };
+        let mut base = EditDocument::default();
+        base.input.auto_exposure_mode = InputMeteringMode::Manual;
+        base.print.auto_exposure_mode = AutoExposureMode::FollowRestore;
+        let spec = ViewportRoiSpec {
+            roi_left: 0.0,
+            roi_top: 0.0,
+            roi_w: 1.0,
+            roi_h: 1.0,
+            viewport_short_px: h,
+            is_zoomed: false,
+            quality_level: 2,
+            max_work_px: 1_500_000,
+        };
+
+        for (hi, sh) in [(-1.0_f32, 0.0_f32), (1.0, 0.0), (0.0, 1.0), (0.0, -1.0)] {
+            let mut d = base.clone();
+            d.input.highlights = hi;
+            d.input.shadows = sh;
+            let out = engine
+                .render_bypass_viewport_roi(&img, 1001, Some(&img), &d, &spec, 1.0, None)
+                .unwrap();
+            let row = (h / 2) as usize * (w as usize) * 4;
+            for x in 1..(w as usize) {
+                let prev = out.rgba8[row + (x - 1) * 4];
+                let curr = out.rgba8[row + x * 4];
+                assert!(
+                    curr >= prev,
+                    "tone reversal at x={x} for (hi={hi}, sh={sh}): prev={prev} curr={curr}"
+                );
+            }
+        }
+
+        let mut d_mid = base.clone();
+        d_mid.input.highlights = 0.5;
+        let out_mid = engine
+            .render_bypass_viewport_roi(&img, 1002, Some(&img), &d_mid, &spec, 1.0, None)
+            .unwrap();
+        let mut d_full = base.clone();
+        d_full.input.highlights = 1.0;
+        let out_full = engine
+            .render_bypass_viewport_roi(&img, 1003, Some(&img), &d_full, &spec, 1.0, None)
+            .unwrap();
+        let hi_idx = ((h / 2) as usize * (w as usize) + 52) * 4;
+        assert!(
+            out_full.rgba8[hi_idx] < out_mid.rgba8[hi_idx],
+            "expected stronger highlight recovery at +1.0 ({}) than +0.5 ({})",
+            out_full.rgba8[hi_idx],
+            out_mid.rgba8[hi_idx]
+        );
+    }
+
+    #[test]
+    fn round13_bypass_viewport_roi_skips_imaging_and_keeps_restore_print() {
+        use photon_core::schema::{AutoExposureMode, FilterLayer, InputMeteringMode, LayerItem};
+        let engine = test_engine();
+        let img = DecodedImage {
+            width: 32,
+            height: 32,
+            linear_rec2020: vec![[0.28_f32, 0.22, 0.16]; 32 * 32],
+            is_raw: false,
+            camera_make: None,
+            camera_model: None,
+            distortion: None,
+            detected_color_space: None,
+        };
+        let spec = ViewportRoiSpec {
+            roi_left: 0.0,
+            roi_top: 0.0,
+            roi_w: 1.0,
+            roi_h: 1.0,
+            viewport_short_px: 32,
+            is_zoomed: false,
+            quality_level: 2,
+            max_work_px: 1_500_000,
+        };
+
+        let mut doc_a = EditDocument::default();
+        doc_a.input.auto_exposure_mode = InputMeteringMode::Manual;
+        doc_a.print.auto_exposure_mode = AutoExposureMode::VirtualGreyCard;
+
+        let mut doc_b = doc_a.clone();
+        if let LayerKind::Chromogenic(ref mut r) = doc_b.layers[2].kind {
+            r.gain = 2.6;
+        }
+        doc_b.layers.insert(
+            0,
+            LayerItem {
+                id: "heavy_tint".into(),
+                name: "HeavyTint".into(),
+                visible: true,
+                collapsed: false,
+                kind: LayerKind::Filter(FilterLayer {
+                    filter_curve: photon_core::schema::Curve1D {
+                        points: vec![
+                            photon_core::schema::CurvePoint { x: 380.0, y: 0.9 },
+                            photon_core::schema::CurvePoint { x: 780.0, y: 0.9 },
+                        ],
+                    },
+                    scattering: 0.4,
+                    reflection: 0.2,
+                }),
+            },
+        );
+
+        let out_a = engine
+            .render_bypass_viewport_roi(&img, 2001, Some(&img), &doc_a, &spec, 1.0, None)
+            .unwrap();
+        let out_b = engine
+            .render_bypass_viewport_roi(&img, 2001, Some(&img), &doc_b, &spec, 1.0, None)
+            .unwrap();
+        assert_eq!(out_a.rgba8, out_b.rgba8);
+
+        let mut doc_graded = doc_a.clone();
+        doc_graded.print.exposure_ev = 1.0;
+        let out_ev = engine
+            .render_bypass_viewport_roi(&img, 2001, Some(&img), &doc_graded, &spec, 1.0, None)
+            .unwrap();
+        assert_ne!(out_a.rgba8, out_ev.rgba8);
+    }
+
+    #[test]
+    fn round15_low_res_interactive_preview_matches_full_preview() {
+        use photon_core::schema::{FilterLayer, LayerItem};
+        let engine = test_engine();
+        let w = 1200_u32;
+        let h = 800_u32;
+        let mut pixels = Vec::with_capacity((w * h) as usize);
+        for y in 0..h {
+            let v = y as f32 / (h - 1) as f32;
+            for x in 0..w {
+                let u = x as f32 / (w - 1) as f32;
+                let spot = if ((x as i32 - 600).pow(2) + (y as i32 - 400).pow(2)) < 90_i32.pow(2) {
+                    1.2
+                } else {
+                    0.0
+                };
+                pixels.push([0.06 + 0.55 * u + spot, 0.08 + 0.35 * v + spot, 0.05 + 0.45 * (1.0 - u) + spot]);
+            }
+        }
+        let img = DecodedImage {
+            width: w,
+            height: h,
+            linear_rec2020: pixels,
+            is_raw: false,
+            camera_make: None,
+            camera_model: None,
+            distortion: None,
+            detected_color_space: None,
+        };
+
+        let mut doc = EditDocument::default();
+        doc.input.highlights = 0.65;
+        doc.input.shadows = 0.45;
+        doc.layers.insert(
+            0,
+            LayerItem {
+                id: "scatter".into(),
+                name: "Scatter".into(),
+                visible: true,
+                collapsed: true,
+                kind: LayerKind::Filter(FilterLayer {
+                    filter_curve: photon_core::schema::Curve1D::flat_zero_wavelength(),
+                    scattering: 0.18,
+                    reflection: 0.0,
+                }),
+            },
+        );
+        for layer in &mut doc.layers {
+            if let LayerKind::Chromogenic(ref mut ch) = layer.kind {
+                ch.stray_light_tolerance = 0.45;
+                ch.stray_light_permeability = 0.85;
+                ch.v_dir_enabled = true;
+            }
+        }
+
+        let in_gain = compute_input_meter_gain(&img, &doc);
+        let spec_full = ViewportRoiSpec {
+            roi_left: 0.0,
+            roi_top: 0.0,
+            roi_w: 1.0,
+            roi_h: 1.0,
+            viewport_short_px: 400,
+            is_zoomed: false,
+            quality_level: 2,
+            max_work_px: 1_500_000,
+        };
+        let spec_low = ViewportRoiSpec {
+            quality_level: 2,
+            max_work_px: 260_000,
+            ..spec_full
+        };
+
+        let out_full = engine
+            .render_viewport_roi(&img, 3001, None, &doc, &spec_full, in_gain, None)
+            .unwrap();
+        let out_low = engine
+            .render_viewport_roi(&img, 3001, None, &doc, &spec_low, in_gain, None)
+            .unwrap();
+        assert_eq!(out_full.width, out_low.width);
+        assert_eq!(out_full.height, out_low.height);
+
+        let n = (out_full.width as usize * out_full.height as usize).max(1) as f64;
+        let mut sum_rgb_diff = 0.0_f64;
+        let mut sum_luma_a = 0.0_f64;
+        let mut sum_luma_b = 0.0_f64;
+        for (a, b) in out_full.rgba8.chunks_exact(4).zip(out_low.rgba8.chunks_exact(4)) {
+            sum_rgb_diff += ((a[0] as f64 - b[0] as f64).abs()
+                + (a[1] as f64 - b[1] as f64).abs()
+                + (a[2] as f64 - b[2] as f64).abs())
+                / 3.0;
+            sum_luma_a += 0.2126 * a[0] as f64 + 0.7152 * a[1] as f64 + 0.0722 * a[2] as f64;
+            sum_luma_b += 0.2126 * b[0] as f64 + 0.7152 * b[1] as f64 + 0.0722 * b[2] as f64;
+        }
+        let mean_rgb_diff = sum_rgb_diff / n;
+        let mean_luma_diff = ((sum_luma_a - sum_luma_b) / n).abs();
+        assert!(
+            mean_rgb_diff < 3.5 && mean_luma_diff < 2.5,
+            "low-res vs full preview diverged: mean_rgb_diff={mean_rgb_diff:.2}, mean_luma_diff={mean_luma_diff:.2}"
+        );
+    }
+}

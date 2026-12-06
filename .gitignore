@@ -1,0 +1,54 @@
+# Build outputs & binaries
+dist/
+*.apk
+*.aab
+*.exe
+*.dll
+*.so
+*.dylib
+*.pdb
+*.lib
+*.exp
+
+# Rust
+rust/target/
+**/*.rs.bk
+
+# Flutter / Dart
+app/build/
+app/.dart_tool/
+app/.flutter-plugins
+app/.flutter-plugins-dependencies
+app/.packages
+app/pubspec.lock
+app/windows/flutter/ephemeral/
+app/android/.gradle/
+app/android/local.properties
+app/android/app/src/main/jniLibs/
+app/android/captures/
+app/android/.cxx/
+
+# Android release keystore & credentials (NEVER commit)
+app/android/keystore/
+app/android/key.properties
+*.jks
+*.keystore
+
+# Large local test RAW assets (kept locally in Reference/, not backed up to git)
+Reference/*.ARW
+Reference/*.arw
+Reference/*.DNG
+Reference/*.dng
+Reference/*.CR2
+Reference/*.CR3
+Reference/*.NEF
+Reference/*.ORF
+Reference/*.RAF
+Reference/*.RW2
+
+# IDE & OS
+.idea/
+.vscode/
+*.iml
+Thumbs.db
+.DS_Store

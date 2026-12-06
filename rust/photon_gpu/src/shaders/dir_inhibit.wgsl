@@ -1,0 +1,204 @@
+struct DirUniforms {
+    // x: width, y: height, z: scalar_a (radius or gain), w: scalar_b (sigma or output_softness)
+    dims_params: vec4<f32>,
+    // x: curve_samples, y: x_min (-8.0), z: x_max (+8.0), w: weight_or_ref_energy
+    curve_info: vec4<f32>,
+    // x: is_self_flag (1.0 = self, 0.0 = inter), y: hue_lut_size (256.0), z: d65_sum, w: unused
+    extra: vec4<f32>,
+};
+
+@group(0) @binding(0) var<uniform> u: DirUniforms;
+@group(0) @binding(1) var<storage, read> latent_spec: array<u32>;
+@group(0) @binding(2) var<storage, read_write> scalar_a: array<f32>;
+@group(0) @binding(3) var<storage, read_write> scalar_b: array<f32>;
+@group(0) @binding(4) var<storage, read_write> emitted_rec2020: array<vec4<f32>>;
+@group(0) @binding(5) var<storage, read> curve_a_or_self_d: array<f32>;
+@group(0) @binding(6) var<storage, read> curve_b_lut: array<f32>;
+// Layout: [0..32]=cie_x_cal, [32..64]=cie_y_cal, [64..96]=cie_z_cal, [96..128]=d65_spd
+@group(0) @binding(7) var<storage, read> cie_basis: array<f32>;
+// Layout: [hue_idx * 32 + band] physical 32-band spectra covering all visible hues (incl. magenta)
+@group(0) @binding(8) var<storage, read> hue_spec_lut: array<f32>;
+
+fn eval_curve_a_tangent(x: f32) -> f32 {
+    let n = u32(u.curve_info.x);
+    let x_min = u.curve_info.y;
+    let x_max = u.curve_info.z;
+    let step = (x_max - x_min) / f32(n - 1u);
+    if (x <= x_min) {
+        let slope = (curve_a_or_self_d[1u] - curve_a_or_self_d[0u]) / step;
+        return curve_a_or_self_d[0u] + slope * (x - x_min);
+    }
+    if (x >= x_max) {
+        let slope = (curve_a_or_self_d[n - 1u] - curve_a_or_self_d[n - 2u]) / step;
+        return curve_a_or_self_d[n - 1u] + slope * (x - x_max);
+    }
+    let pos = (x - x_min) / step;
+    let i0 = min(u32(floor(pos)), n - 2u);
+    return mix(curve_a_or_self_d[i0], curve_a_or_self_d[i0 + 1u], pos - f32(i0));
+}
+
+fn eval_curve_b_clamped(x: f32) -> f32 {
+    let n = u32(u.curve_info.x);
+    let x_min = u.curve_info.y;
+    let x_max = u.curve_info.z;
+    let step = (x_max - x_min) / f32(n - 1u);
+    if (x <= x_min) {
+        return curve_b_lut[0u];
+    }
+    if (x >= x_max) {
+        return curve_b_lut[n - 1u];
+    }
+    let pos = (x - x_min) / step;
+    let i0 = min(u32(floor(pos)), n - 2u);
+    return mix(curve_b_lut[i0], curve_b_lut[i0 + 1u], pos - f32(i0));
+}
+
+// Computes gain-scaled, band-normalized inhibitor release D_i = E_i / (E_i + 0.184) in [0, 1).
+// u.curve_info.w = ref_energy, u.extra.w = releaser.gain so gain amplifies inhibition capability.
+@compute @workgroup_size(8, 8, 1)
+fn compute_inhibitor(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let w = u32(u.dims_params.x);
+    let h = u32(u.dims_params.y);
+    if (gid.x >= w || gid.y >= h) { return; }
+    let idx = gid.y * w + gid.x;
+    let base = idx * 16u;
+
+    var spec_sum = 0.0;
+    for (var p = 0u; p < 16u; p = p + 1u) {
+        let s = unpack2x16float(latent_spec[base + p]);
+        spec_sum = spec_sum + s.x + s.y;
+    }
+    let ref_e = max(u.curve_info.w, 1e-6);
+    let rel_gain = max(u.extra.w, 0.0);
+    let e_norm = (spec_sum / ref_e) * rel_gain;
+    scalar_a[idx] = e_norm / (e_norm + 0.184);
+}
+
+@compute @workgroup_size(8, 8, 1)
+fn scalar_blur_h(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let w = u32(u.dims_params.x);
+    let h = u32(u.dims_params.y);
+    if (gid.x >= w || gid.y >= h) { return; }
+    let idx = gid.y * w + gid.x;
+    let radius = i32(u.dims_params.z);
+    if (radius <= 0) {
+        scalar_b[idx] = scalar_a[idx];
+        return;
+    }
+    let inv_2sig = 1.0 / max(2.0 * u.dims_params.w * u.dims_params.w, 1e-4);
+    var sum = 0.0;
+    var wsum = 0.0;
+    for (var dx = -radius; dx <= radius; dx = dx + 1) {
+        let sx = u32(clamp(i32(gid.x) + dx, 0, i32(w) - 1));
+        let wt = exp(-f32(dx * dx) * inv_2sig);
+        sum = sum + scalar_a[gid.y * w + sx] * wt;
+        wsum = wsum + wt;
+    }
+    scalar_b[idx] = sum / max(wsum, 1e-5);
+}
+
+@compute @workgroup_size(8, 8, 1)
+fn scalar_blur_v(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let w = u32(u.dims_params.x);
+    let h = u32(u.dims_params.y);
+    if (gid.x >= w || gid.y >= h) { return; }
+    let idx = gid.y * w + gid.x;
+    let radius = i32(u.dims_params.z);
+    if (radius <= 0) {
+        scalar_a[idx] = scalar_b[idx];
+        return;
+    }
+    let inv_2sig = 1.0 / max(2.0 * u.dims_params.w * u.dims_params.w, 1e-4);
+    var sum = 0.0;
+    var wsum = 0.0;
+    for (var dy = -radius; dy <= radius; dy = dy + 1) {
+        let sy = u32(clamp(i32(gid.y) + dy, 0, i32(h) - 1));
+        let wt = exp(-f32(dy * dy) * inv_2sig);
+        sum = sum + scalar_b[sy * w + gid.x] * wt;
+        wsum = wsum + wt;
+    }
+    scalar_a[idx] = sum / max(wsum, 1e-5);
+}
+
+// Accumulates threshold-gated, single-sided C1-softened DIR suppression from releaser i onto receiver j.
+// u.extra.w = tolerance in [0, 1] sets trigger threshold tau = 1.0 - 0.95 * tolerance:
+//   tolerance = 0 -> never triggers; higher tolerance -> triggers easily at lower releaser intensity.
+// u.curve_info.w = strength in [0, 1] sets suppression depth within activated regions:
+//   strength = 1 -> receiver emission scaled strictly by (1.0 - g_i) down to 0 in highlights.
+@compute @workgroup_size(8, 8, 1)
+fn accumulate_competitive(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let w = u32(u.dims_params.x);
+    let h = u32(u.dims_params.y);
+    if (gid.x >= w || gid.y >= h) { return; }
+    let idx = gid.y * w + gid.x;
+
+    let b_releaser = scalar_a[idx];
+    let strength = clamp(u.curve_info.w, 0.0, 1.0);
+    let tolerance = clamp(u.extra.w, 0.0, 1.0);
+    if (strength <= 1e-5 || tolerance <= 1e-5) {
+        return;
+    }
+
+    let tau = 1.0 - 0.95 * tolerance;
+    let excess = max(b_releaser - tau, 0.0);
+    if (excess <= 1e-6) {
+        return;
+    }
+    // Single-sided C1 smooth knee from 0 at threshold to 1 at saturation
+    let u_norm = clamp(excess / max(1.0 - tau, 0.05), 0.0, 1.0);
+    let g = (u_norm * u_norm) / (u_norm * u_norm + (1.0 - u_norm) * 0.28 + 1e-6);
+    let supp = clamp(strength * g, 0.0, 1.0);
+    let old_s = clamp(scalar_b[idx], 0.0, 1.0);
+    scalar_b[idx] = clamp(old_s + supp - old_s * supp, 0.0, 1.0);
+}
+
+@compute @workgroup_size(8, 8, 1)
+fn chromogenic_emit_accumulate(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let w = u32(u.dims_params.x);
+    let h = u32(u.dims_params.y);
+    if (gid.x >= w || gid.y >= h) { return; }
+    let idx = gid.y * w + gid.x;
+    let base = idx * 16u;
+
+    var spec_sum = 0.0;
+    for (var p = 0u; p < 16u; p = p + 1u) {
+        let s = unpack2x16float(latent_spec[base + p]);
+        spec_sum = spec_sum + s.x + s.y;
+    }
+
+    let ref_e = max(u.curve_info.w, 1e-6);
+    let e_norm = spec_sum / ref_e;
+    if (e_norm <= 1e-7) {
+        return;
+    }
+
+    // Apply multiplicative DIR suppression factor `remain = 1 - suppression` on emission intensity.
+    let remain = clamp(1.0 - scalar_b[idx], 0.0, 1.0);
+    if (remain <= 1e-5) {
+        return;
+    }
+    let log_e_eff = log2(max(e_norm, 1e-7) / 0.184);
+
+    let gain = max(u.dims_params.z, 0.0);
+    let log_emit = eval_curve_a_tangent(log_e_eff);
+    let hue_norm = clamp(eval_curve_b_clamped(log_e_eff), 0.0, 1.0);
+
+    // Sample pre-baked per-layer 256-entry softened Linear Rec.2020 LUT (`hue_spec_lut`).
+    let hue_n = u32(max(u.extra.y, 2.0));
+    let h_pos = hue_norm * f32(hue_n - 1u);
+    let h0 = min(u32(floor(h_pos)), hue_n - 2u);
+    let h1 = h0 + 1u;
+    let ht = h_pos - f32(h0);
+    let b0 = h0 * 4u;
+    let b1 = h1 * 4u;
+
+    let rec_unit = vec3<f32>(
+        mix(hue_spec_lut[b0 + 0u], hue_spec_lut[b1 + 0u], ht),
+        mix(hue_spec_lut[b0 + 1u], hue_spec_lut[b1 + 1u], ht),
+        mix(hue_spec_lut[b0 + 2u], hue_spec_lut[b1 + 2u], ht),
+    );
+    let emit_scale = 0.184 * exp2(clamp(log_emit, -16.0, 16.0)) * gain * remain;
+    let rec_emit = max(rec_unit * emit_scale, vec3<f32>(0.0));
+    let prev = emitted_rec2020[idx].rgb;
+    emitted_rec2020[idx] = vec4<f32>(prev + rec_emit, 1.0);
+}

@@ -1,0 +1,926 @@
+use std::fs::File;
+use std::io::{BufWriter, Read};
+use std::path::Path;
+
+use flate2::write::ZlibEncoder;
+use flate2::Compression;
+use image::codecs::tiff::TiffEncoder;
+use image::{ExtendedColorType, ImageEncoder};
+use serde::{Deserialize, Serialize};
+
+use crate::distortion::extract_cr3_cmt_tiff;
+use crate::jpeg_enc::{build_icc_profile, encode_luma8_optimized, encode_rgb8_420_optimized};
+use crate::schema::OutputColorSpace;
+use crate::CoreError;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ExportFormat {
+    Tiff8,
+    Tiff16,
+    #[default]
+    Jpeg,
+    Png,
+    UltraHdrJpeg,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ExportOptions {
+    pub format: ExportFormat,
+    pub quality: u8,
+    pub keep_metadata: bool,
+    pub keep_gps: bool,
+    pub color_space: Option<OutputColorSpace>,
+}
+
+impl Default for ExportOptions {
+    fn default() -> Self {
+        Self {
+            format: ExportFormat::Jpeg,
+            quality: 92,
+            keep_metadata: true,
+            keep_gps: false,
+            color_space: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ExportResult {
+    pub ok: bool,
+    pub output_path: String,
+    pub width: u32,
+    pub height: u32,
+    pub bytes: usize,
+}
+
+/// Exports rendered pixels to disk in 8/16-bit TIFF, PNG, JPEG, or Ultra HDR JPEG with
+/// independent EXIF metadata and GPS preservation toggles.
+#[allow(clippy::too_many_arguments)]
+pub fn export_rendered_image(
+    source_path: Option<&Path>,
+    out_path: &Path,
+    width: u32,
+    height: u32,
+    rgba8: &[u8],
+    rgba16: Option<&[u16]>,
+    hdr_linear_rec2020: Option<&[[f32; 4]]>,
+    opts: &ExportOptions,
+) -> Result<ExportResult, CoreError> {
+    if let Some(parent) = out_path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent).map_err(|e| CoreError::Io(e.to_string()))?;
+        }
+    }
+
+    let exif_tiff = if opts.keep_metadata {
+        source_path.and_then(|p| build_clean_exif_tiff(p, opts.keep_gps))
+    } else {
+        None
+    };
+
+    let eff_cs = opts.color_space.unwrap_or(OutputColorSpace::SRgb);
+    let icc_profile = build_icc_profile(eff_cs);
+
+    let bytes_written = match opts.format {
+        ExportFormat::Tiff8 => write_tiff8(out_path, width, height, rgba8)?,
+        ExportFormat::Tiff16 => write_tiff16(out_path, width, height, rgba8, rgba16)?,
+        ExportFormat::Png => {
+            write_png(out_path, width, height, rgba8, rgba16, exif_tiff.as_deref(), Some(&icc_profile))?
+        }
+        ExportFormat::Jpeg => {
+            let quality = opts.quality.clamp(10, 100);
+            let mut jpg = encode_rgb8_jpeg(width, height, rgba8, quality)?;
+            let mut segs = Vec::new();
+            if let Some(exif) = exif_tiff.as_deref() {
+                segs.push(build_app1_exif(exif));
+            }
+            segs.push(build_app2_icc(&icc_profile));
+            jpg = inject_jpeg_segments(&jpg, &segs)?;
+            std::fs::write(out_path, &jpg).map_err(|e| CoreError::Io(e.to_string()))?;
+            jpg.len()
+        }
+        ExportFormat::UltraHdrJpeg => {
+            let quality = opts.quality.clamp(10, 100);
+            let hdr_slice = hdr_linear_rec2020.ok_or_else(|| {
+                CoreError::Io("HDR linear buffer required for Ultra HDR JPEG export".to_string())
+            })?;
+            let uhdr = encode_ultra_hdr_jpeg_with_cs(
+                width,
+                height,
+                rgba8,
+                hdr_slice,
+                quality,
+                exif_tiff.as_deref(),
+                eff_cs,
+                Some(&icc_profile),
+            )?;
+            std::fs::write(out_path, &uhdr).map_err(|e| CoreError::Io(e.to_string()))?;
+            uhdr.len()
+        }
+    };
+
+    Ok(ExportResult {
+        ok: true,
+        output_path: out_path.display().to_string(),
+        width,
+        height,
+        bytes: bytes_written,
+    })
+}
+
+fn rgba8_to_rgb8(rgba8: &[u8]) -> Vec<u8> {
+    let mut rgb = Vec::with_capacity((rgba8.len() / 4) * 3);
+    for px in rgba8.chunks_exact(4) {
+        rgb.push(px[0]);
+        rgb.push(px[1]);
+        rgb.push(px[2]);
+    }
+    rgb
+}
+
+fn write_tiff8(out_path: &Path, w: u32, h: u32, rgba8: &[u8]) -> Result<usize, CoreError> {
+    let rgb = rgba8_to_rgb8(rgba8);
+    let file = File::create(out_path).map_err(|e| CoreError::Io(e.to_string()))?;
+    let encoder = TiffEncoder::new(BufWriter::new(file));
+    encoder
+        .write_image(&rgb, w, h, ExtendedColorType::Rgb8)
+        .map_err(|e| CoreError::Io(e.to_string()))?;
+    let len = std::fs::metadata(out_path)
+        .map(|m| m.len() as usize)
+        .unwrap_or(0);
+    Ok(len)
+}
+
+fn write_tiff16(
+    out_path: &Path,
+    w: u32,
+    h: u32,
+    rgba8: &[u8],
+    rgba16: Option<&[u16]>,
+) -> Result<usize, CoreError> {
+    let mut rgb16: Vec<u16> = Vec::with_capacity((w as usize) * (h as usize) * 3);
+    if let Some(src16) = rgba16 {
+        for px in src16.chunks_exact(4) {
+            rgb16.push(px[0]);
+            rgb16.push(px[1]);
+            rgb16.push(px[2]);
+        }
+    } else {
+        for px in rgba8.chunks_exact(4) {
+            rgb16.push((px[0] as u16) * 257);
+            rgb16.push((px[1] as u16) * 257);
+            rgb16.push((px[2] as u16) * 257);
+        }
+    }
+    let mut byte_buf = Vec::with_capacity(rgb16.len() * 2);
+    for v in &rgb16 {
+        byte_buf.extend_from_slice(&v.to_ne_bytes());
+    }
+    let file = File::create(out_path).map_err(|e| CoreError::Io(e.to_string()))?;
+    let encoder = TiffEncoder::new(BufWriter::new(file));
+    encoder
+        .write_image(&byte_buf, w, h, ExtendedColorType::Rgb16)
+        .map_err(|e| CoreError::Io(e.to_string()))?;
+    let len = std::fs::metadata(out_path)
+        .map(|m| m.len() as usize)
+        .unwrap_or(0);
+    Ok(len)
+}
+
+fn write_png(
+    out_path: &Path,
+    w: u32,
+    h: u32,
+    rgba8: &[u8],
+    rgba16: Option<&[u16]>,
+    exif_tiff: Option<&[u8]>,
+    icc_profile: Option<&[u8]>,
+) -> Result<usize, CoreError> {
+    let mut buf = Vec::new();
+    {
+        let mut encoder = png::Encoder::new(&mut buf, w, h);
+        encoder.set_color(png::ColorType::Rgb);
+        if let Some(src16) = rgba16 {
+            encoder.set_depth(png::BitDepth::Sixteen);
+            let mut writer = encoder.write_header().map_err(|e| CoreError::Io(e.to_string()))?;
+            let mut bytes = Vec::with_capacity((w as usize) * (h as usize) * 6);
+            for px in src16.chunks_exact(4) {
+                bytes.extend_from_slice(&px[0].to_be_bytes());
+                bytes.extend_from_slice(&px[1].to_be_bytes());
+                bytes.extend_from_slice(&px[2].to_be_bytes());
+            }
+            writer
+                .write_image_data(&bytes)
+                .map_err(|e| CoreError::Io(e.to_string()))?;
+        } else {
+            encoder.set_depth(png::BitDepth::Eight);
+            let mut writer = encoder.write_header().map_err(|e| CoreError::Io(e.to_string()))?;
+            let rgb = rgba8_to_rgb8(rgba8);
+            writer
+                .write_image_data(&rgb)
+                .map_err(|e| CoreError::Io(e.to_string()))?;
+        }
+    }
+
+    if let Some(icc) = icc_profile {
+        buf = inject_png_iccp_chunk(&buf, icc);
+    }
+    if let Some(exif) = exif_tiff {
+        buf = inject_png_exif_chunk(&buf, exif);
+    }
+
+    std::fs::write(out_path, &buf).map_err(|e| CoreError::Io(e.to_string()))?;
+    Ok(buf.len())
+}
+
+fn inject_png_chunk(png_bytes: &[u8], tag: &[u8; 4], payload: &[u8]) -> Vec<u8> {
+    // PNG signature (8) + IHDR chunk (4 len + 4 type + 13 data + 4 crc = 25) = 33 bytes
+    if png_bytes.len() < 33 || &png_bytes[0..8] != b"\x89PNG\r\n\x1a\n" {
+        return png_bytes.to_vec();
+    }
+    let mut out = Vec::with_capacity(png_bytes.len() + payload.len() + 12);
+    out.extend_from_slice(&png_bytes[..33]);
+
+    let len = (payload.len() as u32).to_be_bytes();
+    out.extend_from_slice(&len);
+    out.extend_from_slice(tag);
+    out.extend_from_slice(payload);
+    let mut hasher = crc32fast::Hasher::new();
+    hasher.update(tag);
+    hasher.update(payload);
+    out.extend_from_slice(&hasher.finalize().to_be_bytes());
+
+    out.extend_from_slice(&png_bytes[33..]);
+    out
+}
+
+fn inject_png_exif_chunk(png_bytes: &[u8], exif_tiff: &[u8]) -> Vec<u8> {
+    inject_png_chunk(png_bytes, b"eXIf", exif_tiff)
+}
+
+fn inject_png_iccp_chunk(png_bytes: &[u8], icc_profile: &[u8]) -> Vec<u8> {
+    use std::io::Write;
+    let mut enc = ZlibEncoder::new(Vec::new(), Compression::default());
+    if enc.write_all(icc_profile).is_err() {
+        return png_bytes.to_vec();
+    }
+    let Ok(compressed) = enc.finish() else {
+        return png_bytes.to_vec();
+    };
+    let mut payload = Vec::with_capacity(16 + compressed.len());
+    payload.extend_from_slice(b"PhotonMeteor\0\0");
+    payload.extend_from_slice(&compressed);
+    inject_png_chunk(png_bytes, b"iCCP", &payload)
+}
+
+fn encode_rgb8_jpeg(w: u32, h: u32, rgba8: &[u8], quality: u8) -> Result<Vec<u8>, CoreError> {
+    encode_rgb8_420_optimized(w, h, rgba8, quality)
+}
+
+fn encode_luma8_jpeg(w: u32, h: u32, gray: &[u8], quality: u8) -> Result<Vec<u8>, CoreError> {
+    encode_luma8_optimized(w, h, gray, quality)
+}
+
+fn build_app2_icc(icc: &[u8]) -> Vec<u8> {
+    let mut payload = Vec::with_capacity(14 + icc.len());
+    payload.extend_from_slice(b"ICC_PROFILE\0");
+    payload.push(1);
+    payload.push(1);
+    payload.extend_from_slice(icc);
+    jpeg_segment(0xE2, &payload)
+}
+
+fn jpeg_segment(marker: u8, payload: &[u8]) -> Vec<u8> {
+    let total_len = (payload.len() + 2) as u16;
+    let mut seg = Vec::with_capacity(payload.len() + 4);
+    seg.push(0xFF);
+    seg.push(marker);
+    seg.extend_from_slice(&total_len.to_be_bytes());
+    seg.extend_from_slice(payload);
+    seg
+}
+
+fn build_app1_exif(tiff: &[u8]) -> Vec<u8> {
+    let mut payload = Vec::with_capacity(6 + tiff.len());
+    payload.extend_from_slice(b"Exif\0\0");
+    payload.extend_from_slice(tiff);
+    jpeg_segment(0xE1, &payload)
+}
+
+fn build_app1_xmp(xml: &str) -> Vec<u8> {
+    let ns = b"http://ns.adobe.com/xap/1.0/\0";
+    let mut payload = Vec::with_capacity(ns.len() + xml.len());
+    payload.extend_from_slice(ns);
+    payload.extend_from_slice(xml.as_bytes());
+    jpeg_segment(0xE1, &payload)
+}
+
+fn inject_jpeg_segments(jpeg: &[u8], segments: &[Vec<u8>]) -> Result<Vec<u8>, CoreError> {
+    if jpeg.len() < 4 || jpeg[0] != 0xFF || jpeg[1] != 0xD8 {
+        return Err(CoreError::Io("invalid JPEG stream".to_string()));
+    }
+    let extra_len: usize = segments.iter().map(|s| s.len()).sum();
+    let mut out = Vec::with_capacity(jpeg.len() + extra_len);
+    out.extend_from_slice(&jpeg[..2]); // SOI
+    for seg in segments {
+        out.extend_from_slice(seg);
+    }
+    out.extend_from_slice(&jpeg[2..]);
+    Ok(out)
+}
+
+#[inline]
+fn srgb_to_linear_u8(v: u8) -> f32 {
+    let x = v as f32 / 255.0;
+    if x <= 0.04045 {
+        x / 12.92
+    } else {
+        ((x + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+/// Pure-Rust Ultra HDR JPEG encoder compliant with Google Ultra HDR v1 (XMP hdrgm + Container),
+/// MPF APP2 multi-picture index, and ISO/IEC 21496-1 gain map metadata.
+pub fn encode_ultra_hdr_jpeg(
+    width: u32,
+    height: u32,
+    rgba8: &[u8],
+    hdr_linear_rec2020: &[[f32; 4]],
+    quality: u8,
+    exif_tiff: Option<&[u8]>,
+) -> Result<Vec<u8>, CoreError> {
+    encode_ultra_hdr_jpeg_with_cs(
+        width,
+        height,
+        rgba8,
+        hdr_linear_rec2020,
+        quality,
+        exif_tiff,
+        OutputColorSpace::SRgb,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn encode_ultra_hdr_jpeg_with_cs(
+    width: u32,
+    height: u32,
+    rgba8: &[u8],
+    hdr_linear_rec2020: &[[f32; 4]],
+    quality: u8,
+    exif_tiff: Option<&[u8]>,
+    color_space: OutputColorSpace,
+    icc_profile: Option<&[u8]>,
+) -> Result<Vec<u8>, CoreError> {
+    let wu = width as usize;
+    let hu = height as usize;
+    let px_count = wu * hu;
+    if rgba8.len() < px_count * 4 || hdr_linear_rec2020.len() < px_count {
+        return Err(CoreError::Io("Ultra HDR buffer size mismatch".to_string()));
+    }
+
+    let (ly_r, ly_g, ly_b) = match color_space {
+        OutputColorSpace::SRgb => (0.2126_f32, 0.7152, 0.0722),
+        OutputColorSpace::DisplayP3 => (0.22897_f32, 0.69174, 0.07929),
+        OutputColorSpace::Rec2020 => (0.26270_f32, 0.67800, 0.05930),
+    };
+
+    const OFFSET: f32 = 0.015625; // 1/64
+    let mut log_gains = vec![0.0_f32; px_count];
+    for i in 0..px_count {
+        let base = i * 4;
+        let sr = srgb_to_linear_u8(rgba8[base]);
+        let sg = srgb_to_linear_u8(rgba8[base + 1]);
+        let sb = srgb_to_linear_u8(rgba8[base + 2]);
+        let y_sdr = (ly_r * sr + ly_g * sg + ly_b * sb).max(0.0);
+
+        let h = hdr_linear_rec2020[i];
+        let y_hdr = (0.26270021 * h[0] + 0.67799807 * h[1] + 0.05930172 * h[2]).max(0.0);
+
+        log_gains[i] = ((y_hdr + OFFSET) / (y_sdr + OFFSET)).log2().clamp(-6.0, 8.0);
+    }
+
+    // Downsample GainMap to 1/4 linear scale and cap max edge at 1024px per Ultra HDR spec
+    // so GainMap stays smooth and strictly compact (< 0.1 MB).
+    let mut gw = (width / 4).max(1);
+    let mut gh = (height / 4).max(1);
+    let long = gw.max(gh);
+    if long > 1024 {
+        let s = 1024.0 / long as f32;
+        gw = (gw as f32 * s).round().max(1.0) as u32;
+        gh = (gh as f32 * s).round().max(1.0) as u32;
+    }
+
+    let gwu = gw as usize;
+    let ghu = gh as usize;
+    let mut down_gains = Vec::with_capacity(gwu * ghu);
+    let mut min_g = 0.0_f32;
+    let mut max_g = 0.5_f32;
+
+    for gy in 0..ghu {
+        let y0 = (gy * hu) / ghu;
+        let y1 = (((gy + 1) * hu) / ghu).max(y0 + 1).min(hu);
+        for gx in 0..gwu {
+            let x0 = (gx * wu) / gwu;
+            let x1 = (((gx + 1) * wu) / gwu).max(x0 + 1).min(wu);
+            let mut sum = 0.0_f32;
+            let mut cnt = 0_usize;
+            for sy in y0..y1 {
+                let row_off = sy * wu;
+                for sx in x0..x1 {
+                    sum += log_gains[row_off + sx];
+                    cnt += 1;
+                }
+            }
+            let g = sum / (cnt.max(1) as f32);
+            if g < min_g {
+                min_g = g;
+            }
+            if g > max_g {
+                max_g = g;
+            }
+            down_gains.push(g);
+        }
+    }
+
+    let span = (max_g - min_g).max(0.25);
+    let gain_gray: Vec<u8> = down_gains
+        .iter()
+        .map(|&g| (((g - min_g) / span).clamp(0.0, 1.0) * 255.0).round() as u8)
+        .collect();
+
+    // 1. Encode secondary GainMap JPEG at fixed quality 80 with hdrgm XMP + ISO 21496-1 APP2
+    let raw_gain_jpg = encode_luma8_jpeg(gw, gh, &gain_gray, 80)?;
+    let gain_xmp = format!(
+        "<?xpacket begin=\"\u{feff}\" id=\"W5M0MpCehiHzreSzNTczkc9d\"?>\
+<x:xmpmeta xmlns:x=\"adobe:ns:meta/\">\
+<rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\">\
+<rdf:Description rdf:about=\"\" xmlns:hdrgm=\"http://ns.adobe.com/hdr-gain-map/1.0/\" \
+hdrgm:Version=\"1.0\" hdrgm:GainMapMin=\"{min_g:.6}\" hdrgm:GainMapMax=\"{max_g:.6}\" \
+hdrgm:Gamma=\"1.0\" hdrgm:OffsetSDR=\"0.015625\" hdrgm:OffsetHDR=\"0.015625\" \
+hdrgm:HDRCapacityMin=\"0.0\" hdrgm:HDRCapacityMax=\"{max_g:.6}\" hdrgm:BaseRenditionIsHDR=\"False\"/>\
+</rdf:RDF></x:xmpmeta><?xpacket end=\"w\"?>"
+    );
+    let gain_iso_app2 = build_iso21496_payload(min_g, max_g);
+    let gain_jpg = inject_jpeg_segments(
+        &raw_gain_jpg,
+        &[
+            build_app1_xmp(&gain_xmp),
+            jpeg_segment(0xE2, &gain_iso_app2),
+        ],
+    )?;
+
+    // 2. Build primary XMP declaring Container:Directory with exact GainMap byte length
+    let primary_xmp = format!(
+        "<?xpacket begin=\"\u{feff}\" id=\"W5M0MpCehiHzreSzNTczkc9d\"?>\
+<x:xmpmeta xmlns:x=\"adobe:ns:meta/\">\
+<rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\">\
+<rdf:Description rdf:about=\"\" \
+xmlns:Container=\"http://ns.google.com/photos/1.0/container/\" \
+xmlns:Item=\"http://ns.google.com/photos/1.0/container/item/\" \
+xmlns:hdrgm=\"http://ns.adobe.com/hdr-gain-map/1.0/\" \
+hdrgm:Version=\"1.0\">\
+<Container:Directory><rdf:Seq>\
+<rdf:li rdf:parseType=\"Resource\"><Container:Item Item:Semantic=\"Primary\" Item:Mime=\"image/jpeg\"/></rdf:li>\
+<rdf:li rdf:parseType=\"Resource\"><Container:Item Item:Semantic=\"GainMap\" Item:Mime=\"image/jpeg\" Item:Length=\"{}\"/></rdf:li>\
+</rdf:Seq></Container:Directory>\
+</rdf:Description></rdf:RDF></x:xmpmeta><?xpacket end=\"w\"?>",
+        gain_jpg.len()
+    );
+
+    let raw_primary_jpg = encode_rgb8_jpeg(width, height, rgba8, quality)?;
+    let primary_iso_header = jpeg_segment(0xE2, b"urn:iso:std:iso:ts:21496:-1\0\x00\x00\x00\x00");
+
+    // Pre-assemble prefix segments before MPF to compute exact byte offsets
+    let mut prefix_segs = Vec::new();
+    if let Some(exif) = exif_tiff {
+        prefix_segs.push(build_app1_exif(exif));
+    }
+    if let Some(icc) = icc_profile {
+        prefix_segs.push(build_app2_icc(icc));
+    }
+    prefix_segs.push(build_app1_xmp(&primary_xmp));
+    prefix_segs.push(primary_iso_header);
+
+    // Reserve fixed-size MPF APP2 (92 bytes total: 4 header + 4 "MPF\0" + 84 TIFF MPF payload)
+    let mpf_placeholder = build_mpf_app2(0, 0, 0);
+    let prefix_bytes_len: usize = 2 + prefix_segs.iter().map(|s| s.len()).sum::<usize>();
+    // MPF TIFF header starts right after SOI(2) + prefix_segs + APP2_marker_len(4) + "MPF\0"(4)
+    let mpf_tiff_start_in_file = prefix_bytes_len + 8;
+    let total_primary_len = raw_primary_jpg.len()
+        + prefix_segs.iter().map(|s| s.len()).sum::<usize>()
+        + mpf_placeholder.len();
+    let gain_offset_from_mpf = (total_primary_len - mpf_tiff_start_in_file) as u32;
+
+    prefix_segs.push(build_mpf_app2(
+        total_primary_len as u32,
+        gain_jpg.len() as u32,
+        gain_offset_from_mpf,
+    ));
+
+    let mut primary_final = inject_jpeg_segments(&raw_primary_jpg, &prefix_segs)?;
+    primary_final.extend_from_slice(&gain_jpg);
+    Ok(primary_final)
+}
+
+fn build_iso21496_payload(min_g: f32, max_g: f32) -> Vec<u8> {
+    let mut p = Vec::with_capacity(128);
+    p.extend_from_slice(b"urn:iso:std:iso:ts:21496:-1\0");
+    p.extend_from_slice(&0_u16.to_be_bytes()); // min version
+    p.extend_from_slice(&0_u16.to_be_bytes()); // writer version
+    p.push(0x00); // flags: 1 channel, baseline is SDR
+    p.extend_from_slice(&0_i32.to_be_bytes()); // base_hdr_headroom_num
+    p.extend_from_slice(&1_u32.to_be_bytes()); // base_hdr_headroom_den
+    p.extend_from_slice(&((max_g.max(0.5) * 1000.0).round() as i32).to_be_bytes()); // alt_hdr_headroom_num
+    p.extend_from_slice(&1000_u32.to_be_bytes()); // alt_hdr_headroom_den
+    // Channel 0 parameters (gain_min, gain_max, gamma, base_offset, alt_offset)
+    p.extend_from_slice(&((min_g * 1000.0).round() as i32).to_be_bytes());
+    p.extend_from_slice(&1000_u32.to_be_bytes());
+    p.extend_from_slice(&((max_g * 1000.0).round() as i32).to_be_bytes());
+    p.extend_from_slice(&1000_u32.to_be_bytes());
+    p.extend_from_slice(&1000_u32.to_be_bytes()); // gamma num = 1.0
+    p.extend_from_slice(&1000_u32.to_be_bytes()); // gamma den
+    p.extend_from_slice(&1_i32.to_be_bytes()); // offset sdr = 1/64
+    p.extend_from_slice(&64_u32.to_be_bytes());
+    p.extend_from_slice(&1_i32.to_be_bytes()); // offset hdr = 1/64
+    p.extend_from_slice(&64_u32.to_be_bytes());
+    p
+}
+
+fn build_mpf_app2(primary_size: u32, gain_size: u32, gain_offset: u32) -> Vec<u8> {
+    // Little-endian MPF payload (88 bytes: "MPF\0" + 84-byte TIFF MPF structure)
+    let mut p = Vec::with_capacity(88);
+    p.extend_from_slice(b"MPF\0");
+    // MP Endian header (II*\0 + offset 8)
+    p.extend_from_slice(b"II*\0");
+    p.extend_from_slice(&8_u32.to_le_bytes());
+    // MP Index IFD at offset 8: 3 entries
+    p.extend_from_slice(&3_u16.to_le_bytes());
+    // Entry 1: MPFVersion (0xB000, UNDEFINED=7, count=4, "0100")
+    p.extend_from_slice(&0xB000_u16.to_le_bytes());
+    p.extend_from_slice(&7_u16.to_le_bytes());
+    p.extend_from_slice(&4_u32.to_le_bytes());
+    p.extend_from_slice(b"0100");
+    // Entry 2: NumberOfImages (0xB001, LONG=4, count=1, value=2)
+    p.extend_from_slice(&0xB001_u16.to_le_bytes());
+    p.extend_from_slice(&4_u16.to_le_bytes());
+    p.extend_from_slice(&1_u32.to_le_bytes());
+    p.extend_from_slice(&2_u32.to_le_bytes());
+    // Entry 3: MPEntry (0xB002, UNDEFINED=7, count=32, offset=50)
+    // Header(8) + count(2) + 3*12(36) + nextIFD(4) = 50
+    p.extend_from_slice(&0xB002_u16.to_le_bytes());
+    p.extend_from_slice(&7_u16.to_le_bytes());
+    p.extend_from_slice(&32_u32.to_le_bytes());
+    p.extend_from_slice(&50_u32.to_le_bytes());
+    // Next IFD = 0
+    p.extend_from_slice(&0_u32.to_le_bytes());
+
+    // MPEntry 0: Primary (Baseline MP Primary = 0x030000, size=primary_size, offset=0)
+    p.extend_from_slice(&0x0003_0000_u32.to_le_bytes());
+    p.extend_from_slice(&primary_size.to_le_bytes());
+    p.extend_from_slice(&0_u32.to_le_bytes());
+    p.extend_from_slice(&0_u16.to_le_bytes());
+    p.extend_from_slice(&0_u16.to_le_bytes());
+
+    // MPEntry 1: GainMap (Undefined = 0x000000, size=gain_size, offset=gain_offset)
+    p.extend_from_slice(&0_u32.to_le_bytes());
+    p.extend_from_slice(&gain_size.to_le_bytes());
+    p.extend_from_slice(&gain_offset.to_le_bytes());
+    p.extend_from_slice(&0_u16.to_le_bytes());
+    p.extend_from_slice(&0_u16.to_le_bytes());
+
+    jpeg_segment(0xE2, &p)
+}
+
+#[derive(Clone)]
+struct RawIfdEntry {
+    tag: u16,
+    typ: u16,
+    cnt: u32,
+    raw_bytes: Vec<u8>,
+}
+
+/// Extracts standard camera & EXIF metadata from RAW/TIFF/JPEG and rebuilds a self-contained
+/// little-endian TIFF EXIF block, stripping GPS IFD (0x8825) cleanly when `keep_gps == false`.
+pub fn build_clean_exif_tiff(path: &Path, keep_gps: bool) -> Option<Vec<u8>> {
+    let mut file = File::open(path).ok()?;
+    let meta_len = std::fs::metadata(path).ok()?.len() as usize;
+    let read_len = meta_len.min(1024 * 1024);
+    let mut buf = vec![0_u8; read_len];
+    let n = file.read(&mut buf).ok()?;
+    buf.truncate(n);
+
+    let cr3_owned: Option<Vec<u8>> = if buf.len() >= 12 && &buf[4..12] == b"ftypcrx " {
+        extract_cr3_cmt_tiff(path)
+    } else {
+        None
+    };
+
+    let tiff_bytes = if let Some(ref c) = cr3_owned {
+        &c[..]
+    } else if buf.len() >= 4 && buf[0] == 0xFF && buf[1] == 0xD8 {
+        find_jpeg_exif_slice(&buf)?
+    } else {
+        &buf[..]
+    };
+
+    if tiff_bytes.len() < 8 {
+        return None;
+    }
+    let little = match &tiff_bytes[0..2] {
+        b"II" => true,
+        b"MM" => false,
+        _ => return None,
+    };
+    if read_u16(tiff_bytes, 2, little)? != 42 {
+        return None;
+    }
+    let ifd0_off = read_u32(tiff_bytes, 4, little)? as usize;
+
+    let ifd0_keep = [0x010F_u16, 0x0110, 0x0131, 0x0132, 0x013B, 0x8298];
+    let exif_keep = [
+        0x829A_u16, 0x829D, 0x8822, 0x8827, 0x9003, 0x9004, 0x9201, 0x9202, 0x9204, 0x9207, 0x9209,
+        0x920A, 0xA405, 0xA431, 0xA433, 0xA434,
+    ];
+
+    let mut ifd0_entries = Vec::new();
+    let mut exif_sub_off: Option<usize> = None;
+    let mut gps_sub_off: Option<usize> = None;
+
+    for (tag, typ, cnt, val_off, inline_off) in iter_ifd(tiff_bytes, ifd0_off, little) {
+        if tag == 0x8769 {
+            exif_sub_off = Some(val_off);
+        } else if tag == 0x8825 {
+            gps_sub_off = Some(val_off);
+        } else if ifd0_keep.contains(&tag) {
+            if let Some(bytes) = extract_tag_le_bytes(tiff_bytes, typ, cnt, val_off, inline_off, little)
+            {
+                ifd0_entries.push(RawIfdEntry {
+                    tag,
+                    typ,
+                    cnt,
+                    raw_bytes: bytes,
+                });
+            }
+        }
+    }
+
+    let mut exif_entries = Vec::new();
+    if let Some(off) = exif_sub_off {
+        for (tag, typ, cnt, val_off, inline_off) in iter_ifd(tiff_bytes, off, little) {
+            if exif_keep.contains(&tag) {
+                if let Some(bytes) =
+                    extract_tag_le_bytes(tiff_bytes, typ, cnt, val_off, inline_off, little)
+                {
+                    exif_entries.push(RawIfdEntry {
+                        tag,
+                        typ,
+                        cnt,
+                        raw_bytes: bytes,
+                    });
+                }
+            }
+        }
+    }
+
+    let mut gps_entries = Vec::new();
+    if keep_gps {
+        if let Some(off) = gps_sub_off {
+            for (tag, typ, cnt, val_off, inline_off) in iter_ifd(tiff_bytes, off, little) {
+                if let Some(bytes) =
+                    extract_tag_le_bytes(tiff_bytes, typ, cnt, val_off, inline_off, little)
+                {
+                    gps_entries.push(RawIfdEntry {
+                        tag,
+                        typ,
+                        cnt,
+                        raw_bytes: bytes,
+                    });
+                }
+            }
+        }
+    }
+
+    if ifd0_entries.is_empty() && exif_entries.is_empty() && gps_entries.is_empty() {
+        return None;
+    }
+
+    Some(serialize_clean_tiff_exif(ifd0_entries, exif_entries, gps_entries))
+}
+
+fn find_jpeg_exif_slice(jpeg: &[u8]) -> Option<&[u8]> {
+    let mut pos = 2_usize;
+    while pos + 4 <= jpeg.len() {
+        if jpeg[pos] != 0xFF {
+            break;
+        }
+        let m = jpeg[pos + 1];
+        if m == 0xDA || m == 0xD9 {
+            break;
+        }
+        if m == 0x00 || (0xD0..=0xD7).contains(&m) {
+            pos += 2;
+            continue;
+        }
+        let len = u16::from_be_bytes([jpeg[pos + 2], jpeg[pos + 3]]) as usize;
+        if len < 2 || pos + 2 + len > jpeg.len() {
+            break;
+        }
+        if m == 0xE1 && len > 8 && &jpeg[pos + 4..pos + 10] == b"Exif\0\0" {
+            return Some(&jpeg[pos + 10..pos + 2 + len]);
+        }
+        pos += 2 + len;
+    }
+    None
+}
+
+fn read_u16(data: &[u8], off: usize, little: bool) -> Option<u16> {
+    let b = data.get(off..off + 2)?;
+    Some(if little {
+        u16::from_le_bytes([b[0], b[1]])
+    } else {
+        u16::from_be_bytes([b[0], b[1]])
+    })
+}
+
+fn read_u32(data: &[u8], off: usize, little: bool) -> Option<u32> {
+    let b = data.get(off..off + 4)?;
+    Some(if little {
+        u32::from_le_bytes([b[0], b[1], b[2], b[3]])
+    } else {
+        u32::from_be_bytes([b[0], b[1], b[2], b[3]])
+    })
+}
+
+fn tiff_type_unit_size(typ: u16) -> usize {
+    match typ {
+        1 | 2 | 6 | 7 => 1,
+        3 | 8 => 2,
+        4 | 9 | 11 => 4,
+        5 | 10 | 12 => 8,
+        _ => 0,
+    }
+}
+
+fn iter_ifd(data: &[u8], off: usize, little: bool) -> Vec<(u16, u16, u32, usize, usize)> {
+    let mut out = Vec::new();
+    let Some(cnt) = read_u16(data, off, little) else {
+        return out;
+    };
+    for i in 0..(cnt as usize).min(256) {
+        let e = off + 2 + i * 12;
+        if e + 12 > data.len() {
+            break;
+        }
+        if let (Some(tag), Some(typ), Some(c), Some(val)) = (
+            read_u16(data, e, little),
+            read_u16(data, e + 2, little),
+            read_u32(data, e + 4, little),
+            read_u32(data, e + 8, little),
+        ) {
+            out.push((tag, typ, c, val as usize, e + 8));
+        }
+    }
+    out
+}
+
+fn extract_tag_le_bytes(
+    data: &[u8],
+    typ: u16,
+    cnt: u32,
+    val_off: usize,
+    inline_off: usize,
+    little: bool,
+) -> Option<Vec<u8>> {
+    let unit = tiff_type_unit_size(typ);
+    if unit == 0 || cnt == 0 || cnt > 4096 {
+        return None;
+    }
+    let total = unit * cnt as usize;
+    let src_off = if total <= 4 { inline_off } else { val_off };
+    let slice = data.get(src_off..src_off + total)?;
+
+    if little {
+        return Some(slice.to_vec());
+    }
+    // Convert big-endian primitives to little-endian so our output EXIF block is uniform LE.
+    let mut out = Vec::with_capacity(total);
+    match typ {
+        3 | 8 => {
+            for ch in slice.chunks_exact(2) {
+                out.extend_from_slice(&u16::from_be_bytes([ch[0], ch[1]]).to_le_bytes());
+            }
+        }
+        4 | 9 | 11 => {
+            for ch in slice.chunks_exact(4) {
+                out.extend_from_slice(&u32::from_be_bytes([ch[0], ch[1], ch[2], ch[3]]).to_le_bytes());
+            }
+        }
+        5 | 10 => {
+            for ch in slice.chunks_exact(4) {
+                out.extend_from_slice(&u32::from_be_bytes([ch[0], ch[1], ch[2], ch[3]]).to_le_bytes());
+            }
+        }
+        _ => out.extend_from_slice(slice),
+    }
+    Some(out)
+}
+
+fn serialize_clean_tiff_exif(
+    mut ifd0: Vec<RawIfdEntry>,
+    mut exif_ifd: Vec<RawIfdEntry>,
+    mut gps_ifd: Vec<RawIfdEntry>,
+) -> Vec<u8> {
+    ifd0.sort_by_key(|e| e.tag);
+    exif_ifd.sort_by_key(|e| e.tag);
+    gps_ifd.sort_by_key(|e| e.tag);
+
+    let has_exif = !exif_ifd.is_empty();
+    let has_gps = !gps_ifd.is_empty();
+
+    let ifd0_count = ifd0.len() + usize::from(has_exif) + usize::from(has_gps);
+    let ifd0_off = 8_usize;
+    let ifd0_size = 2 + ifd0_count * 12 + 4;
+    let exif_off = ifd0_off + ifd0_size;
+    let exif_size = if has_exif { 2 + exif_ifd.len() * 12 + 4 } else { 0 };
+    let gps_off = exif_off + exif_size;
+    let gps_size = if has_gps { 2 + gps_ifd.len() * 12 + 4 } else { 0 };
+    let mut data_cursor = gps_off + gps_size;
+
+    let mut out = vec![0_u8; data_cursor];
+    // Header: II*\0 + IFD0=8
+    out[0..4].copy_from_slice(b"II*\0");
+    out[4..8].copy_from_slice(&(ifd0_off as u32).to_le_bytes());
+
+    let mut data_pool = Vec::<u8>::new();
+
+    if has_exif {
+        ifd0.push(RawIfdEntry {
+            tag: 0x8769,
+            typ: 4,
+            cnt: 1,
+            raw_bytes: (exif_off as u32).to_le_bytes().to_vec(),
+        });
+    }
+    if has_gps {
+        ifd0.push(RawIfdEntry {
+            tag: 0x8825,
+            typ: 4,
+            cnt: 1,
+            raw_bytes: (gps_off as u32).to_le_bytes().to_vec(),
+        });
+    }
+    ifd0.sort_by_key(|e| e.tag);
+
+    write_ifd_block(&mut out, &mut data_pool, &mut data_cursor, ifd0_off, &ifd0);
+    if has_exif {
+        write_ifd_block(&mut out, &mut data_pool, &mut data_cursor, exif_off, &exif_ifd);
+    }
+    if has_gps {
+        write_ifd_block(&mut out, &mut data_pool, &mut data_cursor, gps_off, &gps_ifd);
+    }
+    out.extend_from_slice(&data_pool);
+    out
+}
+
+fn write_ifd_block(
+    table: &mut [u8],
+    data_pool: &mut Vec<u8>,
+    data_cursor: &mut usize,
+    ifd_off: usize,
+    entries: &[RawIfdEntry],
+) {
+    table[ifd_off..ifd_off + 2].copy_from_slice(&(entries.len() as u16).to_le_bytes());
+    for (idx, e) in entries.iter().enumerate() {
+        let p = ifd_off + 2 + idx * 12;
+        table[p..p + 2].copy_from_slice(&e.tag.to_le_bytes());
+        table[p + 2..p + 4].copy_from_slice(&e.typ.to_le_bytes());
+        table[p + 4..p + 8].copy_from_slice(&e.cnt.to_le_bytes());
+        if e.raw_bytes.len() <= 4 {
+            let mut inline = [0_u8; 4];
+            inline[..e.raw_bytes.len()].copy_from_slice(&e.raw_bytes);
+            table[p + 8..p + 12].copy_from_slice(&inline);
+        } else {
+            let val_off = *data_cursor;
+            table[p + 8..p + 12].copy_from_slice(&(val_off as u32).to_le_bytes());
+            data_pool.extend_from_slice(&e.raw_bytes);
+            if e.raw_bytes.len() % 2 == 1 {
+                data_pool.push(0);
+                *data_cursor += e.raw_bytes.len() + 1;
+            } else {
+                *data_cursor += e.raw_bytes.len();
+            }
+        }
+    }
+    let end = ifd_off + 2 + entries.len() * 12;
+    table[end..end + 4].copy_from_slice(&0_u32.to_le_bytes());
+}
+
+/// Saves a raw RGBA8 buffer directly as an 8-bit PNG file (used by visual diagnostics).
+pub fn save_rgba8_png(path: &Path, width: u32, height: u32, rgba: &[u8]) -> Result<(), CoreError> {
+    let img: image::RgbaImage = image::ImageBuffer::from_raw(width, height, rgba.to_vec())
+        .ok_or_else(|| CoreError::Io("invalid RGBA8 buffer size for PNG".to_string()))?;
+    img.save(path).map_err(|e| CoreError::Io(e.to_string()))
+}

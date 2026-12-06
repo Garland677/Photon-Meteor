@@ -1,0 +1,10 @@
+# Copy this file to app/android/key.properties to sign Android Release APKs.
+# Never commit app/android/key.properties or *.jks/*.keystore files!
+#
+# Generate a local keystore with:
+#   keytool -genkey -v -keystore keystore/release.jks -keyalg RSA -keysize 2048 -validity 10000 -alias photon
+
+storePassword=YOUR_STORE_PASSWORD
+keyPassword=YOUR_KEY_PASSWORD
+keyAlias=YOUR_KEY_ALIAS
+storeFile=../keystore/release.jks

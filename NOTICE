@@ -1,0 +1,21 @@
+Photon Meteor (光子流星)
+Copyright (c) 2026 Garland (https://github.com/Garland677)
+
+License:
+This project is licensed under the Creative Commons Attribution-NonCommercial-ShareAlike 4.0
+International Public License (CC BY-NC-SA 4.0). See the LICENSE file for the full legal text.
+
+Non-Commercial Restriction:
+Commercial use of Photon Meteor, its source code, compiled binaries, or derivative works
+is strictly prohibited without explicit prior written permission from the author.
+
+Attribution Requirement:
+If you use, reference, study, fork, redistribute, or build upon this project, please
+credit the author clearly:
+  - Author: Garland (github.com/Garland677)
+  - Project: Photon Meteor (光子流星)
+  - Repository: https://github.com/Garland677/Photon-Meteor
+
+Acknowledgments:
+The spectral upsampling (RGB-to-Spectrum) pipeline in Photon Meteor is inspired by
+SpektraFilm. We gratefully acknowledge SpektraFilm's pioneering spectral reconstruction ideas.

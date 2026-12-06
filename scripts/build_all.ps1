@@ -1,0 +1,158 @@
+param(
+    [switch]$SkipTests
+)
+
+$ErrorActionPreference = "Stop"
+$Root = Split-Path -Parent $PSScriptRoot
+Set-Location $Root
+
+$TotalSw = [System.Diagnostics.Stopwatch]::StartNew()
+$Timings = @()
+
+function Invoke-TimedStep([string]$Name, [scriptblock]$Block) {
+    $sw = [System.Diagnostics.Stopwatch]::StartNew()
+    Write-Host "=== $Name ==="
+    & $Block
+    $sw.Stop()
+    $script:Timings += [PSCustomObject]@{ Step = $Name; Seconds = [Math]::Round($sw.Elapsed.TotalSeconds, 2) }
+}
+
+# Process-scoped environment setup (does not touch Windows registry)
+$CargoBin = Join-Path $env:USERPROFILE ".cargo\bin"
+$FlutterBin = Join-Path $env:USERPROFILE "src\flutter\bin"
+$AndroidSdk = if ($env:ANDROID_HOME) { $env:ANDROID_HOME } else { Join-Path $env:LOCALAPPDATA "Android\Sdk" }
+
+if (Test-Path $CargoBin) { $env:PATH = "$CargoBin;$env:PATH" }
+if (Test-Path $FlutterBin) { $env:PATH = "$FlutterBin;$env:PATH" }
+if (-not $env:ANDROID_HOME -and (Test-Path $AndroidSdk)) { $env:ANDROID_HOME = $AndroidSdk }
+if (-not $env:ANDROID_NDK_HOME) {
+    $PreferredNdk = Join-Path $AndroidSdk "ndk\28.2.13676358"
+    if (Test-Path $PreferredNdk) {
+        $env:ANDROID_NDK_HOME = $PreferredNdk
+    } else {
+        $NdkRoot = Join-Path $AndroidSdk "ndk"
+        if (Test-Path $NdkRoot) {
+            $LatestNdk = Get-ChildItem -Path $NdkRoot -Directory | Sort-Object Name -Descending | Select-Object -First 1
+            if ($LatestNdk) {
+                $env:ANDROID_NDK_HOME = $LatestNdk.FullName
+            }
+        }
+    }
+}
+
+# Ensure Visual Studio MSVC environment is loaded for Windows Rust & CMake builds
+if (-not (Get-Command link.exe -ErrorAction SilentlyContinue)) {
+    $vcvars = $null
+    $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+    if (Test-Path $vswhere) {
+        $vsPath = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath 2>$null | Select-Object -First 1
+        if ($vsPath) {
+            $candidate = Join-Path $vsPath "VC\Auxiliary\Build\vcvars64.bat"
+            if (Test-Path $candidate) { $vcvars = $candidate }
+        }
+    }
+    if (-not $vcvars) {
+        $vcvars = Get-ChildItem -Path `
+            "C:\Program Files\Microsoft Visual Studio\*\*\VC\Auxiliary\Build\vcvars64.bat", `
+            "C:\Program Files (x86)\Microsoft Visual Studio\*\*\VC\Auxiliary\Build\vcvars64.bat" `
+            -ErrorAction SilentlyContinue | Sort-Object FullName -Descending | Select-Object -First 1 -ExpandProperty FullName
+    }
+    if ($vcvars -and (Test-Path $vcvars)) {
+        Write-Host "[Env] Loading MSVC x64 environment from $vcvars"
+        $envDump = cmd /c "`"$vcvars`" >nul && set"
+        foreach ($line in $envDump) {
+            if ($line -match '^([^=]+)=(.*)$') {
+                [Environment]::SetEnvironmentVariable($matches[1], $matches[2], "Process")
+            }
+        }
+    }
+}
+
+function Assert-LastExit($StepName) {
+    if ($LASTEXITCODE -ne 0) {
+        throw "Step failed ($LASTEXITCODE): $StepName"
+    }
+}
+
+if (-not $SkipTests) {
+    Invoke-TimedStep "[1/7] Running Rust workspace unit tests" {
+        cargo test --manifest-path (Join-Path $Root "rust\Cargo.toml")
+        Assert-LastExit "cargo test"
+    }
+}
+
+$JniLibsDir = Join-Path $Root "app\android\app\src\main\jniLibs"
+Push-Location (Join-Path $Root "rust")
+try {
+    Invoke-TimedStep "[2/7] Building Rust photon_ffi for Android (arm64-v8a)" {
+        cargo ndk -t arm64-v8a -o $JniLibsDir build --release -p photon_ffi
+        Assert-LastExit "cargo ndk"
+    }
+
+    Invoke-TimedStep "[3/7] Building Rust photon_ffi for Windows (x64 Release)" {
+        cargo build --release -p photon_ffi
+        Assert-LastExit "cargo build windows release"
+    }
+}
+finally {
+    Pop-Location
+}
+
+Push-Location (Join-Path $Root "app")
+try {
+    Invoke-TimedStep "[4/7] Running Flutter pub get & tests" {
+        flutter pub get --offline
+        if ($LASTEXITCODE -ne 0) {
+            flutter pub get
+        }
+        Assert-LastExit "flutter pub get"
+        if (-not $SkipTests) {
+            flutter test
+            Assert-LastExit "flutter test"
+        }
+    }
+
+    Invoke-TimedStep "[5/7] Building Android Debug APK" {
+        flutter build apk --debug
+        Assert-LastExit "flutter build apk --debug"
+    }
+
+    Invoke-TimedStep "[6/7] Building Android Release APK" {
+        flutter build apk --release
+        Assert-LastExit "flutter build apk --release"
+    }
+
+    Invoke-TimedStep "[7/7] Building Windows Release" {
+        flutter build windows --release
+        Assert-LastExit "flutter build windows --release"
+    }
+}
+finally {
+    Pop-Location
+}
+
+$TotalSw.Stop()
+
+$Artifacts = @(
+    (Join-Path $Root "app\build\app\outputs\flutter-apk\app-debug.apk"),
+    (Join-Path $Root "app\build\app\outputs\flutter-apk\app-release.apk"),
+    (Join-Path $Root "app\build\windows\x64\runner\Release\photon_meteor.exe"),
+    (Join-Path $Root "app\build\windows\x64\runner\Release\photon_ffi.dll")
+)
+
+Write-Host "=== Build Artifacts Summary ==="
+foreach ($item in $Artifacts) {
+    if (-not (Test-Path $item)) {
+        throw "Missing expected build artifact: $item"
+    }
+    $info = Get-Item $item
+    $sizeMb = [Math]::Round($info.Length / 1MB, 2)
+    Write-Host ("  [OK] {0} ({1} MB)" -f $item, $sizeMb)
+}
+
+Write-Host "=== Build Timings Summary ==="
+foreach ($t in $Timings) {
+    Write-Host ("  {0,-58} {1,6}s" -f $t.Step, $t.Seconds)
+}
+Write-Host ("  Total elapsed: {0}s" -f [Math]::Round($TotalSw.Elapsed.TotalSeconds, 2))
+Write-Host "All 3 targets built successfully."

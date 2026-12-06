@@ -1,0 +1,203 @@
+import 'dart:convert';
+import 'dart:io';
+
+import 'package:path_provider/path_provider.dart';
+
+import '../models/edit_document.dart';
+import 'library_store.dart';
+import 'photon_bridge.dart';
+import 'storage_service.dart';
+
+enum ExportFormat {
+  tiff8('tiff8', '8-bit TIFF', 'tif', 'image/tiff'),
+  tiff16('tiff16', '16-bit TIFF', 'tif', 'image/tiff'),
+  jpeg('jpeg', 'JPG', 'jpg', 'image/jpeg'),
+  png('png', 'PNG', 'png', 'image/png'),
+  ultraHdrJpeg('ultra_hdr_jpeg', 'Ultra HDR JPG', 'jpg', 'image/jpeg');
+
+  const ExportFormat(this.wire, this.label, this.ext, this.mimeType);
+  final String wire;
+  final String label;
+  final String ext;
+  final String mimeType;
+
+  static ExportFormat fromWire(String? wire) =>
+      values.firstWhere((e) => e.wire == wire, orElse: () => ExportFormat.jpeg);
+}
+
+class ExportSettings {
+  const ExportSettings({
+    this.format = ExportFormat.jpeg,
+    this.quality = 92,
+    this.keepMetadata = true,
+    this.keepGps = false,
+    this.colorSpace = OutputColorSpace.sRgb,
+    this.windowsOutputDir,
+  });
+
+  final ExportFormat format;
+  final int quality;
+  final bool keepMetadata;
+  final bool keepGps;
+  final OutputColorSpace colorSpace;
+  final String? windowsOutputDir;
+
+  ExportSettings copyWith({
+    ExportFormat? format,
+    int? quality,
+    bool? keepMetadata,
+    bool? keepGps,
+    OutputColorSpace? colorSpace,
+    String? windowsOutputDir,
+  }) =>
+      ExportSettings(
+        format: format ?? this.format,
+        quality: quality ?? this.quality,
+        keepMetadata: keepMetadata ?? this.keepMetadata,
+        keepGps: keepGps ?? this.keepGps,
+        colorSpace: colorSpace ?? this.colorSpace,
+        windowsOutputDir: windowsOutputDir ?? this.windowsOutputDir,
+      );
+
+  Map<String, dynamic> toJson() => {
+        'format': format.wire,
+        'quality': quality.clamp(10, 100),
+        'keep_metadata': keepMetadata,
+        'keep_gps': keepGps,
+        'color_space': colorSpace.wire,
+        'windows_output_dir': windowsOutputDir,
+      };
+
+  factory ExportSettings.fromJson(Map<String, dynamic> json) => ExportSettings(
+        format: ExportFormat.fromWire(json['format'] as String?),
+        quality: ((json['quality'] as num?)?.toInt() ?? 92).clamp(10, 100),
+        keepMetadata: json['keep_metadata'] as bool? ?? true,
+        keepGps: json['keep_gps'] as bool? ?? false,
+        colorSpace: OutputColorSpace.fromWire(json['color_space'] as String?),
+        windowsOutputDir: json['windows_output_dir'] as String?,
+      );
+
+  String toOptionsJson({OutputColorSpace? colorSpaceOverride}) => jsonEncode({
+        'format': format.wire,
+        'quality': quality.clamp(10, 100),
+        'keep_metadata': keepMetadata,
+        'keep_gps': keepMetadata ? keepGps : false,
+        'color_space': (colorSpaceOverride ?? colorSpace).wire,
+      });
+}
+
+class ExportService {
+  ExportService._();
+  static final ExportService instance = ExportService._();
+
+  ExportSettings? _cachedSettings;
+
+  Future<File> _settingsFile() async {
+    final docDir = await getApplicationDocumentsDirectory();
+    final folder = Directory('${docDir.path}${Platform.pathSeparator}photon_meteor');
+    if (!folder.existsSync()) {
+      folder.createSync(recursive: true);
+    }
+    return File('${folder.path}${Platform.pathSeparator}export_settings.json');
+  }
+
+  /// Synchronously returns in-memory cached settings or reads [overrideFile] if supplied.
+  ExportSettings? loadCachedOrOverride([File? overrideFile]) {
+    if (overrideFile != null) {
+      try {
+        if (!overrideFile.existsSync()) return null;
+        final decoded = jsonDecode(overrideFile.readAsStringSync()) as Map<String, dynamic>;
+        return ExportSettings.fromJson(decoded);
+      } catch (_) {
+        return null;
+      }
+    }
+    return _cachedSettings;
+  }
+
+  /// Loads last persisted export settings, returning `null` if none saved or unavailable.
+  Future<ExportSettings?> loadSavedSettings({File? overrideFile}) async {
+    final quick = loadCachedOrOverride(overrideFile);
+    if (quick != null) return quick;
+    try {
+      final file = overrideFile ?? await _settingsFile();
+      if (!file.existsSync()) return null;
+      final decoded = jsonDecode(file.readAsStringSync()) as Map<String, dynamic>;
+      final parsed = ExportSettings.fromJson(decoded);
+      if (overrideFile == null) {
+        _cachedSettings = parsed;
+      }
+      return parsed;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  /// Persists export settings so future exports remember user choices.
+  Future<void> saveSettings(ExportSettings settings, {File? overrideFile}) async {
+    if (overrideFile == null) {
+      _cachedSettings = settings;
+    }
+    try {
+      final file = overrideFile ?? await _settingsFile();
+      if (!file.parent.existsSync()) {
+        file.parent.createSync(recursive: true);
+      }
+      file.writeAsStringSync(jsonEncode(settings.toJson()), flush: true);
+    } catch (_) {}
+  }
+
+  Future<String> exportSingle({
+    required PhotoLibraryItem item,
+    required ExportSettings settings,
+  }) async {
+    final readableSrc = await StorageService.instance.resolveReadablePath(item.sourcePath);
+    final baseName = _stripExt(item.displayName);
+    final stamp = DateTime.now().millisecondsSinceEpoch;
+    final outFileName = '${baseName}_pm_$stamp.${settings.format.ext}';
+
+    final docJson = item.document.toJsonString();
+    final optsJson = settings.toOptionsJson(
+      colorSpaceOverride: item.document.print.outputColorSpace,
+    );
+
+    if (Platform.isAndroid) {
+      final tmpDir = await getTemporaryDirectory();
+      final tmpPath = '${tmpDir.path}${Platform.pathSeparator}$outFileName';
+      final res = await PhotonWorker.instance.exportPhoto(
+        srcPath: readableSrc,
+        docJson: docJson,
+        exportOptionsJson: optsJson,
+        outPath: tmpPath,
+      );
+      if (res['ok'] != true) {
+        throw StateError(res['error']?.toString() ?? 'Export failed');
+      }
+      return StorageService.instance.saveExportedToPictures(
+        tempPath: tmpPath,
+        fileName: outFileName,
+        mimeType: settings.format.mimeType,
+      );
+    } else {
+      final dir = settings.windowsOutputDir ??
+          await StorageService.instance.defaultPicturesPhotonMeteorDir();
+      final outPath = '$dir${Platform.pathSeparator}$outFileName';
+      final res = await PhotonWorker.instance.exportPhoto(
+        srcPath: readableSrc,
+        docJson: docJson,
+        exportOptionsJson: optsJson,
+        outPath: outPath,
+      );
+      if (res['ok'] != true) {
+        throw StateError(res['error']?.toString() ?? 'Export failed');
+      }
+      return outPath;
+    }
+  }
+
+  static String _stripExt(String name) {
+    final idx = name.lastIndexOf('.');
+    if (idx <= 0) return name;
+    return name.substring(0, idx);
+  }
+}

@@ -1,0 +1,285 @@
+struct SensorUniforms {
+    // x: src_w, y: src_h, z: out_w, w: out_h
+    dims: vec4<f32>,
+    // x: total_gain, y: dynamic_range_stops, z: resolution_scale, w: rotation_rad
+    exposure_dr: vec4<f32>,
+    // x: crop_left, y: crop_top, z: crop_width, w: crop_height
+    crop_rect: vec4<f32>,
+    // x: distortion_strength, y: color_space (0=sRGB, 1=P3, 2=Rec2020), z: quarter_turns (0..3), w: write_high_bit (>0.5 => write hdr & rgba16)
+    geom_cs: vec4<f32>,
+    // x: dist_cx, y: dist_cy, z: dist_kt0, w: dist_kt1
+    dist_info: vec4<f32>,
+    // x: sub_x0, y: sub_y0, z: sub_w, w: sub_h (source UV sub-rect, [0,0,1,1] for full frame)
+    roi_xform: vec4<f32>,
+    // x: full_sw (0 => use sw), y: full_sh (0 => use sh), z/w: reserved
+    full_dims: vec4<f32>,
+};
+
+@group(0) @binding(0) var<uniform> u: SensorUniforms;
+@group(0) @binding(1) var<storage, read> emitted_rec2020: array<vec4<f32>>;
+@group(0) @binding(2) var<storage, read> dist_lut: array<f32>;
+@group(0) @binding(3) var<storage, read_write> out_hdr_rec2020: array<vec4<f32>>;
+@group(0) @binding(4) var<storage, read_write> out_rgba8: array<u32>;
+@group(0) @binding(5) var<storage, read_write> out_rgba16: array<vec2<u32>>;
+
+fn sample_emitted_bilinear(uv: vec2<f32>, sw: u32, sh: u32) -> vec3<f32> {
+    let clamped = clamp(uv, vec2<f32>(0.0), vec2<f32>(1.0));
+    let fx = clamped.x * f32(sw - 1u);
+    let fy = clamped.y * f32(sh - 1u);
+    let x0 = min(u32(floor(fx)), max(sw, 2u) - 2u);
+    let y0 = min(u32(floor(fy)), max(sh, 2u) - 2u);
+    let x1 = min(x0 + 1u, sw - 1u);
+    let y1 = min(y0 + 1u, sh - 1u);
+    let tx = fx - f32(x0);
+    let ty = fy - f32(y0);
+
+    let p00 = emitted_rec2020[y0 * sw + x0].rgb;
+    let p10 = emitted_rec2020[y0 * sw + x1].rgb;
+    let p01 = emitted_rec2020[y1 * sw + x0].rgb;
+    let p11 = emitted_rec2020[y1 * sw + x1].rgb;
+    return mix(mix(p00, p10, tx), mix(p01, p11, tx), ty);
+}
+
+fn eval_distortion_uv(uv: vec2<f32>, sw: u32, sh: u32) -> vec2<f32> {
+    let strength = u.geom_cs.x;
+    if (abs(strength) <= 1e-6) {
+        return uv;
+    }
+    let center = vec2<f32>(u.dist_info.x, u.dist_info.y);
+    let aspect_w = f32(sw);
+    let aspect_h = f32(sh);
+    let max_dx = max(center.x, 1.0 - center.x) * aspect_w;
+    let max_dy = max(center.y, 1.0 - center.y) * aspect_h;
+    let max_r = max(sqrt(max_dx * max_dx + max_dy * max_dy), 1.0);
+
+    let delta_uv = uv - center;
+    let delta_px = vec2<f32>(delta_uv.x * aspect_w, delta_uv.y * aspect_h);
+    let r_norm = clamp(length(delta_px) / max_r, 0.0, 1.0);
+
+    let lut_len = arrayLength(&dist_lut);
+    if (lut_len < 2u) {
+        return uv;
+    }
+    let pos = r_norm * f32(lut_len - 1u);
+    let i0 = min(u32(floor(pos)), lut_len - 2u);
+    let raw_scale = mix(dist_lut[i0], dist_lut[i0 + 1u], pos - f32(i0));
+    let scale = 1.0 + clamp(strength, 0.0, 1.5) * (raw_scale - 1.0);
+
+    let kt0 = u.dist_info.z;
+    let kt1 = u.dist_info.w;
+    let r2 = r_norm * r_norm;
+    let dt_x = 2.0 * kt0 * delta_uv.x * delta_uv.y + kt1 * (r2 + 2.0 * delta_uv.x * delta_uv.x);
+    let dt_y = kt0 * (r2 + 2.0 * delta_uv.y * delta_uv.y) + 2.0 * kt1 * delta_uv.x * delta_uv.y;
+
+    return center + delta_uv * scale + vec2<f32>(dt_x, dt_y) * strength;
+}
+
+// Neutral-anchored C1 display rendering transform:
+// - 0.0 -> 0.0 (true deep black, zero grey lift)
+// - 0.184 -> 0.184 display linear (exact 0.184 middle-grey anchor)
+// - 1.0 -> clean bright white (~0.94 sRGB at default 11 EV), matching SOOC JPG look
+// - >1.0 RAW HDR highlights roll off smoothly to 1.0 controlled by dynamic_range_stops
+fn neutral_drt_channel(x_in: f32, dr_stops: f32) -> f32 {
+    let x = max(x_in, 0.0);
+    if (x <= 1e-7) {
+        return 0.0;
+    }
+    let mid = 0.184;
+    let head = 1.0 - mid; // 0.816
+    let gamma = clamp(1.04 - (dr_stops - 11.0) * 0.025, 0.88, 1.25);
+    if (x <= mid) {
+        return mid * pow(x / mid, gamma);
+    }
+    let p = clamp(3.4 - (dr_stops - 11.0) * 0.34, 1.35, 6.0);
+    let u_val = (gamma * (x - mid)) / head;
+    let shoulder = u_val / pow(1.0 + pow(u_val, p), 1.0 / p);
+    return mid + head * shoulder;
+}
+
+// Subtle AgX-style inset/outset around neutral C1 DRT so extreme HDR highlights desaturate
+// gracefully without dulling midtones or introducing color casts on neutral grey.
+fn agx_drt_rec2020_to_srgb(rec2020_in: vec3<f32>, dr_stops: f32) -> vec3<f32> {
+    // Rec.2020 -> Linear sRGB
+    let r =  1.6604910 * rec2020_in.r - 0.5876411 * rec2020_in.g - 0.0728499 * rec2020_in.b;
+    let g = -0.1245505 * rec2020_in.r + 1.1328999 * rec2020_in.g - 0.0083494 * rec2020_in.b;
+    let b = -0.0181508 * rec2020_in.r - 0.1005789 * rec2020_in.g + 1.1187297 * rec2020_in.b;
+    let srgb_lin = max(vec3<f32>(r, g, b), vec3<f32>(0.0));
+
+    // Exact row-normalized subtle Inset matrix (column-major in WGSL)
+    // Rows: [0.92, 0.05, 0.03], [0.04, 0.92, 0.04], [0.02, 0.05, 0.93]
+    let inset_m = mat3x3<f32>(
+        vec3<f32>(0.92000000, 0.04000000, 0.02000000),
+        vec3<f32>(0.05000000, 0.92000000, 0.05000000),
+        vec3<f32>(0.03000000, 0.04000000, 0.93000000)
+    );
+    let inset = max(inset_m * srgb_lin, vec3<f32>(0.0));
+
+    let disp_lin = vec3<f32>(
+        neutral_drt_channel(inset.r, dr_stops),
+        neutral_drt_channel(inset.g, dr_stops),
+        neutral_drt_channel(inset.b, dr_stops)
+    );
+
+    // Exact inverse Outset matrix of inset_m above (det = 0.783, column-major in WGSL)
+    let outset_m = mat3x3<f32>(
+        vec3<f32>(1.09016603, -0.04648787, -0.02094508),
+        vec3<f32>(-0.05747126, 1.09195402, -0.05747126),
+        vec3<f32>(-0.03269476, -0.04546616, 1.07841635)
+    );
+    return clamp(outset_m * disp_lin, vec3<f32>(0.0), vec3<f32>(1.0));
+}
+
+fn srgb_oetf(c: vec3<f32>) -> vec3<f32> {
+    let lo = 12.92 * c;
+    let hi = 1.055 * pow(max(c, vec3<f32>(0.0)), vec3<f32>(1.0 / 2.4)) - 0.055;
+    return select(hi, lo, c <= vec3<f32>(0.0031308));
+}
+
+fn linear_srgb_to_p3(c: vec3<f32>) -> vec3<f32> {
+    let r = 0.8224621 * c.r + 0.1775380 * c.g;
+    let g = 0.0331941 * c.r + 0.9668058 * c.g;
+    let b = 0.0170827 * c.r + 0.0723974 * c.g + 0.9105199 * c.b;
+    return clamp(vec3<f32>(r, g, b), vec3<f32>(0.0), vec3<f32>(1.0));
+}
+
+fn linear_srgb_to_rec2020(c: vec3<f32>) -> vec3<f32> {
+    let r = 0.6274039 * c.r + 0.3292830 * c.g + 0.0433131 * c.b;
+    let g = 0.0690973 * c.r + 0.9195404 * c.g + 0.0113623 * c.b;
+    let b = 0.0163914 * c.r + 0.0880133 * c.g + 0.8955953 * c.b;
+    return clamp(vec3<f32>(r, g, b), vec3<f32>(0.0), vec3<f32>(1.0));
+}
+
+fn ign_tpdf(coord: vec2<f32>) -> f32 {
+    let n0 = fract(52.9829189 * fract(dot(coord, vec2<f32>(0.06711056, 0.00583715))));
+    let n1 = fract(52.9829189 * fract(dot(coord + vec2<f32>(1.7, 3.1), vec2<f32>(0.06711056, 0.00583715))));
+    return (n0 - n1);
+}
+
+@compute @workgroup_size(8, 8, 1)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let sw = u32(u.dims.x);
+    let sh = u32(u.dims.y);
+    let ow = u32(u.dims.z);
+    let oh = u32(u.dims.w);
+    if (gid.x >= ow || gid.y >= oh) { return; }
+
+    let out_idx = gid.y * ow + gid.x;
+    let out_uv = (vec2<f32>(gid.xy) + 0.5) / vec2<f32>(f32(ow), f32(oh));
+
+    // Apply crop & fine straighten inside the 90-deg oriented frame, then inverse-rotate to source.
+    let eff_sw = select(f32(sw), u.full_dims.x, u.full_dims.x > 0.5);
+    let eff_sh = select(f32(sh), u.full_dims.y, u.full_dims.y > 0.5);
+    let q = u32(round(u.geom_cs.z)) & 3u;
+    let rot_dims = select(vec2<f32>(eff_sw, eff_sh), vec2<f32>(eff_sh, eff_sw), (q & 1u) == 1u);
+    let crop_uv = u.crop_rect.xy + out_uv * u.crop_rect.zw;
+    let rot_rad = u.exposure_dr.w;
+    var orient_uv = crop_uv;
+    if (abs(rot_rad) > 1e-6) {
+        let aspect = rot_dims.x / max(rot_dims.y, 1.0);
+        let p = vec2<f32>((crop_uv.x - 0.5) * aspect, crop_uv.y - 0.5);
+        let cs_r = cos(rot_rad);
+        let sn_r = sin(rot_rad);
+        let rp = vec2<f32>(p.x * cs_r + p.y * sn_r, -p.x * sn_r + p.y * cs_r);
+        orient_uv = vec2<f32>(rp.x / aspect + 0.5, rp.y + 0.5);
+    }
+
+    var base_uv = orient_uv;
+    if (q == 1u) {
+        // 90 deg CW: source (sx, sy) -> oriented (1 - sy, sx) => inverse: sx = oy, sy = 1 - ox
+        base_uv = vec2<f32>(orient_uv.y, 1.0 - orient_uv.x);
+    } else if (q == 2u) {
+        base_uv = vec2<f32>(1.0 - orient_uv.x, 1.0 - orient_uv.y);
+    } else if (q == 3u) {
+        // 270 deg CW: source (sx, sy) -> oriented (sy, 1 - sx) => inverse: sx = 1 - oy, sy = ox
+        base_uv = vec2<f32>(1.0 - orient_uv.y, orient_uv.x);
+    }
+
+    let full_sampled_uv = eval_distortion_uv(base_uv, u32(eff_sw), u32(eff_sh));
+    let sub_org = u.roi_xform.xy;
+    let sub_sz = max(u.roi_xform.zw, vec2<f32>(1e-5));
+    let sampled_uv = (full_sampled_uv - sub_org) / sub_sz;
+
+    // Physical pixel area integration when resolution_scale < 1.0
+    let res_scale = clamp(u.exposure_dr.z, 0.1, 2.0);
+    var rec2020 = vec3<f32>(0.0);
+    if (res_scale < 0.98) {
+        let step_uv = vec2<f32>(1.0 / max(f32(sw) * res_scale, 1.0), 1.0 / max(f32(sh) * res_scale, 1.0));
+        var acc = vec3<f32>(0.0);
+        for (var sy = -1; sy <= 1; sy = sy + 1) {
+            for (var sx = -1; sx <= 1; sx = sx + 1) {
+                let suv = sampled_uv + vec2<f32>(f32(sx), f32(sy)) * step_uv * 0.35;
+                acc = acc + sample_emitted_bilinear(suv, sw, sh);
+            }
+        }
+        rec2020 = acc / 9.0;
+    } else {
+        rec2020 = sample_emitted_bilinear(sampled_uv, sw, sh);
+    }
+
+    let total_gain = max(u.exposure_dr.x, 1e-6);
+    let hdr_rec2020 = rec2020 * total_gain;
+    let write_high_bit = u.geom_cs.w > 0.5;
+    if (write_high_bit) {
+        out_hdr_rec2020[out_idx] = vec4<f32>(hdr_rec2020, 1.0);
+    }
+
+    let dr_stops = u.exposure_dr.y;
+    let disp_srgb_lin = agx_drt_rec2020_to_srgb(hdr_rec2020, dr_stops);
+
+    let cs = u32(u.geom_cs.y);
+    var out_encoded = vec3<f32>(0.0);
+    if (cs == 1u) {
+        out_encoded = srgb_oetf(linear_srgb_to_p3(disp_srgb_lin));
+    } else if (cs == 2u) {
+        out_encoded = srgb_oetf(linear_srgb_to_rec2020(disp_srgb_lin));
+    } else {
+        out_encoded = srgb_oetf(disp_srgb_lin);
+    }
+
+    // Anti-banding TPDF dither for 8-bit quantization
+    let dither = ign_tpdf(vec2<f32>(gid.xy)) * (1.0 / 255.0);
+    let q8 = vec3<u32>(round(clamp(out_encoded + dither, vec3<f32>(0.0), vec3<f32>(1.0)) * 255.0));
+    out_rgba8[out_idx] = q8.r | (q8.g << 8u) | (q8.b << 16u) | (0xFFu << 24u);
+
+    if (write_high_bit) {
+        let q16 = vec3<u32>(round(clamp(out_encoded, vec3<f32>(0.0), vec3<f32>(1.0)) * 65535.0));
+        out_rgba16[out_idx] = vec2<u32>(q16.r | (q16.g << 16u), q16.b | (0xFFFFu << 16u));
+    }
+}
+
+var<workgroup> wg_luma_acc: array<f32, 256>;
+
+@compute @workgroup_size(256, 1, 1)
+fn luma_reduce(
+    @builtin(global_invocation_id) gid: vec3<u32>,
+    @builtin(local_invocation_id) lid: vec3<u32>,
+    @builtin(workgroup_id) wid: vec3<u32>,
+    @builtin(num_workgroups) nwg: vec3<u32>,
+) {
+    let total_px = u32(max(u.dims.x * u.dims.y, 0.0));
+    let stride = max(nwg.x * 256u, 256u);
+    var sum_y = 0.0;
+    var i = gid.x;
+    loop {
+        if (i >= total_px) { break; }
+        let p = emitted_rec2020[i].rgb;
+        sum_y = sum_y + (0.26270021 * p.r + 0.67799807 * p.g + 0.05930172 * p.b);
+        i = i + stride;
+    }
+    wg_luma_acc[lid.x] = sum_y;
+    workgroupBarrier();
+
+    var s = 128u;
+    loop {
+        if (s == 0u) { break; }
+        if (lid.x < s) {
+            wg_luma_acc[lid.x] = wg_luma_acc[lid.x] + wg_luma_acc[lid.x + s];
+        }
+        workgroupBarrier();
+        s = s >> 1u;
+    }
+
+    if (lid.x == 0u) {
+        out_hdr_rec2020[wid.x] = vec4<f32>(wg_luma_acc[0], f32(total_px), 0.0, 0.0);
+    }
+}

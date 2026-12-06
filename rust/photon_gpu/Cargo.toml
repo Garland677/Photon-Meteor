@@ -1,0 +1,13 @@
+[package]
+name = "photon_gpu"
+version.workspace = true
+edition.workspace = true
+license-file.workspace = true
+
+[dependencies]
+photon_core = { path = "../photon_core" }
+wgpu = "24.0"
+pollster = "0.4"
+bytemuck = { version = "1.21", features = ["derive"] }
+thiserror = "2.0"
+rayon = "1.10"

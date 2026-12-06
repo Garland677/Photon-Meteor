@@ -1,0 +1,332 @@
+struct LayerOpUniforms {
+    // x: width, y: height, z: scalar_param (absorption / reflection / blur_radius), w: perm or blur_sigma
+    params: vec4<f32>,
+};
+
+@group(0) @binding(0) var<uniform> u: LayerOpUniforms;
+@group(0) @binding(1) var<storage, read> spectral_param: array<f32>; // 96 floats for chromogenic: [0..32]=R, [32..64]=S_vis, [64..96]=R_vis
+@group(0) @binding(2) var<storage, read_write> beam_spec: array<u32>;
+@group(0) @binding(3) var<storage, read_write> aux_spec: array<u32>;
+@group(0) @binding(4) var<storage, read> purity_buf: array<u32>;
+
+@compute @workgroup_size(8, 8, 1)
+fn chromogenic_stray_energy(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let w = u32(u.params.x);
+    let h = u32(u.params.y);
+    if (gid.x >= w || gid.y >= h) { return; }
+    let idx = gid.y * w + gid.x;
+    let base = idx * 16u;
+
+    var e_w = 0.0;
+    var e_stray = 0.0;
+    for (var p = 0u; p < 16u; p = p + 1u) {
+        let b0 = p * 2u;
+        let b1 = b0 + 1u;
+        let beam = unpack2x16float(beam_spec[base + p]);
+        let r_vis = vec2<f32>(spectral_param[64u + b0], spectral_param[64u + b1]);
+        let s_vis = vec2<f32>(spectral_param[32u + b0], spectral_param[32u + b1]);
+        e_w = e_w + beam.x * r_vis.x + beam.y * r_vis.y;
+        e_stray = e_stray + beam.x * s_vis.x + beam.y * s_vis.y;
+    }
+    aux_spec[idx * 2u] = bitcast<u32>(e_w);
+    aux_spec[idx * 2u + 1u] = bitcast<u32>(e_stray);
+}
+
+@compute @workgroup_size(8, 8, 1)
+fn chromogenic_stray_purity(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let w = u32(u.params.x);
+    let h = u32(u.params.y);
+    if (gid.x >= w || gid.y >= h) { return; }
+    let perm = clamp(u.params.z, 0.0, 1.0);
+    let c_idx = gid.y * w + gid.x;
+
+    let ce_w = bitcast<f32>(beam_spec[c_idx * 2u]);
+    let ce_stray = bitcast<f32>(beam_spec[c_idx * 2u + 1u]);
+    let c_log = log2(max(ce_w + ce_stray, 1e-6));
+
+    var acc_w = 0.0;
+    var acc_s = 0.0;
+    var w_sum = 0.0;
+    let inv_2sig_sp = 1.0 / (2.0 * 1.4 * 1.4);
+    let inv_2sig_rg = 1.0 / (2.0 * 0.65 * 0.65);
+    let rad = select(2, 1, u.params.w < 0.0);
+
+    for (var dy = -rad; dy <= rad; dy = dy + 1) {
+        let sy = u32(clamp(i32(gid.y) + dy, 0, i32(h) - 1));
+        for (var dx = -rad; dx <= rad; dx = dx + 1) {
+            let sx = u32(clamp(i32(gid.x) + dx, 0, i32(w) - 1));
+            let n_idx = sy * w + sx;
+            let ne_w = bitcast<f32>(beam_spec[n_idx * 2u]);
+            let ne_s = bitcast<f32>(beam_spec[n_idx * 2u + 1u]);
+            let n_log = log2(max(ne_w + ne_s, 1e-6));
+            let dlog = n_log - c_log;
+            let w_sp = exp(-f32(dx * dx + dy * dy) * inv_2sig_sp);
+            let w_rg = exp(-dlog * dlog * inv_2sig_rg);
+            let wt = w_sp * w_rg;
+            acc_w = acc_w + ne_w * wt;
+            acc_s = acc_s + ne_s * wt;
+            w_sum = w_sum + wt;
+        }
+    }
+
+    let avg_w = acc_w / max(w_sum, 1e-6);
+    let avg_s = acc_s / max(w_sum, 1e-6);
+    let raw_ref = u.params.w;
+    let ref_e = max(abs(raw_ref), 1e-6);
+    var bypass = 0.0;
+    if (perm > 1e-5 && avg_s > 1e-7) {
+        let eps_floor = 0.002 * ref_e;
+        let r = avg_s / (avg_s + avg_w + eps_floor);
+        let u_k = clamp(2.0 * r, 0.0, 1.0);
+        let g = (u_k * u_k) / (u_k * u_k + (1.0 - u_k) * (1.0 - u_k) * 0.55 + 1e-6);
+        bypass = clamp(perm * g, 0.0, 1.0);
+    }
+    aux_spec[c_idx] = bitcast<u32>(1.0 - bypass);
+}
+
+@compute @workgroup_size(8, 8, 1)
+fn chromogenic_absorb(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let w = u32(u.params.x);
+    let h = u32(u.params.y);
+    if (gid.x >= w || gid.y >= h) { return; }
+    let idx = gid.y * w + gid.x;
+    let base = idx * 16u;
+    let absorption = clamp(u.params.z, 0.0, 1.0);
+    let use_purity = u.params.w > 0.5;
+    let pure_factor = select(1.0, clamp(bitcast<f32>(purity_buf[idx]), 0.0, 1.0), use_purity);
+
+    for (var p = 0u; p < 16u; p = p + 1u) {
+        let b0 = p * 2u;
+        let b1 = b0 + 1u;
+        let beam = unpack2x16float(beam_spec[base + p]);
+        let lat = unpack2x16float(aux_spec[base + p]);
+        let r_vec = vec2<f32>(spectral_param[b0], spectral_param[b1]) * (absorption * pure_factor);
+        let absorbed = beam * r_vec;
+        let passed = max(beam - absorbed, vec2<f32>(0.0));
+        let next_lat = clamp(lat + absorbed, vec2<f32>(0.0), vec2<f32>(65000.0));
+        beam_spec[base + p] = pack2x16float(passed);
+        aux_spec[base + p] = pack2x16float(next_lat);
+    }
+}
+
+@compute @workgroup_size(8, 8, 1)
+fn beam_to_rec2020(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let w = u32(u.params.x);
+    let h = u32(u.params.y);
+    if (gid.x >= w || gid.y >= h) { return; }
+    let idx = gid.y * w + gid.x;
+    let base = idx * 16u;
+
+    var xyz = vec3<f32>(0.0);
+    for (var p = 0u; p < 16u; p = p + 1u) {
+        let b0 = p * 2u;
+        let b1 = b0 + 1u;
+        let beam = unpack2x16float(beam_spec[base + p]);
+        xyz.x = xyz.x + beam.x * spectral_param[b0] + beam.y * spectral_param[b1];
+        xyz.y = xyz.y + beam.x * spectral_param[32u + b0] + beam.y * spectral_param[32u + b1];
+        xyz.z = xyz.z + beam.x * spectral_param[64u + b0] + beam.y * spectral_param[64u + b1];
+    }
+
+    let rec_r = max(1.71665119 * xyz.x - 0.35567078 * xyz.y - 0.25336628 * xyz.z, 0.0);
+    let rec_g = max(-0.66668435 * xyz.x + 1.61648124 * xyz.y + 0.01576855 * xyz.z, 0.0);
+    let rec_b = max(0.01763986 * xyz.x - 0.04277061 * xyz.y + 0.94210312 * xyz.z, 0.0);
+    aux_spec[idx * 4u] = bitcast<u32>(rec_r);
+    aux_spec[idx * 4u + 1u] = bitcast<u32>(rec_g);
+    aux_spec[idx * 4u + 2u] = bitcast<u32>(rec_b);
+    aux_spec[idx * 4u + 3u] = bitcast<u32>(1.0);
+}
+
+@compute @workgroup_size(8, 8, 1)
+fn filter_absorb(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let w = u32(u.params.x);
+    let h = u32(u.params.y);
+    if (gid.x >= w || gid.y >= h) { return; }
+    let base = (gid.y * w + gid.x) * 16u;
+
+    for (var p = 0u; p < 16u; p = p + 1u) {
+        let b0 = p * 2u;
+        let b1 = b0 + 1u;
+        let beam = unpack2x16float(beam_spec[base + p]);
+        let trans = vec2<f32>(spectral_param[b0], spectral_param[b1]);
+        beam_spec[base + p] = pack2x16float(max(beam * trans, vec2<f32>(0.0)));
+    }
+}
+
+@compute @workgroup_size(8, 8, 1)
+fn filter_split_reflect(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let w = u32(u.params.x);
+    let h = u32(u.params.y);
+    if (gid.x >= w || gid.y >= h) { return; }
+    let base = (gid.y * w + gid.x) * 16u;
+    let refl = clamp(u.params.z, 0.0, 1.0);
+    let trans = 1.0 - refl;
+
+    for (var p = 0u; p < 16u; p = p + 1u) {
+        let beam = unpack2x16float(beam_spec[base + p]);
+        let bounce = unpack2x16float(aux_spec[base + p]);
+        let next_bounce = clamp(bounce + beam * refl, vec2<f32>(0.0), vec2<f32>(65000.0));
+        beam_spec[base + p] = pack2x16float(beam * trans);
+        aux_spec[base + p] = pack2x16float(next_bounce);
+    }
+}
+
+@compute @workgroup_size(8, 8, 1)
+fn spectral_blur_h(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let w = u32(u.params.x);
+    let h = u32(u.params.y);
+    if (gid.x >= w || gid.y >= h) { return; }
+
+    let radius = i32(u.params.z);
+    let dst_base = (gid.y * w + gid.x) * 16u;
+    if (radius <= 0) {
+        for (var p = 0u; p < 16u; p = p + 1u) {
+            aux_spec[dst_base + p] = beam_spec[dst_base + p];
+        }
+        return;
+    }
+
+    let inv_2sig = 1.0 / max(2.0 * u.params.w * u.params.w, 1e-4);
+    for (var p = 0u; p < 16u; p = p + 1u) {
+        var acc = vec2<f32>(0.0);
+        var wsum = 0.0;
+        for (var dx = -radius; dx <= radius; dx = dx + 1) {
+            let sx = u32(clamp(i32(gid.x) + dx, 0, i32(w) - 1));
+            let wt = exp(-f32(dx * dx) * inv_2sig);
+            let s_base = (gid.y * w + sx) * 16u;
+            acc = acc + unpack2x16float(beam_spec[s_base + p]) * wt;
+            wsum = wsum + wt;
+        }
+        aux_spec[dst_base + p] = pack2x16float(clamp(acc / max(wsum, 1e-5), vec2<f32>(0.0), vec2<f32>(65000.0)));
+    }
+}
+
+@compute @workgroup_size(8, 8, 1)
+fn spectral_blur_v(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let w = u32(u.params.x);
+    let h = u32(u.params.y);
+    if (gid.x >= w || gid.y >= h) { return; }
+
+    let radius = i32(u.params.z);
+    let dst_base = (gid.y * w + gid.x) * 16u;
+    if (radius <= 0) {
+        for (var p = 0u; p < 16u; p = p + 1u) {
+            beam_spec[dst_base + p] = aux_spec[dst_base + p];
+        }
+        return;
+    }
+
+    let inv_2sig = 1.0 / max(2.0 * u.params.w * u.params.w, 1e-4);
+    for (var p = 0u; p < 16u; p = p + 1u) {
+        var acc = vec2<f32>(0.0);
+        var wsum = 0.0;
+        for (var dy = -radius; dy <= radius; dy = dy + 1) {
+            let sy = u32(clamp(i32(gid.y) + dy, 0, i32(h) - 1));
+            let wt = exp(-f32(dy * dy) * inv_2sig);
+            let s_base = (sy * w + gid.x) * 16u;
+            acc = acc + unpack2x16float(aux_spec[s_base + p]) * wt;
+            wsum = wsum + wt;
+        }
+        beam_spec[dst_base + p] = pack2x16float(clamp(acc / max(wsum, 1e-5), vec2<f32>(0.0), vec2<f32>(65000.0)));
+    }
+}
+
+@compute @workgroup_size(8, 8, 1)
+fn buffer_add(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let w = u32(u.params.x);
+    let h = u32(u.params.y);
+    if (gid.x >= w || gid.y >= h) { return; }
+    let base = (gid.y * w + gid.x) * 16u;
+    for (var p = 0u; p < 16u; p = p + 1u) {
+        let a = unpack2x16float(beam_spec[base + p]);
+        let b = unpack2x16float(aux_spec[base + p]);
+        beam_spec[base + p] = pack2x16float(clamp(a + b, vec2<f32>(0.0), vec2<f32>(65000.0)));
+    }
+}
+
+// Energy-conserving 2x box downsample for fast large-radius scattering pyramid.
+// params = [src_w, src_h, dst_w, dst_h], beam_spec = src, aux_spec = dst.
+@compute @workgroup_size(8, 8, 1)
+fn spec_downsample_2x(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let sw = u32(u.params.x);
+    let sh = u32(u.params.y);
+    let dw = u32(u.params.z);
+    let dh = u32(u.params.w);
+    if (gid.x >= dw || gid.y >= dh) { return; }
+
+    let sx0 = min(gid.x * 2u, sw - 1u);
+    let sy0 = min(gid.y * 2u, sh - 1u);
+    let sx1 = min(sx0 + 1u, sw - 1u);
+    let sy1 = min(sy0 + 1u, sh - 1u);
+
+    let b00 = (sy0 * sw + sx0) * 16u;
+    let b10 = (sy0 * sw + sx1) * 16u;
+    let b01 = (sy1 * sw + sx0) * 16u;
+    let b11 = (sy1 * sw + sx1) * 16u;
+    let dst = (gid.y * dw + gid.x) * 16u;
+
+    for (var p = 0u; p < 16u; p = p + 1u) {
+        let v = 0.25 * (
+            unpack2x16float(beam_spec[b00 + p]) +
+            unpack2x16float(beam_spec[b10 + p]) +
+            unpack2x16float(beam_spec[b01 + p]) +
+            unpack2x16float(beam_spec[b11 + p])
+        );
+        aux_spec[dst + p] = pack2x16float(clamp(v, vec2<f32>(0.0), vec2<f32>(65000.0)));
+    }
+}
+
+// Bilinear upsample for scattering pyramid reconstruction.
+// params = [src_w, src_h, dst_w, dst_h], beam_spec = src (coarse), aux_spec = dst (fine).
+@compute @workgroup_size(8, 8, 1)
+fn spec_upsample_bilinear(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let sw = u32(u.params.x);
+    let sh = u32(u.params.y);
+    let dw = u32(u.params.z);
+    let dh = u32(u.params.w);
+    if (gid.x >= dw || gid.y >= dh) { return; }
+
+    let u_coord = (f32(gid.x) + 0.5) * f32(sw) / f32(dw) - 0.5;
+    let v_coord = (f32(gid.y) + 0.5) * f32(sh) / f32(dh) - 0.5;
+    let fx = clamp(u_coord, 0.0, f32(sw - 1u));
+    let fy = clamp(v_coord, 0.0, f32(sh - 1u));
+    let x0 = u32(floor(fx));
+    let y0 = u32(floor(fy));
+    let x1 = min(x0 + 1u, sw - 1u);
+    let y1 = min(y0 + 1u, sh - 1u);
+    let tx = fx - f32(x0);
+    let ty = fy - f32(y0);
+
+    let b00 = (y0 * sw + x0) * 16u;
+    let b10 = (y0 * sw + x1) * 16u;
+    let b01 = (y1 * sw + x0) * 16u;
+    let b11 = (y1 * sw + x1) * 16u;
+    let dst = (gid.y * dw + gid.x) * 16u;
+
+    for (var p = 0u; p < 16u; p = p + 1u) {
+        let p00 = unpack2x16float(beam_spec[b00 + p]);
+        let p10 = unpack2x16float(beam_spec[b10 + p]);
+        let p01 = unpack2x16float(beam_spec[b01 + p]);
+        let p11 = unpack2x16float(beam_spec[b11 + p]);
+        let top = mix(p00, p10, tx);
+        let bot = mix(p01, p11, tx);
+        aux_spec[dst + p] = pack2x16float(clamp(mix(top, bot, ty), vec2<f32>(0.0), vec2<f32>(65000.0)));
+    }
+}
+
+// Energy-conserving weighted spectral blend: beam_spec = w_beam * beam_spec + w_aux * aux_spec.
+// params = [width, height, weight_beam, weight_aux]
+@compute @workgroup_size(8, 8, 1)
+fn spec_blend_weighted(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let w = u32(u.params.x);
+    let h = u32(u.params.y);
+    if (gid.x >= w || gid.y >= h) { return; }
+    let base = (gid.y * w + gid.x) * 16u;
+    let wb = u.params.z;
+    let wa = u.params.w;
+
+    for (var p = 0u; p < 16u; p = p + 1u) {
+        let a = unpack2x16float(beam_spec[base + p]);
+        let b = unpack2x16float(aux_spec[base + p]);
+        beam_spec[base + p] = pack2x16float(clamp(a * wb + b * wa, vec2<f32>(0.0), vec2<f32>(65000.0)));
+    }
+}

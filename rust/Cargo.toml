@@ -1,0 +1,12 @@
+[workspace]
+resolver = "2"
+members = [
+    "photon_core",
+    "photon_gpu",
+    "photon_ffi",
+]
+
+[workspace.package]
+version = "1.0.0"
+edition = "2021"
+license-file = "../LICENSE"
