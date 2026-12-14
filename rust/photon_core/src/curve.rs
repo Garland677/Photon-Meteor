@@ -131,3 +131,67 @@ pub fn bake_curve_lut(
         })
         .collect()
 }
+
+/// Unwraps circular hue control points (`y in [0, 1]`) along shortest circular arcs so
+/// smooth Hermite interpolation crosses the `0.0 / 1.0` red boundary without sweeping
+/// backwards through green/cyan.
+fn unwrap_circular_hue_curve(curve: &Curve1D) -> Curve1D {
+    let mut pts = sorted_unique_points(curve);
+    if pts.len() >= 2 {
+        pts[0].y = pts[0].y.rem_euclid(1.0);
+        for i in 1..pts.len() {
+            let prev = pts[i - 1].y;
+            let mut cur = pts[i].y.rem_euclid(1.0);
+            while cur - prev > 0.5 {
+                cur -= 1.0;
+            }
+            while cur - prev < -0.5 {
+                cur += 1.0;
+            }
+            pts[i].y = cur;
+        }
+    }
+    Curve1D { points: pts }
+}
+
+/// Evaluates a circular hue curve (`[0, 1]` wrapping at red `0.0 == 1.0`) via shortest-arc
+/// unwrapping followed by smooth Hermite interpolation and `rem_euclid(1.0)`.
+pub fn evaluate_circular_hue_curve(curve: &Curve1D, x: f32) -> f32 {
+    let unwrapped = unwrap_circular_hue_curve(curve);
+    let raw = evaluate_curve(
+        &unwrapped,
+        x,
+        ExtrapolationMode::HorizontalClamp {
+            min: -8.0,
+            max: 9.0,
+        },
+    );
+    raw.rem_euclid(1.0)
+}
+
+/// Bakes a circular hue curve (`Curve B`) into a uniformly sampled `[0, 1)` lookup table
+/// over `[x_min, x_max]` without rainbow wrap-around artifacts.
+pub fn bake_circular_hue_curve_lut(
+    curve: &Curve1D,
+    x_min: f32,
+    x_max: f32,
+    samples: usize,
+) -> Vec<f32> {
+    let unwrapped = unwrap_circular_hue_curve(curve);
+    let n = samples.max(2);
+    (0..n)
+        .map(|i| {
+            let t = i as f32 / (n - 1) as f32;
+            let x = x_min + (x_max - x_min) * t;
+            evaluate_curve(
+                &unwrapped,
+                x,
+                ExtrapolationMode::HorizontalClamp {
+                    min: -8.0,
+                    max: 9.0,
+                },
+            )
+            .rem_euclid(1.0)
+        })
+        .collect()
+}

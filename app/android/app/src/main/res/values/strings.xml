@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Photon Meteor</string>
+    <string name="shortcut_camera_short">Camera</string>
+    <string name="shortcut_camera_long">Open Photon Meteor Camera</string>
+</resources>

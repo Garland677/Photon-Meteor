@@ -13,10 +13,6 @@ Future<void> main() async {
   if (Platform.isAndroid) {
     await SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge);
   }
-  await SystemChrome.setPreferredOrientations([
-    DeviceOrientation.landscapeLeft,
-    DeviceOrientation.landscapeRight,
-  ]);
   final initialSettings = await AppSettingsStore.instance.load();
   runApp(PhotonMeteorApp(initialSettings: initialSettings));
 }
@@ -36,13 +32,15 @@ class PhotonMeteorApp extends StatefulWidget {
 }
 
 class _PhotonMeteorAppState extends State<PhotonMeteorApp> {
-  late ThemeMode _themeMode = widget.initialSettings?.themeMode ?? ThemeMode.dark;
+  late ThemeMode _themeMode = widget.initialSettings?.themeMode ?? ThemeMode.system;
   late Locale? _overrideLocale = widget.initialSettings?.overrideLocale;
   late PreviewQuality _previewQuality =
       widget.initialSettings?.previewQuality ?? PreviewQuality.platformDefault;
   late DefaultBinningPreference _defaultBinning =
       widget.initialSettings?.defaultBinning ?? DefaultBinningPreference.auto12Mp;
   late String? _windowsLightplateDir = widget.initialSettings?.windowsLightplateDir;
+  late int _cameraSubpreviewFps = (widget.initialSettings?.cameraSubpreviewFps ?? 10).clamp(5, 15);
+  late bool _swapCameraPreviews = widget.initialSettings?.swapCameraPreviews ?? false;
 
   @override
   void initState() {
@@ -61,6 +59,8 @@ class _PhotonMeteorAppState extends State<PhotonMeteorApp> {
       _previewQuality = s.previewQuality;
       _defaultBinning = s.defaultBinning;
       _windowsLightplateDir = s.windowsLightplateDir;
+      _cameraSubpreviewFps = s.cameraSubpreviewFps.clamp(5, 15);
+      _swapCameraPreviews = s.swapCameraPreviews;
     });
   }
 
@@ -73,6 +73,8 @@ class _PhotonMeteorAppState extends State<PhotonMeteorApp> {
         previewQuality: _previewQuality,
         defaultBinning: _defaultBinning,
         windowsLightplateDir: _windowsLightplateDir,
+        cameraSubpreviewFps: _cameraSubpreviewFps,
+        swapCameraPreviews: _swapCameraPreviews,
       ),
     );
   }
@@ -110,6 +112,8 @@ class _PhotonMeteorAppState extends State<PhotonMeteorApp> {
         previewQuality: _previewQuality,
         defaultBinning: _defaultBinning,
         windowsLightplateDir: _windowsLightplateDir,
+        cameraSubpreviewFps: _cameraSubpreviewFps,
+        swapCameraPreviews: _swapCameraPreviews,
         onThemeChanged: (mode) {
           setState(() => _themeMode = mode);
           _persistSettings();
@@ -128,6 +132,14 @@ class _PhotonMeteorAppState extends State<PhotonMeteorApp> {
         },
         onWindowsLightplateDirChanged: (dir) {
           setState(() => _windowsLightplateDir = dir);
+          _persistSettings();
+        },
+        onCameraSubpreviewFpsChanged: (fps) {
+          setState(() => _cameraSubpreviewFps = fps.clamp(5, 15));
+          _persistSettings();
+        },
+        onSwapCameraPreviewsChanged: (swap) {
+          setState(() => _swapCameraPreviews = swap);
           _persistSettings();
         },
         enableNativeBridge: widget.enableNativeProbe,

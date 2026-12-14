@@ -15,7 +15,6 @@
   "shareInboxTitle": "Incoming Shared Media",
   "shareInboxEmpty": "No external shared files received yet. On Android, share photos/RAW directly from another app to Photon Meteor.",
   "refreshProbe": "Re-probe GPU",
-
   "openFileBtn": "Photos",
   "openSampleRiceBtn": "Ref",
   "backHome": "Home",
@@ -28,7 +27,6 @@
   "sbsCompare": "Side by Side",
   "sbsOriginalLabel": "Original",
   "sbsPreviewLabel": "Preview",
-
   "tabInput": "Restore",
   "tabLayers": "Imaging",
   "tabPrint": "Projection",
@@ -36,7 +34,6 @@
   "resetSectionImaging": "Reset Imaging",
   "resetSectionProjection": "Reset Projection",
   "resetConfirmHint": "Tap again to confirm",
-
   "inputMeteringMode": "Exposure Metering",
   "modeInputManual": "Original",
   "exposureEv": "Light Intensity (EV)",
@@ -44,8 +41,7 @@
   "wbTint": "Tint",
   "highlights": "Highlights",
   "shadows": "Shadows",
-  "lumaCurve": "Luminance Curve",
-
+  "lumaCurve": "Energy Curve",
   "totalSourceCoverage": "Total Source Coverage",
   "lightTopHint": "Light enters from top to bottom",
   "addChromogenicLayer": "+ Chromogenic",
@@ -60,7 +56,6 @@
   "layerMoveUp": "Move Up",
   "layerMoveDown": "Move Down",
   "originalPreviewBadge": "Original",
-
   "sourceWavelengths": "Source Wavelengths (W)",
   "addWavelength": "+ Wavelength",
   "wavelengthNm": "Wavelength (nm)",
@@ -77,18 +72,19 @@
   "inhibitionAdjacent": "Adjacent Inhibition",
   "inhibitionCross": "Cross Inhibition",
   "vDirStrength": "Chroma Inhibition",
-  "vDirTolerance": "Chroma Tolerance",
+  "vDirTolerance": "D-Chroma Tolerance",
+  "textureActivation": "Texture Activation",
+  "textureControl": "Texture Control",
+  "sensitivityCurve": "Sensitivity Curve",
   "curveA": "Curve A (Intensity)",
   "curveB": "Curve B (Output Color)",
   "curveAShort": "A",
   "curveBShort": "B",
   "outputSoftness": "Output Wavelength Softness",
   "gain": "Gain",
-
   "filterCurve": "Filter Absorption Curve",
   "scattering": "Scattering",
   "reflection": "Reflection",
-
   "autoExposureMode": "Auto Exposure Calibration",
   "modeFollowRestore": "Follow Restore",
   "modeVirtualGreyCard": "Mid-Grey Perceptual",
@@ -113,13 +109,14 @@
   "distortionDetected": "Embedded profile detected",
   "distortionNone": "No embedded profile",
   "outputColorSpace": "Output Color Space",
-
   "curveConfirm": "Confirm",
   "curveCancel": "Cancel",
   "curveReset": "Reset",
-
   "presetNaturalName": "Natural",
   "presetHighContrastFilmName": "Film",
+  "presetTomatoSoupName": "Tomato soup",
+  "presetGlassRoomName": "Glass Room",
+  "presetIndikaName": "Indika",
   "filmModalTitle": "Packaged Lightplates",
   "presetNameHint": "Lightplate name",
   "saveCurrentAsPreset": "Save & Export .pm",
@@ -130,14 +127,19 @@
   "deleteConfirmHint": "Tap again to delete",
   "builtinPresetTag": "Built-in",
   "exportPendingTip": "Export complete",
-
-  "libraryEmptyTitle": "No photos imported yet",
+  "libraryEmptyTitle": "No photos yet",
   "libraryEmptySubtitle": "Import RAW/JPG/PNG photos without creating copies. Deleting here only removes edit records.",
   "selectMode": "Select",
   "cancelSelect": "Back",
   "invertSelection": "Invert",
   "selectedCount": "{count} selected",
-  "@selectedCount": { "placeholders": { "count": { "type": "int" } } },
+  "@selectedCount": {
+    "placeholders": {
+      "count": {
+        "type": "int"
+      }
+    }
+  },
   "copyEdits": "Copy",
   "pasteEdits": "Paste",
   "applyFilm": "Lightplate",
@@ -148,9 +150,14 @@
   "pasteSectionsTitle": "Select Sections to Paste",
   "originalMissingTitle": "Original File Missing",
   "originalMissingBody": "The original photo cannot be found or read, so it cannot be opened:\n{path}",
-  "@originalMissingBody": { "placeholders": { "path": { "type": "String" } } },
+  "@originalMissingBody": {
+    "placeholders": {
+      "path": {
+        "type": "String"
+      }
+    }
+  },
   "okBtn": "OK",
-
   "exportDialogTitle": "Export Photos",
   "exportFormatLabel": "Format",
   "exportQualityLabel": "Quality",
@@ -160,18 +167,41 @@
   "exportChangeFolder": "Choose Folder",
   "exportStart": "Start Export",
   "exportingProgress": "Exporting {done}/{total}...",
-  "@exportingProgress": { "placeholders": { "done": { "type": "int" }, "total": { "type": "int" } } },
+  "@exportingProgress": {
+    "placeholders": {
+      "done": {
+        "type": "int"
+      },
+      "total": {
+        "type": "int"
+      }
+    }
+  },
   "exportSuccessMsg": "Exported {count} photo(s) to {dest}",
-  "@exportSuccessMsg": { "placeholders": { "count": { "type": "int" }, "dest": { "type": "String" } } },
+  "@exportSuccessMsg": {
+    "placeholders": {
+      "count": {
+        "type": "int"
+      },
+      "dest": {
+        "type": "String"
+      }
+    }
+  },
   "importedSharedPhotosMsg": "Imported {count} photos. Select one to start editing",
-  "@importedSharedPhotosMsg": { "placeholders": { "count": { "type": "int" } } },
+  "@importedSharedPhotosMsg": {
+    "placeholders": {
+      "count": {
+        "type": "int"
+      }
+    }
+  },
   "previewQualityLabel": "Preview Quality",
   "previewQualityPerformance": "Performance (540px)",
   "previewQualityBalanced": "Balanced (768px)",
   "previewQualityHigh": "High (1280px)",
   "previewQualityUltra": "Ultra (1920px)",
   "previewQualityHint": "Affects preview smoothness only; exports always use full quality",
-
   "finishEditingTitle": "Finish Editing",
   "finishEditingPrompt": "Save changes before returning home?",
   "finishCancel": "Cancel",
@@ -186,18 +216,36 @@
   "presetNameEmptyError": "Name cannot be empty",
   "presetNameDuplicateError": "A packaged lightplate with this name already exists",
   "presetExportSuccessMsg": "Saved lightplate to {dest}",
-  "@presetExportSuccessMsg": { "placeholders": { "dest": { "type": "String" } } },
+  "@presetExportSuccessMsg": {
+    "placeholders": {
+      "dest": {
+        "type": "String"
+      }
+    }
+  },
+  "presetExportFileFailedMsg": "Saved in app, but failed to export lightplate file: {reason}",
+  "@presetExportFileFailedMsg": {
+    "placeholders": {
+      "reason": {
+        "type": "String"
+      }
+    }
+  },
   "pixelBinningLabel": "Pixel Binning",
   "pixelBinningOriginal": "Orig",
-  "pixelBinning2x2": "2×2",
-  "pixelBinning3x3": "3×3",
-  "pixelBinning4x4": "4×4",
+  "pixelBinning2x2": "1/4",
+  "pixelBinning3x3": "1/9",
+  "pixelBinning4x4": "1/16",
   "defaultBinningLabel": "Default Resolution (Binning)",
-  "defaultBinningAuto12Mp": "Auto (2×2 for ≥12MP)",
+  "defaultBinningAuto12Mp": "Auto (1/4 for >12.5MP)",
   "defaultBinningHint": "Sets initial Restore binning mode on import; adjustable anytime in Editor",
   "spectralInitTitle": "Full-Spectrum Lightplate Setup",
   "spectralInitStyleLabel": "Style",
   "generateLightplateBtn": "Assemble",
+  "assembleLightplateTitle": "Assemble Lightplate",
+  "assembleLightplatePrompt": "Adjust lightplate details further. You cannot return to the pre-assembly state except by undoing.",
+  "clearTemporaryLightplates": "Clear Temporary Lightplates",
+  "clearTemporaryLightplatesConfirmHint": "Tap again to clear all",
   "spectralPointSense": "Sense",
   "spectralPointExclude": "Exclude",
   "spectralExcludeSectionTitle": "Excluded Bands",
@@ -208,6 +256,101 @@
   "presetOverwriteBtn": "Overwrite",
   "presetNameOverwriteHint": "A lightplate with this name exists; tapping Overwrite will replace it",
   "presetNameBuiltinConflictError": "Cannot overwrite a built-in lightplate",
-  "windowsLightplateDirLabel": "Lightplate Save Folder",
-  "windowsLightplateDirReset": "Reset Default"
+  "windowsLightplateDirLabel": "Export Folder",
+  "windowsLightplateDirReset": "Reset Default",
+  "curveSnapLabel": "Snap",
+  "residualLightBadge": "Residual · {layerName}",
+  "@residualLightBadge": {
+    "placeholders": {
+      "layerName": {
+        "type": "String"
+      }
+    }
+  },
+  "residualBottomBadge": "Transmitted Residual Light",
+  "themeSystem": "System",
+  "selectAll": "Select All",
+  "importingTitle": "Importing",
+  "importingProgress": "Importing {done} / {total}",
+  "@importingProgress": {
+    "placeholders": {
+      "done": {
+        "type": "int"
+      },
+      "total": {
+        "type": "int"
+      }
+    }
+  },
+  "presetPreviewSourceLabel": "Cover Preview",
+  "presetPreviewReference": "Reference",
+  "presetPreviewCurrentPhoto": "Current Photo",
+  "presetInvalidPngError": "This PNG image does not contain lightplate data",
+  "exportQueueNotificationTitle": "Photon Meteor Exporting",
+  "exportQueueNotificationBody": "{count} remaining to export",
+  "@exportQueueNotificationBody": {
+    "placeholders": {
+      "count": {
+        "type": "int"
+      }
+    }
+  },
+  "exportQueuedMsg": "Queued {count} photo(s) for background export",
+  "@exportQueuedMsg": {
+    "placeholders": {
+      "count": {
+        "type": "int"
+      }
+    }
+  },
+  "cameraPermissionDenied": "Camera permission is required",
+  "cameraExportSettingsTitle": "Camera Export Settings",
+  "cameraButtonTooltip": "Camera",
+  "versionSelectBtn": "Select Version",
+  "versionSelectTitle": "Select Version",
+  "versionStatusUpToDate": "Up to date",
+  "versionStatusUpdateAvailable": "Update available",
+  "versionStatusConnectionFailed": "Unable to connect to GitHub",
+  "versionDownloadBtn": "Download",
+  "versionCurrentTag": "Current",
+  "versionRetryBtn": "Retry",
+  "versionEmptyList": "No releases available",
+  "versionDownloadFailed": "Download or update failed",
+  "cameraExportPixelsLabel": "Export Pixels",
+  "cameraExportPixelsNone": "None",
+  "cameraExportPixelsHalf": "Half",
+  "cameraExportPixelsFull": "Full",
+  "cameraSettingsResetLabel": "Reset camera settings",
+  "cameraFlashNoHardware": "Flash is not available on this lens",
+  "versionReleaseNotesEmpty": "No release notes provided",
+  "versionCancelTooltip": "Cancel",
+  "versionUpdateSuccessTitle": "Update Successful",
+  "versionUpdateSuccessBody": "Successfully updated to version {version}",
+  "@versionUpdateSuccessBody": {
+    "placeholders": {
+      "version": {
+        "type": "String"
+      }
+    }
+  },
+  "versionUpdateFailedTitle": "Update Failed",
+  "versionUpdateFailedBody": "Failed to update to version {version}: {reason}",
+  "@versionUpdateFailedBody": {
+    "placeholders": {
+      "version": {
+        "type": "String"
+      },
+      "reason": {
+        "type": "String"
+      }
+    }
+  },
+  "versionUpdateFailedBodyNoReason": "Failed to update to version {version}. Please try again later.",
+  "@versionUpdateFailedBodyNoReason": {
+    "placeholders": {
+      "version": {
+        "type": "String"
+      }
+    }
+  }
 }

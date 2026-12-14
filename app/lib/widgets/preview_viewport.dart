@@ -2,12 +2,14 @@ import 'dart:async';
 import 'dart:math' as math;
 import 'dart:ui' as ui;
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
 import '../models/curve_math.dart';
 import '../services/photon_bridge.dart';
+import 'app_long_press.dart';
 import 'desktop_drag_cancel_guard.dart';
 
 /// Interactive photo preview viewport supporting:
@@ -25,6 +27,10 @@ class PreviewViewport extends StatefulWidget {
     this.originalRoiImage,
     this.originalRoiNormRect,
     this.eyedropperImage,
+    this.eyedropperRoiImage,
+    this.eyedropperRoiNormRect,
+    this.residualLightImage,
+    this.residualLightBadge,
     this.roiImage,
     this.roiNormRect,
     this.referenceAspectRatio,
@@ -37,12 +43,16 @@ class PreviewViewport extends StatefulWidget {
     this.sbsOriginalLabel = 'Original',
     this.sbsPreviewLabel = 'Preview',
     this.eyedropperNm,
+    this.eyedropperNmListenable,
+    this.isPortrait = false,
     this.onSampleEyedropper,
     this.onCancelEyedropperDrag,
+    this.onCancelEyedropper,
     this.onCompareOriginalChanged,
     this.onSbsChanged,
     this.onSingleTap,
     this.onViewportChanged,
+    this.onViewportDraggingChanged,
   });
 
   final ui.Image? gradedImage;
@@ -50,6 +60,10 @@ class PreviewViewport extends StatefulWidget {
   final ui.Image? originalRoiImage;
   final Rect? originalRoiNormRect;
   final ui.Image? eyedropperImage;
+  final ui.Image? eyedropperRoiImage;
+  final Rect? eyedropperRoiNormRect;
+  final ui.Image? residualLightImage;
+  final String? residualLightBadge;
   final ui.Image? roiImage;
   final Rect? roiNormRect;
   final double? referenceAspectRatio;
@@ -62,12 +76,16 @@ class PreviewViewport extends StatefulWidget {
   final String sbsOriginalLabel;
   final String sbsPreviewLabel;
   final double? eyedropperNm;
+  final ValueListenable<double?>? eyedropperNmListenable;
+  final bool isPortrait;
   final void Function(double normX, double normY, {required bool commit})? onSampleEyedropper;
   final VoidCallback? onCancelEyedropperDrag;
+  final VoidCallback? onCancelEyedropper;
   final ValueChanged<bool>? onCompareOriginalChanged;
   final ValueChanged<bool>? onSbsChanged;
   final VoidCallback? onSingleTap;
   final ValueChanged<ViewportRenderSpec>? onViewportChanged;
+  final ValueChanged<bool>? onViewportDraggingChanged;
 
   @override
   State<PreviewViewport> createState() => PreviewViewportState();
@@ -82,16 +100,38 @@ class PreviewViewportState extends State<PreviewViewport> {
   Offset _doubleTapPos = Offset.zero;
   bool _holdingOriginal = false;
   bool _isSbsCompare = false;
-  Offset? _eyedropperLocalPos;
+  final ValueNotifier<({Offset localPos, double normX, double normY})?> _eyedropperLoupeNotifier =
+      ValueNotifier<({Offset localPos, double normX, double normY})?>(null);
   Timer? _viewportDebounce;
   String? _lastViewportKey;
   final SecondaryClickDragCancelGuard _dragCancelGuard = SecondaryClickDragCancelGuard();
   bool _scaleDragCancelled = false;
   bool _eyedropperDragCancelled = false;
   final Set<int> _activeScalePointers = <int>{};
+  int? _secondaryOriginalPointer;
   double? _sessionOriginScale;
   Offset? _sessionOriginOffset;
   bool _sessionScaleCancelled = false;
+  bool _isViewportDragging = false;
+
+  void _setViewportDragging(bool dragging) {
+    if (_isViewportDragging == dragging) return;
+    _isViewportDragging = dragging;
+    if (dragging) {
+      _viewportDebounce?.cancel();
+    }
+    widget.onViewportDraggingChanged?.call(dragging);
+  }
+
+  void _finishViewportDragging(Size boxSize, double dpr) {
+    if (!_isViewportDragging) return;
+    _isViewportDragging = false;
+    _viewportDebounce?.cancel();
+    // Emit the latest viewport spec synchronously BEFORE notifying drag-end,
+    // so EditorPage updates _viewportSpec first and triggers exactly one post-drag render.
+    _notifyViewportSpec(boxSize, dpr, immediate: true, sync: true);
+    widget.onViewportDraggingChanged?.call(false);
+  }
 
   void _cancelScaleSession() {
     if (_sessionScaleCancelled) return;
@@ -107,17 +147,22 @@ class PreviewViewportState extends State<PreviewViewport> {
         _offset = origOffset;
       });
     }
+    if (_isViewportDragging) {
+      _setViewportDragging(false);
+    }
   }
 
   double get currentScale => _scale;
   Offset get currentOffset => _offset;
   bool get isShowingOriginal => _holdingOriginal;
   bool get isSbsCompare => _isSbsCompare;
+  bool get isViewportDragging => _isViewportDragging;
 
   @override
   void dispose() {
     _dragCancelGuard.dispose();
     _viewportDebounce?.cancel();
+    _eyedropperLoupeNotifier.dispose();
     super.dispose();
   }
 
@@ -125,13 +170,35 @@ class PreviewViewportState extends State<PreviewViewport> {
       _isSbsCompare &&
       !widget.isEyedropper &&
       widget.originalImage != null &&
-      widget.gradedImage != null;
+      (widget.gradedImage != null || widget.residualLightImage != null);
 
-  Size _activePaneSize(Size boxSize) =>
-      _effectiveSbs ? Size(math.max(1.0, (boxSize.width - 1.5) * 0.5), boxSize.height) : boxSize;
+  bool _useVerticalSbs(BuildContext context) {
+    final screen = MediaQuery.sizeOf(context);
+    if (screen.height <= 0 || screen.width > screen.height) return false;
+    return (screen.width / screen.height) <= (9.0 / 16.0) + 1e-4;
+  }
 
-  Offset _toPaneLocal(Offset rawLocal, Size boxSize) {
+  Size _paneSizeFor(Size boxSize, {required bool sbs, required bool verticalSbs}) {
+    if (!sbs) return boxSize;
+    if (verticalSbs) {
+      return Size(boxSize.width, math.max(1.0, (boxSize.height - 1.5) * 0.5));
+    }
+    return Size(math.max(1.0, (boxSize.width - 1.5) * 0.5), boxSize.height);
+  }
+
+  Size _activePaneSize(Size boxSize, {bool? verticalSbs}) =>
+      _paneSizeFor(boxSize, sbs: _effectiveSbs, verticalSbs: verticalSbs ?? _useVerticalSbs(context));
+
+  Offset _toPaneLocal(Offset rawLocal, Size boxSize, {bool? verticalSbs}) {
     if (!_effectiveSbs) return rawLocal;
+    final vert = verticalSbs ?? _useVerticalSbs(context);
+    if (vert) {
+      final halfH = math.max(1.0, (boxSize.height - 1.5) * 0.5);
+      if (rawLocal.dy > halfH + 1.5) {
+        return Offset(rawLocal.dx, rawLocal.dy - (halfH + 1.5));
+      }
+      return Offset(rawLocal.dx, rawLocal.dy.clamp(0.0, halfH));
+    }
     final halfW = math.max(1.0, (boxSize.width - 1.5) * 0.5);
     if (rawLocal.dx > halfW + 1.5) {
       return Offset(rawLocal.dx - (halfW + 1.5), rawLocal.dy);
@@ -139,9 +206,18 @@ class PreviewViewportState extends State<PreviewViewport> {
     return Offset(rawLocal.dx.clamp(0.0, halfW), rawLocal.dy);
   }
 
-  void _notifyViewportSpec(Size boxSize, double dpr, {bool immediate = false}) {
+  void _notifyViewportSpec(
+    Size boxSize,
+    double dpr, {
+    bool immediate = false,
+    bool sync = false,
+  }) {
     final cb = widget.onViewportChanged;
     if (cb == null || boxSize.width <= 1 || boxSize.height <= 1) return;
+    if (_isViewportDragging) {
+      _viewportDebounce?.cancel();
+      return;
+    }
     final paneSize = _activePaneSize(boxSize);
     final img = widget.gradedImage ?? widget.originalImage;
     final shortPx = (math.min(paneSize.width, paneSize.height) * dpr).round().clamp(320, 2200);
@@ -188,9 +264,13 @@ class PreviewViewportState extends State<PreviewViewport> {
     _viewportDebounce?.cancel();
     if (immediate) {
       _lastViewportKey = key;
-      WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (mounted) cb(spec);
-      });
+      if (sync) {
+        cb(spec);
+      } else {
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (mounted) cb(spec);
+        });
+      }
     } else {
       _viewportDebounce = Timer(const Duration(milliseconds: 90), () {
         if (!mounted) return;
@@ -291,19 +371,38 @@ class PreviewViewportState extends State<PreviewViewport> {
   }
 
   ui.Image? get _activeImage {
+    if (widget.residualLightImage != null) {
+      return widget.residualLightImage;
+    }
     if (_holdingOriginal) {
       return widget.originalImage ?? widget.gradedImage;
     }
     if (widget.isEyedropper) {
-      return widget.eyedropperImage ?? widget.originalImage ?? widget.gradedImage;
+      return widget.eyedropperImage ?? widget.gradedImage ?? widget.originalImage;
     }
     return widget.gradedImage;
+  }
+
+  double _distanceOutsideBox(Offset pos, Size boxSize) {
+    final dx = pos.dx < 0.0 ? -pos.dx : (pos.dx > boxSize.width ? pos.dx - boxSize.width : 0.0);
+    final dy = pos.dy < 0.0 ? -pos.dy : (pos.dy > boxSize.height ? pos.dy - boxSize.height : 0.0);
+    return math.sqrt(dx * dx + dy * dy);
+  }
+
+  void _triggerEyedropperDragCancel() {
+    if (_eyedropperDragCancelled) return;
+    _dragCancelGuard.disarm();
+    _eyedropperDragCancelled = true;
+    _eyedropperLoupeNotifier.value = null;
+    HapticFeedback.lightImpact();
+    widget.onCancelEyedropperDrag?.call();
   }
 
   void _sampleEyedropper(Offset localPos, Size boxSize, {required bool commit}) {
     final img = _activeImage;
     final center = Offset(boxSize.width * 0.5, boxSize.height * 0.5);
-    final unzoomedLocal = (localPos - center - _offset) / _scale + center;
+    final effOff = _clampOffset(_offset, _scale, boxSize, overrideImg: img);
+    final unzoomedLocal = (localPos - center - effOff) / _scale + center;
 
     double normX = (unzoomedLocal.dx / math.max(boxSize.width, 1.0)).clamp(0.0, 1.0);
     double normY = (unzoomedLocal.dy / math.max(boxSize.height, 1.0)).clamp(0.0, 1.0);
@@ -313,7 +412,8 @@ class PreviewViewportState extends State<PreviewViewport> {
       normY = ((unzoomedLocal.dy - r.top) / math.max(r.height, 1.0)).clamp(0.0, 1.0);
     }
 
-    setState(() => _eyedropperLocalPos = commit ? null : localPos);
+    _eyedropperLoupeNotifier.value =
+        commit ? null : (localPos: localPos, normX: normX, normY: normY);
     widget.onSampleEyedropper?.call(normX, normY, commit: commit);
   }
 
@@ -341,14 +441,14 @@ class PreviewViewportState extends State<PreviewViewport> {
                   child: RawImage(
                     image: img,
                     fit: BoxFit.fill,
-                    filterQuality: FilterQuality.medium,
+                    filterQuality: _isViewportDragging ? FilterQuality.low : FilterQuality.medium,
                   ),
                 )
               else
                 RawImage(
                   image: img,
                   fit: BoxFit.contain,
-                  filterQuality: FilterQuality.medium,
+                  filterQuality: _isViewportDragging ? FilterQuality.low : FilterQuality.medium,
                 ),
               if (roiImg != null && roiNorm != null && !baseRect.isEmpty)
                 Positioned(
@@ -377,65 +477,96 @@ class PreviewViewportState extends State<PreviewViewport> {
     return LayoutBuilder(
       builder: (context, constraints) {
         final boxSize = Size(constraints.maxWidth, constraints.maxHeight);
-        final paneSize = _activePaneSize(boxSize);
+        final verticalSbs = _useVerticalSbs(context);
+        final paneSize = _activePaneSize(boxSize, verticalSbs: verticalSbs);
         final dpr = MediaQuery.devicePixelRatioOf(context);
         _notifyViewportSpec(boxSize, dpr, immediate: _lastViewportKey == null);
         final center = Offset(paneSize.width * 0.5, paneSize.height * 0.5);
-        final gradRoiNorm = !widget.isEyedropper ? widget.roiNormRect : null;
-        final origRoiNorm = !widget.isEyedropper ? widget.originalRoiNormRect : null;
-        final gradRoiImg = (!_holdingOriginal && !widget.isEyedropper) ? widget.roiImage : null;
-        final origRoiImg = !widget.isEyedropper ? widget.originalRoiImage : null;
-        final singleRoiImg = _holdingOriginal ? origRoiImg : gradRoiImg;
-        final singleRoiNorm = _holdingOriginal ? origRoiNorm : gradRoiNorm;
+        final isShowingResidual =
+            widget.residualLightImage != null || widget.residualLightBadge != null;
+        final gradRoiNorm =
+            (!widget.isEyedropper && !isShowingResidual) ? widget.roiNormRect : null;
+        final origRoiNorm =
+            (!widget.isEyedropper && !isShowingResidual) ? widget.originalRoiNormRect : null;
+        final gradRoiImg = (!_holdingOriginal && !widget.isEyedropper && !isShowingResidual)
+            ? widget.roiImage
+            : null;
+        final origRoiImg =
+            (!widget.isEyedropper && !isShowingResidual) ? widget.originalRoiImage : null;
+        final singleRoiImg = _holdingOriginal
+            ? origRoiImg
+            : (widget.isEyedropper && !isShowingResidual
+                ? widget.eyedropperRoiImage
+                : gradRoiImg);
+        final singleRoiNorm = _holdingOriginal
+            ? origRoiNorm
+            : (widget.isEyedropper && !isShowingResidual
+                ? widget.eyedropperRoiNormRect
+                : gradRoiNorm);
 
         final Widget content;
         if (_effectiveSbs) {
           final origImg = widget.originalImage!;
-          final gradImg = widget.gradedImage!;
-          content = Row(
-            children: [
-              Expanded(
-                child: Stack(
-                  fit: StackFit.expand,
-                  children: [
-                    _buildSinglePaneContent(
-                      paneSize,
-                      origImg,
-                      roiImg: origRoiImg,
-                      roiNorm: origRoiNorm,
-                    ),
-                    Positioned(
-                      bottom: 10,
-                      left: 10,
-                      child: _MiniCornerTag(label: widget.sbsOriginalLabel),
-                    ),
-                  ],
+          final rightImg = widget.residualLightImage ?? widget.gradedImage!;
+          final String? rightTagLabel =
+              (isShowingResidual && widget.residualLightBadge != null)
+                  ? widget.residualLightBadge!
+                  : null;
+          final origPane = Expanded(
+            child: Stack(
+              fit: StackFit.expand,
+              children: [
+                _buildSinglePaneContent(
+                  paneSize,
+                  origImg,
+                  roiImg: origRoiImg,
+                  roiNorm: origRoiNorm,
                 ),
-              ),
-              Container(
-                width: 1.5,
-                color: theme.dividerColor.withValues(alpha: 0.9),
-              ),
-              Expanded(
-                child: Stack(
-                  fit: StackFit.expand,
-                  children: [
-                    _buildSinglePaneContent(
-                      paneSize,
-                      gradImg,
-                      roiImg: gradRoiImg,
-                      roiNorm: gradRoiNorm,
-                    ),
-                    Positioned(
-                      bottom: 10,
-                      right: 10,
-                      child: _MiniCornerTag(label: widget.sbsPreviewLabel),
-                    ),
-                  ],
-                ),
-              ),
-            ],
+              ],
+            ),
           );
+          final previewPane = Expanded(
+            child: Stack(
+              fit: StackFit.expand,
+              children: [
+                _buildSinglePaneContent(
+                  paneSize,
+                  rightImg,
+                  roiImg: gradRoiImg,
+                  roiNorm: gradRoiNorm,
+                ),
+                if (rightTagLabel != null)
+                  Positioned(
+                    bottom: 10,
+                    right: 10,
+                    child: _MiniCornerTag(label: rightTagLabel),
+                  ),
+              ],
+            ),
+          );
+          content = verticalSbs
+              ? Column(
+                  key: const ValueKey<String>('sbs_split_column'),
+                  children: [
+                    origPane,
+                    Container(
+                      height: 1.5,
+                      color: theme.dividerColor.withValues(alpha: 0.9),
+                    ),
+                    previewPane,
+                  ],
+                )
+              : Row(
+                  key: const ValueKey<String>('sbs_split_row'),
+                  children: [
+                    origPane,
+                    Container(
+                      width: 1.5,
+                      color: theme.dividerColor.withValues(alpha: 0.9),
+                    ),
+                    previewPane,
+                  ],
+                );
         } else if (img != null) {
           content = _buildSinglePaneContent(
             boxSize,
@@ -467,172 +598,312 @@ class PreviewViewportState extends State<PreviewViewport> {
             fit: StackFit.expand,
             children: [
               if (widget.isEyedropper)
-                GestureDetector(
-                  behavior: HitTestBehavior.opaque,
-                  onPanStart: (d) {
-                    _eyedropperDragCancelled = false;
-                    _dragCancelGuard.arm(() {
-                      if (_eyedropperDragCancelled) return;
-                      _eyedropperDragCancelled = true;
-                      setState(() => _eyedropperLocalPos = null);
-                      HapticFeedback.lightImpact();
-                      widget.onCancelEyedropperDrag?.call();
-                    });
-                    _sampleEyedropper(d.localPosition, boxSize, commit: false);
-                  },
-                  onPanUpdate: (d) {
-                    if (_eyedropperDragCancelled) return;
-                    _sampleEyedropper(d.localPosition, boxSize, commit: false);
-                  },
-                  onPanEnd: (_) {
-                    _dragCancelGuard.disarm();
-                    if (_eyedropperDragCancelled) {
-                      _eyedropperDragCancelled = false;
-                      return;
-                    }
-                    final pos = _eyedropperLocalPos ?? center;
-                    _sampleEyedropper(pos, boxSize, commit: true);
-                  },
-                  onPanCancel: () {
-                    _dragCancelGuard.disarm();
-                    if (!_eyedropperDragCancelled) {
-                      setState(() => _eyedropperLocalPos = null);
-                      widget.onCancelEyedropperDrag?.call();
-                    }
-                    _eyedropperDragCancelled = false;
-                  },
-                  onTapUp: (d) => _sampleEyedropper(d.localPosition, boxSize, commit: true),
-                  child: content,
-                )
-              else
-                GestureDetector(
-                  behavior: HitTestBehavior.opaque,
-                  onTap: widget.onSingleTap,
-                  onDoubleTapDown: (d) => _doubleTapPos = d.localPosition,
-                  onDoubleTap: () => _handleDoubleTap(boxSize),
-                  onLongPressStart: (_) {
-                    if (!_effectiveSbs) _setHoldingOriginal(true);
-                  },
-                  onLongPressEnd: (_) {
-                    if (!_effectiveSbs) _setHoldingOriginal(false);
-                  },
-                  onLongPressUp: () {
-                    if (!_effectiveSbs) _setHoldingOriginal(false);
-                  },
-                  onLongPressCancel: () {
-                    if (!_effectiveSbs) _setHoldingOriginal(false);
-                  },
-                  onScaleStart: (d) {
-                    if (_sessionScaleCancelled) return;
-                    _scaleDragCancelled = false;
-                    _startScale = _scale;
-                    _startFocal = _toPaneLocal(d.localFocalPoint, boxSize);
-                    _startOffset = _offset;
-                    _dragCancelGuard.arm(_cancelScaleSession);
-                  },
-                  onScaleUpdate: (d) {
-                    if (_holdingOriginal || _scaleDragCancelled || _sessionScaleCancelled) return;
-                    final nextScale = (_startScale * d.scale).clamp(0.1, 16.0);
-                    final paneFocal = _toPaneLocal(d.localFocalPoint, boxSize);
-                    final focalDelta = paneFocal - _startFocal;
-                    final relStart = _startFocal - center;
-                    final ratio = nextScale / _startScale;
-                    final candidate = relStart - (relStart - _startOffset) * ratio + focalDelta;
-                    setState(() {
-                      _scale = nextScale;
-                      _offset = _clampOffset(candidate, nextScale, paneSize);
-                    });
-                  },
-                  onScaleEnd: (_) {
-                    if (_activeScalePointers.isEmpty) {
+                Listener(
+                  behavior: HitTestBehavior.translucent,
+                  onPointerDown: (e) {
+                    // Right-click anywhere in preview cancels active eyedropper
+                    if ((e.buttons & kSecondaryMouseButton) != 0) {
                       _dragCancelGuard.disarm();
-                      _scaleDragCancelled = false;
+                      _eyedropperLoupeNotifier.value = null;
+                      _eyedropperDragCancelled = true;
+                      widget.onCancelEyedropper?.call();
                     }
                   },
-                  child: Listener(
-                    behavior: HitTestBehavior.translucent,
-                    onPointerDown: (e) {
-                      if ((e.buttons & kSecondaryMouseButton) != 0) {
-                        if (_activeScalePointers.isNotEmpty) {
-                          _cancelScaleSession();
-                        }
-                        _activeScalePointers.add(e.pointer);
+                  onPointerMove: (e) {
+                    if (!_eyedropperDragCancelled &&
+                        _eyedropperLoupeNotifier.value != null &&
+                        _distanceOutsideBox(e.localPosition, boxSize) > 110.0) {
+                      _triggerEyedropperDragCancel();
+                    }
+                  },
+                  child: GestureDetector(
+                    behavior: HitTestBehavior.opaque,
+                    onPanStart: (d) {
+                      _eyedropperDragCancelled = false;
+                      _dragCancelGuard.arm(_triggerEyedropperDragCancel);
+                      _sampleEyedropper(d.localPosition, boxSize, commit: false);
+                    },
+                    onPanUpdate: (d) {
+                      if (_eyedropperDragCancelled) return;
+                      if (_distanceOutsideBox(d.localPosition, boxSize) > 110.0) {
+                        _triggerEyedropperDragCancel();
                         return;
                       }
-                      if (_activeScalePointers.isEmpty) {
-                        _sessionOriginScale = _scale;
-                        _sessionOriginOffset = _offset;
-                        _sessionScaleCancelled = false;
-                      }
-                      _activeScalePointers.add(e.pointer);
+                      _sampleEyedropper(d.localPosition, boxSize, commit: false);
                     },
-                    onPointerMove: (e) {
-                      if (_activeScalePointers.isNotEmpty &&
-                          !_sessionScaleCancelled &&
-                          (e.buttons & kSecondaryMouseButton) != 0) {
+                    onPanEnd: (_) {
+                      _dragCancelGuard.disarm();
+                      if (_eyedropperDragCancelled) {
+                        _eyedropperDragCancelled = false;
+                        return;
+                      }
+                      final pos = _eyedropperLoupeNotifier.value?.localPos ?? center;
+                      _sampleEyedropper(pos, boxSize, commit: true);
+                    },
+                    onPanCancel: () {
+                      _dragCancelGuard.disarm();
+                      if (!_eyedropperDragCancelled) {
+                        _eyedropperLoupeNotifier.value = null;
+                        widget.onCancelEyedropperDrag?.call();
+                      }
+                      _eyedropperDragCancelled = false;
+                    },
+                    onTapUp: (d) => _sampleEyedropper(d.localPosition, boxSize, commit: true),
+                    child: content,
+                  ),
+                )
+              else
+                Listener(
+                  behavior: HitTestBehavior.translucent,
+                  onPointerDown: (e) {
+                    if ((e.buttons & kSecondaryMouseButton) != 0) {
+                      if (_activeScalePointers.isNotEmpty) {
                         _cancelScaleSession();
+                        _activeScalePointers.add(e.pointer);
+                      } else if (!_effectiveSbs &&
+                          (e.buttons & kPrimaryMouseButton) == 0 &&
+                          _secondaryOriginalPointer == null) {
+                        _secondaryOriginalPointer = e.pointer;
+                        _setHoldingOriginal(true);
                       }
-                    },
-                    onPointerUp: (e) {
-                      _activeScalePointers.remove(e.pointer);
-                      if (_activeScalePointers.isEmpty) {
-                        _sessionOriginScale = null;
-                        _sessionOriginOffset = null;
-                        _sessionScaleCancelled = false;
-                        _scaleDragCancelled = false;
-                        _dragCancelGuard.disarm();
-                      }
-                    },
-                    onPointerCancel: (e) {
-                      _activeScalePointers.remove(e.pointer);
-                      if (_activeScalePointers.isEmpty) {
-                        _sessionOriginScale = null;
-                        _sessionOriginOffset = null;
-                        _sessionScaleCancelled = false;
-                        _scaleDragCancelled = false;
-                        _dragCancelGuard.disarm();
-                      }
+                      return;
+                    }
+                    if (_activeScalePointers.isEmpty) {
+                      _sessionOriginScale = _scale;
+                      _sessionOriginOffset = _offset;
+                      _sessionScaleCancelled = false;
+                    }
+                    _activeScalePointers.add(e.pointer);
+                  },
+                  onPointerMove: (e) {
+                    if (_activeScalePointers.isNotEmpty &&
+                        !_sessionScaleCancelled &&
+                        (e.buttons & kSecondaryMouseButton) != 0) {
+                      _cancelScaleSession();
+                    }
+                  },
+                  onPointerUp: (e) {
+                    if (e.pointer == _secondaryOriginalPointer) {
+                      _secondaryOriginalPointer = null;
+                      if (!_effectiveSbs) _setHoldingOriginal(false);
+                      return;
+                    }
+                    _activeScalePointers.remove(e.pointer);
+                    if (_activeScalePointers.isEmpty) {
+                      _sessionOriginScale = null;
+                      _sessionOriginOffset = null;
+                      _sessionScaleCancelled = false;
+                      _scaleDragCancelled = false;
+                      _dragCancelGuard.disarm();
+                      _finishViewportDragging(boxSize, dpr);
+                    }
+                  },
+                  onPointerCancel: (e) {
+                    if (e.pointer == _secondaryOriginalPointer) {
+                      _secondaryOriginalPointer = null;
+                      if (!_effectiveSbs) _setHoldingOriginal(false);
+                      return;
+                    }
+                    _activeScalePointers.remove(e.pointer);
+                    if (_activeScalePointers.isEmpty) {
+                      _sessionOriginScale = null;
+                      _sessionOriginOffset = null;
+                      _sessionScaleCancelled = false;
+                      _scaleDragCancelled = false;
+                      _dragCancelGuard.disarm();
+                      _finishViewportDragging(boxSize, dpr);
+                    }
+                  },
+                  child: RawGestureDetector(
+                    behavior: HitTestBehavior.opaque,
+                    gestures: <Type, GestureRecognizerFactory>{
+                      TapGestureRecognizer:
+                          GestureRecognizerFactoryWithHandlers<TapGestureRecognizer>(
+                        () => TapGestureRecognizer(debugOwner: this),
+                        (r) => r.onTap = widget.onSingleTap,
+                      ),
+                      DoubleTapGestureRecognizer:
+                          GestureRecognizerFactoryWithHandlers<DoubleTapGestureRecognizer>(
+                        () => DoubleTapGestureRecognizer(debugOwner: this),
+                        (r) {
+                          r.onDoubleTapDown = (d) => _doubleTapPos = d.localPosition;
+                          r.onDoubleTap = () => _handleDoubleTap(boxSize);
+                        },
+                      ),
+                      LongPressGestureRecognizer:
+                          GestureRecognizerFactoryWithHandlers<LongPressGestureRecognizer>(
+                        () => LongPressGestureRecognizer(
+                          duration: kAppLongPressDuration,
+                          debugOwner: this,
+                        ),
+                        (r) {
+                          r.onLongPressStart = (_) {
+                            if (!_effectiveSbs) _setHoldingOriginal(true);
+                          };
+                          r.onLongPressEnd = (_) {
+                            if (!_effectiveSbs) _setHoldingOriginal(false);
+                          };
+                          r.onLongPressUp = () {
+                            if (!_effectiveSbs) _setHoldingOriginal(false);
+                          };
+                          r.onLongPressCancel = () {
+                            if (!_effectiveSbs) _setHoldingOriginal(false);
+                          };
+                        },
+                      ),
+                      ScaleGestureRecognizer:
+                          GestureRecognizerFactoryWithHandlers<ScaleGestureRecognizer>(
+                        () => ScaleGestureRecognizer(debugOwner: this),
+                        (r) {
+                          r.onStart = (d) {
+                            if (_sessionScaleCancelled || _secondaryOriginalPointer != null) {
+                              return;
+                            }
+                            _scaleDragCancelled = false;
+                            _startScale = _scale;
+                            _startFocal = d.localFocalPoint;
+                            _startOffset = _offset;
+                            _dragCancelGuard.arm(_cancelScaleSession);
+                            _setViewportDragging(true);
+                          };
+                          r.onUpdate = (d) {
+                            if (_holdingOriginal ||
+                                _scaleDragCancelled ||
+                                _sessionScaleCancelled ||
+                                _secondaryOriginalPointer != null) {
+                              return;
+                            }
+                            final nextScale = (_startScale * d.scale).clamp(0.1, 16.0);
+                            final focalDelta = d.localFocalPoint - _startFocal;
+                            final boxCenter =
+                                Offset(boxSize.width * 0.5, boxSize.height * 0.5);
+                            final relStart = _effectiveSbs
+                                ? (verticalSbs
+                                    ? Offset(
+                                        _startFocal.dx - boxCenter.dx,
+                                        (_startFocal.dy - boxCenter.dy) * 0.5,
+                                      )
+                                    : Offset(
+                                        (_startFocal.dx - boxCenter.dx) * 0.5,
+                                        _startFocal.dy - boxCenter.dy,
+                                      ))
+                                : (_startFocal - boxCenter);
+                            final ratio = nextScale / _startScale;
+                            final candidate =
+                                relStart - (relStart - _startOffset) * ratio + focalDelta;
+                            setState(() {
+                              _scale = nextScale;
+                              _offset = _clampOffset(candidate, nextScale, paneSize);
+                            });
+                          };
+                          r.onEnd = (_) {
+                            if (_activeScalePointers.isEmpty) {
+                              _dragCancelGuard.disarm();
+                              _scaleDragCancelled = false;
+                              _finishViewportDragging(boxSize, dpr);
+                            }
+                          };
+                        },
+                      ),
                     },
                     child: content,
                   ),
                 ),
 
-              // Eyedropper crosshair ring
-              if (widget.isEyedropper && _eyedropperLocalPos != null)
+              // High-FPS enlarged 2x magnified eyedropper loupe with 1px center crosshair.
+              // Desktop/landscape: bottom-left; Portrait: top-left.
+              if (widget.isEyedropper && img != null)
                 Positioned(
-                  left: _eyedropperLocalPos!.dx - 22,
-                  top: _eyedropperLocalPos!.dy - 22,
+                  left: 14,
+                  top: widget.isPortrait ? 14 : null,
+                  bottom: widget.isPortrait ? null : 14,
                   child: IgnorePointer(
-                    child: Container(
-                      width: 44,
-                      height: 44,
-                      decoration: BoxDecoration(
-                        shape: BoxShape.circle,
-                        border: Border.all(
-                          color: widget.eyedropperNm != null
-                              ? wavelengthToColor(widget.eyedropperNm!)
-                              : theme.colorScheme.primary,
-                          width: 3,
-                        ),
+                    child: RepaintBoundary(
+                      child: ValueListenableBuilder<({Offset localPos, double normX, double normY})?>(
+                        valueListenable: _eyedropperLoupeNotifier,
+                        builder: (context, sample, _) {
+                          if (sample == null) return const SizedBox.shrink();
+                          final baseRect = _fittedImageRect(boxSize, img);
+                          final displayPxPerImgPx = baseRect.width > 0 && img.width > 0
+                              ? (baseRect.width * _scale) / img.width
+                              : _scale;
+                          final loupeScale = displayPxPerImgPx * 2.0;
+                          Widget buildLoupe(double? liveNm) {
+                            final ringColor = liveNm != null
+                                ? wavelengthToColor(liveNm)
+                                : theme.colorScheme.primary;
+                            return Container(
+                              width: 112,
+                              height: 112,
+                              decoration: BoxDecoration(
+                                shape: BoxShape.circle,
+                                boxShadow: [
+                                  BoxShadow(
+                                    color: Colors.black.withValues(alpha: 0.45),
+                                    blurRadius: 10,
+                                    offset: const Offset(0, 3),
+                                  ),
+                                ],
+                              ),
+                              child: CustomPaint(
+                                painter: _EyedropperLoupePainter(
+                                  image: img,
+                                  normX: sample.normX,
+                                  normY: sample.normY,
+                                  loupeScale: loupeScale,
+                                  dpr: dpr,
+                                  ringColor: ringColor,
+                                ),
+                              ),
+                            );
+                          }
+                          final nmListenable = widget.eyedropperNmListenable;
+                          if (nmListenable != null) {
+                            return ValueListenableBuilder<double?>(
+                              valueListenable: nmListenable,
+                              builder: (_, liveNm, __) => buildLoupe(liveNm ?? widget.eyedropperNm),
+                            );
+                          }
+                          return buildLoupe(widget.eyedropperNm);
+                        },
                       ),
                     ),
                   ),
                 ),
 
-              // Top-left controls & status badges
+              // Corner controls & status badges (top-left in landscape; bottom-left in portrait)
               Positioned(
-                top: 12,
+                top: widget.isPortrait ? null : 12,
+                bottom: widget.isPortrait ? 12 : null,
                 left: 12,
                 child: Row(
                   mainAxisSize: MainAxisSize.min,
                   children: [
-                    if (widget.isEyedropper)
+                    if (isShowingResidual && widget.residualLightBadge != null)
                       _BadgeChip(
-                        icon: Icons.colorize,
-                        label: widget.eyedropperNm != null
-                            ? '${widget.eyedropperNm!.round()} nm'
-                            : widget.eyedropperHintLabel,
+                        icon: Icons.visibility_outlined,
+                        label: widget.residualLightBadge!,
                       )
+                    else if (widget.isEyedropper)
+                      widget.eyedropperNmListenable != null
+                          ? ValueListenableBuilder<double?>(
+                              valueListenable: widget.eyedropperNmListenable!,
+                              builder: (_, liveNm, __) {
+                                final nm = liveNm ?? widget.eyedropperNm;
+                                return _BadgeChip(
+                                  icon: Icons.colorize,
+                                  label: nm != null
+                                      ? '${nm.round()} nm'
+                                      : widget.eyedropperHintLabel,
+                                );
+                              },
+                            )
+                          : _BadgeChip(
+                              icon: Icons.colorize,
+                              label: widget.eyedropperNm != null
+                                  ? '${widget.eyedropperNm!.round()} nm'
+                                  : widget.eyedropperHintLabel,
+                            )
                     else ...[
                       Tooltip(
                         message: widget.sbsCompareLabel,
@@ -644,8 +915,67 @@ class PreviewViewportState extends State<PreviewViewport> {
                             onTap: (widget.originalImage != null && widget.gradedImage != null)
                                 ? () {
                                     final nextSbs = !_isSbsCompare;
+                                    final oldPane = _paneSizeFor(
+                                      boxSize,
+                                      sbs: _effectiveSbs,
+                                      verticalSbs: verticalSbs,
+                                    );
+                                    final nextEffectiveSbs = nextSbs &&
+                                        !widget.isEyedropper &&
+                                        widget.originalImage != null &&
+                                        (widget.gradedImage != null ||
+                                            widget.residualLightImage != null);
+                                    final newPane = _paneSizeFor(
+                                      boxSize,
+                                      sbs: nextEffectiveSbs,
+                                      verticalSbs: verticalSbs,
+                                    );
+                                    double nextScale = _scale;
+                                    Offset nextOffset = _offset;
+                                    final activeImg = widget.residualLightImage ??
+                                        widget.gradedImage ??
+                                        widget.originalImage;
+                                    if (activeImg != null &&
+                                        oldPane.width > 1.0 &&
+                                        oldPane.height > 1.0 &&
+                                        newPane.width > 1.0 &&
+                                        newPane.height > 1.0) {
+                                      final oldBase = _fittedImageRect(oldPane, activeImg);
+                                      final newBase = _fittedImageRect(newPane, activeImg);
+                                      final oldEffOffset = _clampOffset(
+                                        _offset,
+                                        _scale,
+                                        oldPane,
+                                        overrideImg: activeImg,
+                                      );
+                                      final oldDisplayW = oldBase.width * _scale;
+                                      final oldDisplayH = oldBase.height * _scale;
+                                      if (oldDisplayW > 1e-3 &&
+                                          oldDisplayH > 1e-3 &&
+                                          newBase.width > 1e-3 &&
+                                          newBase.height > 1e-3) {
+                                        nextScale = (oldDisplayW / newBase.width)
+                                            .clamp(0.1, 16.0)
+                                            .toDouble();
+                                        final ratioX =
+                                            (newBase.width * nextScale) / oldDisplayW;
+                                        final ratioY =
+                                            (newBase.height * nextScale) / oldDisplayH;
+                                        nextOffset = _clampOffset(
+                                          Offset(
+                                            oldEffOffset.dx * ratioX,
+                                            oldEffOffset.dy * ratioY,
+                                          ),
+                                          nextScale,
+                                          newPane,
+                                          overrideImg: activeImg,
+                                        );
+                                      }
+                                    }
                                     setState(() {
                                       _isSbsCompare = nextSbs;
+                                      _scale = nextScale;
+                                      _offset = nextOffset;
                                       if (_isSbsCompare && _holdingOriginal) {
                                         _holdingOriginal = false;
                                         widget.onCompareOriginalChanged?.call(false);
@@ -669,7 +999,9 @@ class PreviewViewportState extends State<PreviewViewport> {
                                 ),
                               ),
                               child: Icon(
-                                Icons.vertical_split_outlined,
+                                verticalSbs
+                                    ? Icons.horizontal_split_outlined
+                                    : Icons.vertical_split_outlined,
                                 size: 16,
                                 color: _isSbsCompare ? theme.colorScheme.primary : null,
                               ),
@@ -677,13 +1009,7 @@ class PreviewViewportState extends State<PreviewViewport> {
                           ),
                         ),
                       ),
-                      if (_holdingOriginal) ...[
-                        const SizedBox(width: 8),
-                        _BadgeChip(
-                          icon: Icons.compare,
-                          label: widget.originalBadgeLabel,
-                        ),
-                      ] else if ((_scale - 1.0).abs() > 0.02) ...[
+                      if (!_holdingOriginal && !_effectiveSbs && (_scale - 1.0).abs() > 0.02) ...[
                         const SizedBox(width: 8),
                         GestureDetector(
                           onTap: resetZoom,
@@ -752,4 +1078,87 @@ class _BadgeChip extends StatelessWidget {
       ),
     );
   }
+}
+
+class _EyedropperLoupePainter extends CustomPainter {
+  const _EyedropperLoupePainter({
+    required this.image,
+    required this.normX,
+    required this.normY,
+    required this.loupeScale,
+    required this.dpr,
+    required this.ringColor,
+  });
+
+  final ui.Image image;
+  final double normX;
+  final double normY;
+  final double loupeScale;
+  final double dpr;
+  final Color ringColor;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final radius = math.min(size.width, size.height) * 0.5;
+    final center = Offset(size.width * 0.5, size.height * 0.5);
+    final clipPath = Path()..addOval(Rect.fromCircle(center: center, radius: radius - 1.5));
+
+    canvas.save();
+    canvas.clipPath(clipPath);
+    canvas.drawRect(Offset.zero & size, Paint()..color = const Color(0xFF101010));
+
+    final effScale = math.max(loupeScale, 0.25);
+    final imgCenterX = normX.clamp(0.0, 1.0) * image.width;
+    final imgCenterY = normY.clamp(0.0, 1.0) * image.height;
+    final halfSrcW = (size.width * 0.5) / effScale;
+    final halfSrcH = (size.height * 0.5) / effScale;
+
+    final srcRect = Rect.fromLTRB(
+      imgCenterX - halfSrcW,
+      imgCenterY - halfSrcH,
+      imgCenterX + halfSrcW,
+      imgCenterY + halfSrcH,
+    );
+    final dstRect = Offset.zero & size;
+    canvas.drawImageRect(
+      image,
+      srcRect,
+      dstRect,
+      Paint()..filterQuality = FilterQuality.none,
+    );
+
+    // 1-pixel-wide precision center crosshair (dark subtle outline + crisp 1px bright center)
+    final px1 = 1.0 / math.max(dpr, 1.0);
+    final darkCross = Paint()
+      ..color = Colors.black.withValues(alpha: 0.65)
+      ..strokeWidth = px1 * 3.0;
+    final lightCross = Paint()
+      ..color = Colors.white.withValues(alpha: 0.92)
+      ..strokeWidth = px1;
+
+    canvas.drawLine(Offset(0, center.dy), Offset(size.width, center.dy), darkCross);
+    canvas.drawLine(Offset(center.dx, 0), Offset(center.dx, size.height), darkCross);
+    canvas.drawLine(Offset(0, center.dy), Offset(size.width, center.dy), lightCross);
+    canvas.drawLine(Offset(center.dx, 0), Offset(center.dx, size.height), lightCross);
+    canvas.restore();
+
+    // Crisp outer ring colored by sampled wavelength
+    canvas.drawCircle(
+      center,
+      radius - 1.8,
+      Paint()
+        ..style = PaintingStyle.stroke
+        ..strokeWidth = 3.2
+        ..color = ringColor,
+    );
+  }
+
+  @override
+  bool shouldRepaint(covariant _EyedropperLoupePainter oldDelegate) =>
+      oldDelegate.image != image ||
+      oldDelegate.normX != normX ||
+      oldDelegate.normY != normY ||
+      oldDelegate.loupeScale != loupeScale ||
+      oldDelegate.ringColor != ringColor ||
+      oldDelegate.dpr != dpr;
 }

@@ -5,7 +5,10 @@ import 'package:flutter/services.dart';
 class ShareIntentService {
   static const MethodChannel _channel = MethodChannel('com.photonmeteor/share');
 
-  void listen(void Function(List<String> uris) onUris) {
+  void listen(
+    void Function(List<String> uris) onUris, {
+    VoidCallback? onOpenCameraShortcut,
+  }) {
     if (!Platform.isAndroid) return;
     _channel.setMethodCallHandler((call) async {
       if (call.method == 'onSharedUris') {
@@ -16,6 +19,8 @@ class ShareIntentService {
         if (args.isNotEmpty) {
           onUris(args);
         }
+      } else if (call.method == 'onOpenCameraShortcut') {
+        onOpenCameraShortcut?.call();
       }
     });
   }
@@ -27,6 +32,16 @@ class ShareIntentService {
       return result?.map((e) => e.toString()).toList() ?? const <String>[];
     } catch (_) {
       return const <String>[];
+    }
+  }
+
+  Future<bool> consumeInitialOpenCamera() async {
+    if (!Platform.isAndroid) return false;
+    try {
+      final result = await _channel.invokeMethod<bool>('consumeInitialOpenCamera');
+      return result == true;
+    } catch (_) {
+      return false;
     }
   }
 }

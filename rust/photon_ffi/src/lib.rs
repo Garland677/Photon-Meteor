@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::ffi::{c_char, CStr, CString};
 use std::path::Path;
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 use half::f16;
 use photon_core::decode::{
@@ -73,8 +73,9 @@ struct SessionState {
     engine: Option<SpectralGpuEngine>,
     active_previews: HashMap<u32, DecodedImage>,
     active_preview_limit: Option<u32>,
-    active_fulls: HashMap<u32, (Option<u32>, DecodedImage)>,
+    active_fulls: HashMap<u32, (Option<u32>, std::sync::Arc<DecodedImage>)>,
     active_layer_incident: Option<DecodedImage>,
+    active_layer_incident_roi: (f32, f32, f32, f32),
     active_path: Option<String>,
     preview_gen_id: u64,
     cached_input_meter_gain: Option<(u64, u64, f32)>,
@@ -94,6 +95,7 @@ fn session() -> &'static Mutex<SessionState> {
             active_preview_limit: None,
             active_fulls: HashMap::new(),
             active_layer_incident: None,
+            active_layer_incident_roi: (0.0, 0.0, 1.0, 1.0),
             active_path: None,
             preview_gen_id: 0,
             cached_input_meter_gain: None,
@@ -103,6 +105,34 @@ fn session() -> &'static Mutex<SessionState> {
             export_emitted_cache: None,
         })
     })
+}
+
+struct SliderVizProxyStore {
+    gen_id: u64,
+    proxies: HashMap<u32, (u64, Arc<DecodedImage>)>,
+}
+
+static SLIDER_VIZ_PROXY: OnceLock<RwLock<SliderVizProxyStore>> = OnceLock::new();
+
+fn slider_viz_proxy_store() -> &'static RwLock<SliderVizProxyStore> {
+    SLIDER_VIZ_PROXY.get_or_init(|| {
+        RwLock::new(SliderVizProxyStore {
+            gen_id: 0,
+            proxies: HashMap::new(),
+        })
+    })
+}
+
+fn update_slider_viz_proxy(gen_id: u64, bin_factor: u32, decoded: &DecodedImage) {
+    let proxy = Arc::new(photon_core::slider_viz::downsample_to_slider_proxy(decoded));
+    let img_id = preview_image_id(gen_id, bin_factor);
+    if let Ok(mut w) = slider_viz_proxy_store().write() {
+        if w.gen_id != gen_id {
+            w.gen_id = gen_id;
+            w.proxies.clear();
+        }
+        w.proxies.insert(bin_factor, (img_id, proxy));
+    }
 }
 
 fn preview_image_id(gen_id: u64, bin_factor: u32) -> u64 {
@@ -122,7 +152,9 @@ fn ensure_preview_for_bin(state: &mut SessionState, bin_factor: u32) -> Option<D
     }
     let path_str = state.active_path.as_ref()?.clone();
     let limit = state.active_preview_limit;
+    let gen_id = state.preview_gen_id.max(1);
     if let Ok(decoded) = decode_image_file_with_binning(Path::new(&path_str), limit, bin_factor) {
+        update_slider_viz_proxy(gen_id, bin_factor, &decoded);
         state.active_previews.insert(bin_factor, decoded.clone());
         return Some(decoded);
     }
@@ -283,6 +315,11 @@ fn vec_into_raw_bytes(mut bytes: Vec<u8>, out_len: *mut usize) -> *mut u8 {
 }
 
 #[no_mangle]
+pub extern "C" fn photon_set_background_throttle(enabled: bool) {
+    photon_core::set_background_throttle(enabled);
+}
+
+#[no_mangle]
 pub extern "C" fn photon_engine_version() -> *mut c_char {
     into_raw_c_string(format!(
         "{} v{}",
@@ -400,11 +437,14 @@ pub unsafe extern "C" fn photon_open_photo_json(
             if let Ok(mut guard) = session().lock() {
                 let _ = ensure_engine(&mut guard);
                 guard.preview_gen_id = guard.preview_gen_id.wrapping_add(1).max(1);
+                let gen_id = guard.preview_gen_id;
+                update_slider_viz_proxy(gen_id, 1, &decoded);
                 guard.active_previews.clear();
                 guard.active_previews.insert(1, decoded);
                 guard.active_preview_limit = limit;
                 guard.active_fulls.clear();
                 guard.active_layer_incident = None;
+                guard.active_layer_incident_roi = (0.0, 0.0, 1.0, 1.0);
                 guard.active_path = Some(path_str);
                 guard.cached_input_meter_gain = None;
                 guard.cached_scene_avg_gain = None;
@@ -599,7 +639,18 @@ unsafe fn render_viewport_quality_impl(
     let img_id = preview_image_id(gen_id, bin_factor);
 
     let zoom_roi = is_zoomed != 0 && (roi_w < 0.98 || roi_h < 0.98);
-    if zoom_roi {
+    let q_level = quality_level.clamp(0, 2) as u8;
+    let work_cap = if max_work_px == 0 {
+        1_500_000
+    } else {
+        max_work_px
+    };
+    let base_short = base_img.width.min(base_img.height);
+    let base_px = (base_img.width as usize) * (base_img.height as usize);
+    let fullscreen_upgrade =
+        !zoom_roi && viewport_short_px > base_short.saturating_add(16) && (work_cap as usize) > base_px;
+
+    if zoom_roi || fullscreen_upgrade {
         let desired_limit = if full_decode_edge > 0 {
             Some(full_decode_edge)
         } else {
@@ -627,7 +678,7 @@ unsafe fn render_viewport_quality_impl(
                 {
                     guard
                         .active_fulls
-                        .insert(bin_factor, (desired_limit, full_decoded));
+                        .insert(bin_factor, (desired_limit, std::sync::Arc::new(full_decoded)));
                 }
             }
         }
@@ -643,7 +694,7 @@ unsafe fn render_viewport_quality_impl(
         }
     };
 
-    let full_img_opt = guard.active_fulls.get(&bin_factor).map(|(_, img)| img.clone());
+    let full_img_opt = guard.active_fulls.get(&bin_factor).map(|(_, img)| std::sync::Arc::clone(img));
     let img_hash = hash_imaging_key(&doc);
     let cached_scene_avg = if bypass_imaging {
         guard.cached_bypass_scene_avg_gain
@@ -656,7 +707,7 @@ unsafe fn render_viewport_quality_impl(
     };
 
     let scene_avg_override =
-        if zoom_roi && doc.print.auto_exposure_mode == AutoExposureMode::SceneAverage {
+        if (zoom_roi || fullscreen_upgrade) && doc.print.auto_exposure_mode == AutoExposureMode::SceneAverage {
             match cached_scene_avg {
                 Some((gid, ih, g)) if gid == img_id && ih == img_hash => Some(g),
                 _ => {
@@ -680,15 +731,9 @@ unsafe fn render_viewport_quality_impl(
             None
         };
 
-    let q_level = quality_level.clamp(0, 2) as u8;
-    let work_cap = if max_work_px == 0 {
-        1_500_000
-    } else {
-        max_work_px
-    };
-
     let res = if !bypass_imaging
         && !zoom_roi
+        && !fullscreen_upgrade
         && viewport_short_px == 0
         && q_level >= 2
         && work_cap >= 1_500_000
@@ -714,7 +759,7 @@ unsafe fn render_viewport_quality_impl(
             engine.render_bypass_viewport_roi(
                 &base_img,
                 img_id,
-                full_img_opt.as_ref(),
+                full_img_opt.as_deref(),
                 &doc,
                 &spec,
                 global_in_gain,
@@ -724,7 +769,7 @@ unsafe fn render_viewport_quality_impl(
             engine.render_viewport_roi(
                 &base_img,
                 img_id,
-                full_img_opt.as_ref(),
+                full_img_opt.as_deref(),
                 &doc,
                 &spec,
                 global_in_gain,
@@ -795,11 +840,12 @@ pub unsafe extern "C" fn photon_render_original_oriented_rgba(
     vec_into_raw_bytes(out.rgba8, out_len)
 }
 
-fn sample_patch_dominant_nm(
+fn sample_patch_dominant_nm_with_radius(
     img: &DecodedImage,
     norm_x: f32,
     norm_y: f32,
     quarter_turns: i32,
+    radius: isize,
 ) -> f32 {
     if img.width == 0 || img.height == 0 || img.linear_rec2020.is_empty() {
         return 545.0;
@@ -817,8 +863,8 @@ fn sample_patch_dominant_nm(
 
     let mut sum = [0.0_f32; 3];
     let mut cnt = 0.0_f32;
-    for dy in -2..=2 {
-        for dx in -2..=2 {
+    for dy in -radius..=radius {
+        for dx in -radius..=radius {
             let x = (cx + dx).clamp(0, img.width as isize - 1) as usize;
             let y = (cy + dy).clamp(0, img.height as isize - 1) as usize;
             let px = img.linear_rec2020[y * img.width as usize + x];
@@ -829,6 +875,15 @@ fn sample_patch_dominant_nm(
         }
     }
     dominant_wavelength_from_rec2020([sum[0] / cnt, sum[1] / cnt, sum[2] / cnt])
+}
+
+fn sample_patch_dominant_nm(
+    img: &DecodedImage,
+    norm_x: f32,
+    norm_y: f32,
+    quarter_turns: i32,
+) -> f32 {
+    sample_patch_dominant_nm_with_radius(img, norm_x, norm_y, quarter_turns, 2)
 }
 
 /// Samples dominant wavelength (nm) from a 5x5 patch around normalized `(norm_x, norm_y)`
@@ -846,6 +901,56 @@ pub extern "C" fn photon_sample_eyedropper_oriented_nm(
         return 545.0;
     };
     sample_patch_dominant_nm(img, norm_x, norm_y, quarter_turns)
+}
+
+/// Computes real-time 17-stop physical slider track visualizations for `layer_idx` as JSON.
+///
+/// # Safety
+/// `doc_json_utf8` must be a valid null-terminated UTF-8 C string.
+#[no_mangle]
+pub unsafe extern "C" fn photon_compute_layer_slider_viz_json(
+    doc_json_utf8: *const c_char,
+    layer_idx: u32,
+) -> *mut c_char {
+    let Some(doc_str) = (unsafe { from_c_str(doc_json_utf8) }) else {
+        return into_raw_c_string(r#"{"error":"invalid utf8 doc"}"#.to_string());
+    };
+    let Ok(doc) = serde_json::from_str::<EditDocument>(&doc_str) else {
+        return into_raw_c_string(r#"{"error":"invalid EditDocument JSON"}"#.to_string());
+    };
+    let bin_factor = doc.input.pixel_binning.factor();
+    // Read lock on SLIDER_VIZ_PROXY never blocks behind the heavy GPU session() mutex.
+    let cached_proxy: Option<(u64, Arc<DecodedImage>)> = slider_viz_proxy_store()
+        .read()
+        .ok()
+        .and_then(|r| {
+            r.proxies
+                .get(&bin_factor)
+                .or_else(|| r.proxies.get(&1))
+                .cloned()
+        });
+    let (img_id, proxy_arc) = match cached_proxy {
+        Some(pair) => pair,
+        None => {
+            let Ok(mut guard) = session().lock() else {
+                return into_raw_c_string("{}".to_string());
+            };
+            let Some(img) = ensure_preview_for_bin(&mut guard, bin_factor) else {
+                return into_raw_c_string("{}".to_string());
+            };
+            let gen_id = guard.preview_gen_id.max(1);
+            update_slider_viz_proxy(gen_id, bin_factor, &img);
+            let proxy = Arc::new(photon_core::slider_viz::downsample_to_slider_proxy(&img));
+            (preview_image_id(gen_id, bin_factor), proxy)
+        }
+    };
+    let data = photon_core::slider_viz::compute_layer_slider_viz(
+        &proxy_arc,
+        img_id,
+        &doc,
+        layer_idx as usize,
+    );
+    into_raw_c_string(serde_json::to_string(&data).unwrap_or_else(|_| "{}".to_string()))
 }
 
 /// Renders the incident light preview arriving at `target_layer_idx` (after Restore + all visible
@@ -879,6 +984,7 @@ pub unsafe extern "C" fn photon_render_layer_incident_rgba(
     match engine.render_incident_before_layer(&img, &doc, target_layer_idx as usize) {
         Ok((preview, incident_decoded)) => {
             guard.active_layer_incident = Some(incident_decoded);
+            guard.active_layer_incident_roi = (0.0, 0.0, 1.0, 1.0);
             if !out_w.is_null() {
                 unsafe { *out_w = preview.width };
             }
@@ -891,8 +997,145 @@ pub unsafe extern "C" fn photon_render_layer_incident_rgba(
     }
 }
 
-/// Samples dominant wavelength (nm) from the cached upper-layer incident light image, falling back
-/// to the original preview image if the incident buffer is not yet ready.
+/// Quality- and ROI-aware incident light renderer matching the active preview resolution and
+/// zoomed ROI (decoding full resolution when zoomed or fullscreen-upgraded).
+///
+/// # Safety
+/// `doc_json_utf8`, `out_w`, `out_h`, and `out_len` must be valid pointers.
+#[no_mangle]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn photon_render_layer_incident_viewport_rgba(
+    doc_json_utf8: *const c_char,
+    target_layer_idx: u32,
+    roi_left: f32,
+    roi_top: f32,
+    roi_w: f32,
+    roi_h: f32,
+    viewport_short_px: u32,
+    is_zoomed: i32,
+    quality_level: i32,
+    max_work_px: u32,
+    full_decode_edge: u32,
+    out_w: *mut u32,
+    out_h: *mut u32,
+    out_len: *mut usize,
+) -> *mut u8 {
+    let Some(doc_str) = (unsafe { from_c_str(doc_json_utf8) }) else {
+        return std::ptr::null_mut();
+    };
+    let Ok(doc) = serde_json::from_str::<EditDocument>(&doc_str) else {
+        return std::ptr::null_mut();
+    };
+    let Ok(mut guard) = session().lock() else {
+        return std::ptr::null_mut();
+    };
+    let bin_factor = doc.input.pixel_binning.factor();
+    let Some(base_img) = ensure_preview_for_bin(&mut guard, bin_factor) else {
+        return std::ptr::null_mut();
+    };
+    let gen_id = guard.preview_gen_id.max(1);
+    let img_id = preview_image_id(gen_id, bin_factor);
+
+    let zoom_roi = is_zoomed != 0 && (roi_w < 0.98 || roi_h < 0.98);
+    let q_level = quality_level.clamp(0, 2) as u8;
+    let work_cap = if max_work_px == 0 {
+        1_500_000
+    } else {
+        max_work_px
+    };
+    let base_short = base_img.width.min(base_img.height);
+    let base_px = (base_img.width as usize) * (base_img.height as usize);
+    let fullscreen_upgrade =
+        !zoom_roi && viewport_short_px > base_short.saturating_add(16) && (work_cap as usize) > base_px;
+
+    if zoom_roi || fullscreen_upgrade {
+        let desired_limit = if full_decode_edge > 0 {
+            Some(full_decode_edge)
+        } else {
+            #[cfg(target_os = "android")]
+            {
+                Some(4096_u32)
+            }
+            #[cfg(not(target_os = "android"))]
+            {
+                None
+            }
+        };
+        let need_decode = match guard.active_fulls.get(&bin_factor) {
+            None => true,
+            Some((prev_limit, _)) => match (*prev_limit, desired_limit) {
+                (Some(prev), Some(next)) => next > prev,
+                (Some(_), None) => true,
+                _ => false,
+            },
+        };
+        if need_decode {
+            if let Some(ref p) = guard.active_path {
+                if let Ok(full_decoded) =
+                    decode_image_file_with_binning(Path::new(p), desired_limit, bin_factor)
+                {
+                    guard
+                        .active_fulls
+                        .insert(bin_factor, (desired_limit, std::sync::Arc::new(full_decoded)));
+                }
+            }
+        }
+    }
+
+    let in_key = hash_input_key(&doc);
+    let global_in_gain = match guard.cached_input_meter_gain {
+        Some((gid, k, g)) if gid == img_id && k == in_key => g,
+        _ => {
+            let g = compute_input_meter_gain(&base_img, &doc);
+            guard.cached_input_meter_gain = Some((img_id, in_key, g));
+            g
+        }
+    };
+    let full_img_opt = guard.active_fulls.get(&bin_factor).map(|(_, img)| std::sync::Arc::clone(img));
+    let Ok(engine) = ensure_engine(&mut guard) else {
+        return std::ptr::null_mut();
+    };
+    let short_px = if viewport_short_px == 0 {
+        base_img.width.min(base_img.height)
+    } else {
+        viewport_short_px
+    };
+    let spec = ViewportRoiSpec {
+        roi_left,
+        roi_top,
+        roi_w,
+        roi_h,
+        viewport_short_px: short_px,
+        is_zoomed: zoom_roi,
+        quality_level: q_level,
+        max_work_px: work_cap,
+    };
+    match engine.render_incident_before_layer_viewport_roi(
+        &base_img,
+        full_img_opt.as_deref(),
+        &doc,
+        target_layer_idx as usize,
+        &spec,
+        global_in_gain,
+    ) {
+        Ok((preview, incident_decoded, eff_roi)) => {
+            guard.active_layer_incident = Some(incident_decoded);
+            guard.active_layer_incident_roi = eff_roi;
+            if !out_w.is_null() {
+                unsafe { *out_w = preview.width };
+            }
+            if !out_h.is_null() {
+                unsafe { *out_h = preview.height };
+            }
+            vec_into_raw_bytes(preview.rgba8, out_len)
+        }
+        Err(_) => std::ptr::null_mut(),
+    }
+}
+
+/// Samples dominant wavelength (nm) from the cached upper-layer incident light image (mapping
+/// full-image coordinates into the active zoomed ROI buffer when present), falling back to
+/// the original preview image if the incident buffer is not yet ready.
 #[no_mangle]
 pub extern "C" fn photon_sample_layer_incident_eyedropper_nm(
     norm_x: f32,
@@ -902,14 +1145,24 @@ pub extern "C" fn photon_sample_layer_incident_eyedropper_nm(
     let Ok(guard) = session().lock() else {
         return 545.0;
     };
-    let Some(img) = guard
-        .active_layer_incident
-        .as_ref()
-        .or_else(|| any_active_preview(&guard))
-    else {
+    if let Some(img) = guard.active_layer_incident.as_ref() {
+        let (rl, rt, rw, rh) = guard.active_layer_incident_roi;
+        if rw < 0.999 || rh < 0.999 {
+            let ox = norm_x.clamp(0.0, 1.0);
+            let oy = norm_y.clamp(0.0, 1.0);
+            if ox >= rl && ox <= rl + rw && oy >= rt && oy <= rt + rh {
+                let lx = ((ox - rl) / rw.max(1e-5)).clamp(0.0, 1.0);
+                let ly = ((oy - rt) / rh.max(1e-5)).clamp(0.0, 1.0);
+                return sample_patch_dominant_nm_with_radius(img, lx, ly, quarter_turns, 1);
+            }
+        } else {
+            return sample_patch_dominant_nm(img, norm_x, norm_y, quarter_turns);
+        }
+    }
+    let Some(fallback) = any_active_preview(&guard) else {
         return 545.0;
     };
-    sample_patch_dominant_nm(img, norm_x, norm_y, quarter_turns)
+    sample_patch_dominant_nm(fallback, norm_x, norm_y, quarter_turns)
 }
 
 /// Samples dominant wavelength (nm) from a 5x5 patch around normalized `(norm_x, norm_y)` on the original image.
@@ -944,12 +1197,52 @@ pub unsafe extern "C" fn photon_free_bytes(ptr: *mut u8, len: usize) {
     }
 }
 
+
+fn is_ephemeral_camera_path(path: &str) -> bool {
+    path.replace('\\', "/")
+        .to_ascii_lowercase()
+        .contains("/camera_captures/")
+}
+
+fn panic_payload_message(payload: Box<dyn std::any::Any + Send>) -> String {
+    if let Some(s) = payload.downcast_ref::<&str>() {
+        (*s).to_string()
+    } else if let Some(s) = payload.downcast_ref::<String>() {
+        s.clone()
+    } else {
+        "unknown panic".to_string()
+    }
+}
+
 /// Decodes at full resolution, runs the lossless 32-band GPU pipeline, and exports to disk.
 ///
 /// # Safety
 /// All C string pointers must be valid null-terminated UTF-8 strings.
 #[no_mangle]
 pub unsafe extern "C" fn photon_export_photo_json(
+    src_path_utf8: *const c_char,
+    doc_json_utf8: *const c_char,
+    export_opts_json_utf8: *const c_char,
+    out_path_utf8: *const c_char,
+) -> *mut c_char {
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        photon_export_photo_json_inner(
+            src_path_utf8,
+            doc_json_utf8,
+            export_opts_json_utf8,
+            out_path_utf8,
+        )
+    }));
+    match result {
+        Ok(ptr) => ptr,
+        Err(payload) => into_raw_c_string(format!(
+            r#"{{"ok":false,"error":{}}}"#,
+            serde_json::json!(format!("export panic: {}", panic_payload_message(payload)))
+        )),
+    }
+}
+
+unsafe fn photon_export_photo_json_inner(
     src_path_utf8: *const c_char,
     doc_json_utf8: *const c_char,
     export_opts_json_utf8: *const c_char,
@@ -980,8 +1273,21 @@ pub unsafe extern "C" fn photon_export_photo_json(
     let fp = file_fingerprint(src_path);
     let bin_factor = doc.input.pixel_binning.factor();
 
+    // Ephemeral camera capture cache files are deleted immediately after export and run
+    // alongside live Camera2 + preview memory pressure: never retain duplicate full-res caches.
+    let skip_export_caches =
+        is_ephemeral_camera_path(&src) || photon_core::is_background_throttled();
+    if skip_export_caches {
+        if let Ok(mut guard) = session().lock() {
+            guard.export_decoded_cache = None;
+            guard.export_emitted_cache = None;
+        }
+    }
+
     // Level 1 cache lookup: reuse full-resolution DecodedImage if already decoded with matching bin.
-    let cached_decoded = {
+    let cached_decoded = if skip_export_caches {
+        None
+    } else {
         let Ok(guard) = session().lock() else {
             return into_raw_c_string(r#"{"ok":false,"error":"session lock poisoned"}"#.to_string());
         };
@@ -996,7 +1302,7 @@ pub unsafe extern "C" fn photon_export_photo_json(
                 guard
                     .active_fulls
                     .get(&bin_factor)
-                    .and_then(|(lim, img)| if lim.is_none() { Some(img.clone()) } else { None })
+                    .and_then(|(lim, img)| if lim.is_none() { Some((**img).clone()) } else { None })
             } else {
                 None
             }
@@ -1007,18 +1313,24 @@ pub unsafe extern "C" fn photon_export_photo_json(
 
     let decoded = match cached_decoded {
         Some(d) => d,
-        None => match decode_image_file_with_binning(src_path, None, bin_factor) {
+        None => match photon_core::run_throttled_if_enabled(|| {
+            decode_image_file_with_binning(src_path, None, bin_factor)
+        }) {
             Ok(d) => {
-                if let (Some(cur_fp), Ok(mut guard)) = (fp.clone(), session().lock()) {
-                    guard.export_decoded_cache = Some(CachedFullDecoded {
-                        fp: cur_fp,
-                        bin_factor,
-                        decoded: d.clone(),
-                    });
-                    if guard.active_path.as_deref() == Some(src.as_str())
-                        && !guard.active_fulls.contains_key(&bin_factor)
-                    {
-                        guard.active_fulls.insert(bin_factor, (None, d.clone()));
+                if !skip_export_caches {
+                    if let (Some(cur_fp), Ok(mut guard)) = (fp.clone(), session().lock()) {
+                        guard.export_decoded_cache = Some(CachedFullDecoded {
+                            fp: cur_fp,
+                            bin_factor,
+                            decoded: d.clone(),
+                        });
+                        if guard.active_path.as_deref() == Some(src.as_str())
+                            && !guard.active_fulls.contains_key(&bin_factor)
+                        {
+                            guard
+                                .active_fulls
+                                .insert(bin_factor, (None, std::sync::Arc::new(d.clone())));
+                        }
                     }
                 }
                 d
@@ -1032,13 +1344,13 @@ pub unsafe extern "C" fn photon_export_photo_json(
         },
     };
 
-    let need_high_bit = matches!(
-        opts.format,
-        ExportFormat::Tiff16 | ExportFormat::Png | ExportFormat::UltraHdrJpeg
-    );
+    let need_rgba16 = matches!(opts.format, ExportFormat::Tiff16 | ExportFormat::Png);
+    let need_hdr_linear = matches!(opts.format, ExportFormat::UltraHdrJpeg);
 
     let emitted_hash = hash_emitted_key(&doc);
-    let cached_emitted = {
+    let cached_emitted = if skip_export_caches {
+        None
+    } else {
         let Ok(guard) = session().lock() else {
             return into_raw_c_string(r#"{"ok":false,"error":"session lock poisoned"}"#.to_string());
         };
@@ -1067,7 +1379,13 @@ pub unsafe extern "C" fn photon_export_photo_json(
                     ))
                 }
             };
-            match engine.finalize_ideal_sensor_public(&decoded, &doc, &emitted_full, need_high_bit) {
+            match engine.finalize_ideal_sensor_selective(
+                &decoded,
+                &doc,
+                &emitted_full,
+                need_rgba16,
+                need_hdr_linear,
+            ) {
                 Ok(r) => r,
                 Err(err) => {
                     return into_raw_c_string(format!(
@@ -1097,12 +1415,33 @@ pub unsafe extern "C" fn photon_export_photo_json(
                     }
                 }
             };
-            if let Some(cur_fp) = fp {
-                guard.export_emitted_cache =
-                    Some(save_emitted_cache_entry(cur_fp, emitted_hash, &emitted_full));
+            if !skip_export_caches {
+                if let Some(cur_fp) = fp {
+                    guard.export_emitted_cache =
+                        Some(save_emitted_cache_entry(cur_fp, emitted_hash, &emitted_full));
+                }
             }
-            let engine = ensure_engine(&mut guard).expect("engine initialized");
-            match engine.finalize_ideal_sensor_public(&decoded, &doc, &emitted_full, need_high_bit) {
+            if photon_core::is_background_throttled() {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            let engine = match ensure_engine(&mut guard) {
+                Ok(e) => e,
+                Err(err) => {
+                    return into_raw_c_string(format!(
+                        r#"{{"ok":false,"error":{}}}"#,
+                        serde_json::json!(err)
+                    ))
+                }
+            };
+            match photon_core::run_throttled_if_enabled(|| {
+                engine.finalize_ideal_sensor_selective(
+                    &decoded,
+                    &doc,
+                    &emitted_full,
+                    need_rgba16,
+                    need_hdr_linear,
+                )
+            }) {
                 Ok(r) => r,
                 Err(err) => {
                     return into_raw_c_string(format!(
@@ -1114,16 +1453,21 @@ pub unsafe extern "C" fn photon_export_photo_json(
         }
     };
 
-    match export_rendered_image(
-        Some(Path::new(&src)),
-        Path::new(&out_s),
-        rendered.width,
-        rendered.height,
-        &rendered.rgba8,
-        rendered.rgba16.as_deref(),
-        rendered.hdr_linear_rec2020.as_deref(),
-        &opts,
-    ) {
+    // Release full-res decoded linear buffer BEFORE JPEG/UltraHDR/PNG encoding to cut peak RAM.
+    drop(decoded);
+
+    match photon_core::run_throttled_if_enabled(|| {
+        export_rendered_image(
+            Some(Path::new(&src)),
+            Path::new(&out_s),
+            rendered.width,
+            rendered.height,
+            &rendered.rgba8,
+            rendered.rgba16.as_deref(),
+            rendered.hdr_linear_rec2020.as_deref(),
+            &opts,
+        )
+    }) {
         Ok(res) => into_raw_c_string(
             serde_json::to_string(&res)
                 .unwrap_or_else(|e| format!(r#"{{"ok":false,"error":"{e}"}}"#)),
@@ -1146,6 +1490,24 @@ pub unsafe extern "C" fn photon_render_thumbnail_png(
     max_edge: u32,
     out_png_path_utf8: *const c_char,
 ) -> *mut c_char {
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        photon_render_thumbnail_png_inner(src_path_utf8, doc_json_utf8, max_edge, out_png_path_utf8)
+    }));
+    match result {
+        Ok(ptr) => ptr,
+        Err(payload) => into_raw_c_string(format!(
+            r#"{{"ok":false,"error":{}}}"#,
+            serde_json::json!(format!("thumbnail panic: {}", panic_payload_message(payload)))
+        )),
+    }
+}
+
+unsafe fn photon_render_thumbnail_png_inner(
+    src_path_utf8: *const c_char,
+    doc_json_utf8: *const c_char,
+    max_edge: u32,
+    out_png_path_utf8: *const c_char,
+) -> *mut c_char {
     let (Some(src), Some(doc_s), Some(out_s)) = (
         unsafe { from_c_str(src_path_utf8) },
         unsafe { from_c_str(doc_json_utf8) },
@@ -1158,11 +1520,13 @@ pub unsafe extern "C" fn photon_render_thumbnail_png(
         return into_raw_c_string(r#"{"ok":false,"error":"invalid edit document json"}"#.to_string());
     };
     let bin_factor = doc.input.pixel_binning.factor();
-    let decoded = match decode_image_file_with_binning(
-        Path::new(&src),
-        Some(max_edge.clamp(120, 600)),
-        bin_factor,
-    ) {
+    let decoded = match photon_core::run_throttled_if_enabled(|| {
+        decode_image_file_with_binning(
+            Path::new(&src),
+            Some(max_edge.clamp(120, 600)),
+            bin_factor,
+        )
+    }) {
         Ok(d) => d,
         Err(e) => {
             return into_raw_c_string(format!(
@@ -1225,6 +1589,469 @@ pub unsafe extern "C" fn photon_render_thumbnail_png(
             serde_json::json!(e.to_string())
         )),
     }
+}
+
+
+/// Ultra-fast in-memory camera sub-preview render (~240px short side, 2fps) with a lightplate preset.
+/// Converts raw RGBA8 camera frame directly into linear Rec.2020 and runs the GPU spectral pipeline
+/// without touching the active editor photo session.
+#[no_mangle]
+pub extern "C" fn photon_render_camera_subpreview_rgba(
+    rgba_ptr: *const u8,
+    src_w: u32,
+    src_h: u32,
+    doc_json_utf8: *const c_char,
+    out_w: *mut u32,
+    out_h: *mut u32,
+    out_len: *mut usize,
+) -> *mut u8 {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        photon_render_camera_subpreview_rgba_inner(
+            rgba_ptr,
+            src_w,
+            src_h,
+            doc_json_utf8,
+            out_w,
+            out_h,
+            out_len,
+        )
+    }))
+    .unwrap_or(std::ptr::null_mut())
+}
+
+fn photon_render_camera_subpreview_rgba_inner(
+    rgba_ptr: *const u8,
+    src_w: u32,
+    src_h: u32,
+    doc_json_utf8: *const c_char,
+    out_w: *mut u32,
+    out_h: *mut u32,
+    out_len: *mut usize,
+) -> *mut u8 {
+    if rgba_ptr.is_null() || src_w == 0 || src_h == 0 || src_w > 1024 || src_h > 1024 {
+        return std::ptr::null_mut();
+    }
+    let Some(doc_str) = (unsafe { from_c_str(doc_json_utf8) }) else {
+        return std::ptr::null_mut();
+    };
+    let Ok(doc) = serde_json::from_str::<EditDocument>(&doc_str) else {
+        return std::ptr::null_mut();
+    };
+    let px_count = (src_w as usize) * (src_h as usize);
+    let rgba_slice = unsafe { std::slice::from_raw_parts(rgba_ptr, px_count * 4) };
+
+    #[inline]
+    fn srgb_u8_to_lin(v: u8) -> f32 {
+        let s = (v as f32) / 255.0;
+        if s <= 0.04045 {
+            s / 12.92
+        } else {
+            ((s + 0.055) / 1.055).powf(2.4)
+        }
+    }
+
+    // Exact sRGB EOTF: Android pre-normalizes live preview via real-time TONEMAP_CURVE
+    // inversion (or calibrated inverse-ISP fallback LUT when TONEMAP_CURVE is absent),
+    // preventing double-flattening on devices with accurate TONEMAP_CURVE telemetry.
+    let mut linear_rec2020 = Vec::with_capacity(px_count);
+    for px in rgba_slice.chunks_exact(4) {
+        let r = srgb_u8_to_lin(px[0]);
+        let g = srgb_u8_to_lin(px[1]);
+        let b = srgb_u8_to_lin(px[2]);
+        // Linear sRGB -> Linear Rec.2020 (D65)
+        let r2020 = (0.6274039 * r + 0.3292830 * g + 0.0433131 * b).max(0.0);
+        let g2020 = (0.0690973 * r + 0.9195404 * g + 0.0113623 * b).max(0.0);
+        let b2020 = (0.0163914 * r + 0.0880133 * g + 0.8955953 * b).max(0.0);
+        linear_rec2020.push([r2020, g2020, b2020]);
+    }
+
+    // Sub-preview input comes from an 8-bit SDR YUV frame whose ISP S-curve was removed
+    // (`[0.0, 1.0]` linear), whereas SpectralGpuEngine's AgX DRT expects scene-referred
+    // dynamic range (deep blacks < 0.002 and highlight headroom > 1.0). Restore natural
+    // black-to-white contrast on the sub-preview while preserving mid-gray (0.184) & hue.
+    if px_count >= 16 {
+        let stride = (px_count / 2048).max(1);
+        let mut lumas = Vec::with_capacity((px_count / stride) + 1);
+        for p in linear_rec2020.iter().step_by(stride) {
+            let y = 0.26270021 * p[0] + 0.67799807 * p[1] + 0.05930172 * p[2];
+            lumas.push(y);
+        }
+        lumas.sort_by(|a, b| a.total_cmp(b));
+        let p02 = lumas[lumas.len() / 50];
+        let black_floor = if p02 > 0.0025 {
+            ((p02 - 0.0015) * 0.65).clamp(0.0, 0.022)
+        } else {
+            0.0
+        };
+        let inv_span = 1.0 / (1.0 - black_floor).max(0.5);
+        for p in &mut linear_rec2020 {
+            let y = 0.26270021 * p[0] + 0.67799807 * p[1] + 0.05930172 * p[2];
+            if y > 1e-6 {
+                let y_sub = ((y - black_floor).max(0.0) * inv_span).max(1e-6);
+                let s = y_sub / 0.184;
+                let s_out = if s <= 1.0 {
+                    s.powf(1.22)
+                } else {
+                    s.powf(1.38)
+                };
+                let y_out = s_out * 0.184;
+                let scale = (y_out / y).clamp(0.0, 4.0);
+                p[0] *= scale;
+                p[1] *= scale;
+                p[2] *= scale;
+            }
+        }
+    }
+
+    let decoded = DecodedImage {
+        width: src_w,
+        height: src_h,
+        linear_rec2020,
+        is_raw: false,
+        camera_make: None,
+        camera_model: None,
+        distortion: None,
+        detected_color_space: None,
+    };
+
+    // Dedicated lightweight GPU engine for 2fps camera sub-preview so it NEVER contends
+    // with `session().lock()` held by background full-resolution exports.
+    static SUBPREVIEW_ENGINE: OnceLock<Mutex<Option<SpectralGpuEngine>>> = OnceLock::new();
+    let engine_mutex = SUBPREVIEW_ENGINE.get_or_init(|| Mutex::new(None));
+    let Ok(mut guard) = engine_mutex.lock() else {
+        return std::ptr::null_mut();
+    };
+    if guard.is_none() {
+        let Ok(eng) = SpectralGpuEngine::new() else {
+            return std::ptr::null_mut();
+        };
+        *guard = Some(eng);
+    }
+    let Some(engine) = guard.as_ref() else {
+        return std::ptr::null_mut();
+    };
+    // Use a monotonic unique image_id in high bit space so each sub-preview frame uploads fresh pixels
+    // without colliding with editor preview_gen_id.
+    static SUBPREVIEW_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let seq = SUBPREVIEW_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let sub_img_id = 0xD000_0000_0000_0000_u64 | (seq & 0x0FFF_FFFF_FFFF_FFFF);
+
+    let in_gain = compute_input_meter_gain(&decoded, &doc);
+    // Preempt any waiting background export tiles so live camera sub-preview always stays
+    // responsive while never overlapping two Vulkan compute submissions.
+    let _sub_gpu_slot = photon_core::acquire_subpreview_gpu_slot();
+    match engine.render_preview_cached(
+        &decoded,
+        sub_img_id,
+        &doc,
+        Some(in_gain),
+        None,
+        None,
+        Some(src_w.min(src_h)),
+    ) {
+        Ok(out) => {
+            if !out_w.is_null() {
+                unsafe { *out_w = out.width };
+            }
+            if !out_h.is_null() {
+                unsafe { *out_h = out.height };
+            }
+            vec_into_raw_bytes(out.rgba8, out_len)
+        }
+        Err(_) => std::ptr::null_mut(),
+    }
+}
+
+fn compute_center_trimmed_midtone_rgb(
+    pixels: &[[f32; 3]],
+    w: u32,
+    h: u32,
+) -> Option<([f32; 3], f32)> {
+    let wu = w as usize;
+    let hu = h as usize;
+    if wu == 0 || hu == 0 || pixels.len() < wu * hu {
+        return None;
+    }
+    let x0 = wu / 10;
+    let x1 = (wu - x0).max(x0 + 1).min(wu);
+    let y0 = hu / 10;
+    let y1 = (hu - y0).max(y0 + 1).min(hu);
+
+    let mut samples: Vec<(f32, [f32; 3])> = Vec::with_capacity((x1 - x0) * (y1 - y0));
+    for y in y0..y1 {
+        let row = y * wu;
+        for x in x0..x1 {
+            let p = pixels[row + x];
+            let lum = 0.26270021 * p[0] + 0.67799807 * p[1] + 0.05930172 * p[2];
+            if lum.is_finite() && lum > 1e-5 {
+                samples.push((lum, p));
+            }
+        }
+    }
+    if samples.len() < 16 {
+        return None;
+    }
+    samples.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let lo = (samples.len() as f32 * 0.15) as usize;
+    let hi = ((samples.len() as f32 * 0.85) as usize).max(lo + 1).min(samples.len());
+    let slice = &samples[lo..hi];
+    let n = slice.len() as f64;
+    let mut sr = 0.0_f64;
+    let mut sg = 0.0_f64;
+    let mut sb = 0.0_f64;
+    let mut sy = 0.0_f64;
+    for (lum, p) in slice {
+        sr += p[0] as f64;
+        sg += p[1] as f64;
+        sb += p[2] as f64;
+        sy += *lum as f64;
+    }
+    Some((
+        [(sr / n) as f32, (sg / n) as f32, (sb / n) as f32],
+        (sy / n) as f32,
+    ))
+}
+
+/// Closed-loop Preview-to-RAW white balance & midtone exposure calibration.
+/// Compares the freshly captured RAW/JPG proxy against the exact live Camera2 preview RGBA frame
+/// captured at shutter press and returns Restore-stage `(exposure_ev, temperature, tint)` so the
+/// imported/exported photo matches the live preview without highlight/lamp over-push.
+///
+/// # Safety
+/// `raw_path_utf8`, `preview_rgba_ptr`, and `doc_json_utf8` must be valid pointers.
+#[no_mangle]
+pub unsafe extern "C" fn photon_match_raw_to_preview(
+    raw_path_utf8: *const c_char,
+    preview_rgba_ptr: *const u8,
+    prev_w: u32,
+    prev_h: u32,
+    doc_json_utf8: *const c_char,
+) -> *mut c_char {
+    if raw_path_utf8.is_null()
+        || preview_rgba_ptr.is_null()
+        || prev_w == 0
+        || prev_h == 0
+        || prev_w > 1024
+        || prev_h > 1024
+    {
+        return into_raw_c_string(r#"{"ok":false,"error":"invalid arguments"}"#.to_string());
+    }
+    let Some(raw_path) = (unsafe { from_c_str(raw_path_utf8) }) else {
+        return into_raw_c_string(r#"{"ok":false,"error":"invalid path"}"#.to_string());
+    };
+    let doc: EditDocument = unsafe { from_c_str(doc_json_utf8) }
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default();
+
+    let px_count = (prev_w as usize) * (prev_h as usize);
+    let rgba_slice = unsafe { std::slice::from_raw_parts(preview_rgba_ptr, px_count * 4) };
+    #[inline]
+    fn srgb_u8_to_lin(v: u8) -> f32 {
+        let s = (v as f32) / 255.0;
+        if s <= 0.04045 {
+            s / 12.92
+        } else {
+            ((s + 0.055) / 1.055).powf(2.4)
+        }
+    }
+    let mut prev_lin = Vec::with_capacity(px_count);
+    for px in rgba_slice.chunks_exact(4) {
+        let r = srgb_u8_to_lin(px[0]);
+        let g = srgb_u8_to_lin(px[1]);
+        let b = srgb_u8_to_lin(px[2]);
+        let r2020 = (0.6274039 * r + 0.3292830 * g + 0.0433131 * b).max(0.0);
+        let g2020 = (0.0690973 * r + 0.9195404 * g + 0.0113623 * b).max(0.0);
+        let b2020 = (0.0163914 * r + 0.0880133 * g + 0.8955953 * b).max(0.0);
+        prev_lin.push([r2020, g2020, b2020]);
+    }
+    let Some((_prev_rgb, prev_mid_y)) = compute_center_trimmed_midtone_rgb(&prev_lin, prev_w, prev_h)
+    else {
+        return into_raw_c_string(r#"{"ok":false,"error":"empty preview"}"#.to_string());
+    };
+
+    let raw_decoded = match photon_core::run_throttled_if_enabled(|| {
+        decode_image_file_with_binning(Path::new(&raw_path), Some(240), 1)
+    }) {
+        Ok(d) => d,
+        Err(e) => {
+            return into_raw_c_string(format!(
+                r#"{{"ok":false,"error":{}}}"#,
+                serde_json::json!(e.to_string())
+            ))
+        }
+    };
+    let Some((_raw_rgb, raw_mid_y)) =
+        compute_center_trimmed_midtone_rgb(&raw_decoded.linear_rec2020, raw_decoded.width, raw_decoded.height)
+    else {
+        return into_raw_c_string(r#"{"ok":false,"error":"empty raw"}"#.to_string());
+    };
+
+    // Match midtone exposure + Highlights/Shadows tonal parity in Restore stage;
+    // never override Restore WB (temperature/tint stay 0.0), because RAW WB parity is
+    // calibrated directly in the DNG's AsShotNeutral header at capture.
+    let mut base_doc = doc.clone();
+    base_doc.input.temperature = 0.0;
+    base_doc.input.tint = 0.0;
+    base_doc.input.exposure_ev = 0.0;
+    let in_gain = compute_input_meter_gain(&raw_decoded, &base_doc);
+
+    let metered_raw_mid_y = (raw_mid_y.max(0.0) * in_gain).max(1e-5);
+    let exposure_ev = (prev_mid_y / metered_raw_mid_y).log2().clamp(-2.5, 2.5);
+
+    // Compute center-70% P10 / P50 / P90 luminance percentiles to align shadow/highlight
+    // contrast (e.g. hazy telephoto shadows or clipped highlights) via Restore Highlights/Shadows.
+    fn center_luma_percentiles(pixels: &[[f32; 3]], w: u32, h: u32, mul: f32) -> Option<(f32, f32, f32)> {
+        let wu = w as usize;
+        let hu = h as usize;
+        if wu < 4 || hu < 4 || pixels.len() < wu * hu {
+            return None;
+        }
+        let x0 = wu * 15 / 100;
+        let x1 = wu * 85 / 100;
+        let y0 = hu * 15 / 100;
+        let y1 = hu * 85 / 100;
+        let step_y = ((y1 - y0) / 48).max(1);
+        let step_x = ((x1 - x0) / 48).max(1);
+        let mut ys = Vec::with_capacity(2400);
+        let mut y = y0;
+        while y < y1 {
+            let row = y * wu;
+            let mut x = x0;
+            while x < x1 {
+                let p = pixels[row + x];
+                let lum = ((0.2627 * p[0] + 0.6780 * p[1] + 0.0593 * p[2]) * mul).clamp(1e-5, 4.0);
+                ys.push(lum);
+                x += step_x;
+            }
+            y += step_y;
+        }
+        if ys.len() < 16 {
+            return None;
+        }
+        ys.sort_by(|a, b| a.total_cmp(b));
+        let n = ys.len();
+        Some((ys[n / 10], ys[n / 2], ys[(n * 9) / 10]))
+    }
+
+    let raw_total_mul = in_gain * exposure_ev.exp2();
+    let (highlights, shadows) = match (
+        center_luma_percentiles(&prev_lin, prev_w, prev_h, 1.0),
+        center_luma_percentiles(&raw_decoded.linear_rec2020, raw_decoded.width, raw_decoded.height, raw_total_mul),
+    ) {
+        (Some((prev_p10, prev_p50, prev_p90)), Some((raw_p10, raw_p50, raw_p90))) => {
+            let mid_shift_ev = (prev_p50 / raw_p50.max(1e-5)).log2();
+            let raw_p10_ev = (raw_p10 / 0.184).log2() + mid_shift_ev;
+            let prev_p10_ev = (prev_p10 / 0.184).log2();
+            let raw_p90_ev = (raw_p90 / 0.184).log2() + mid_shift_ev;
+            let prev_p90_ev = (prev_p90 / 0.184).log2();
+
+            // Solve input_adjust.wgsl soft-knee shadow offset:
+            // delta_sh = sh * sh_coef * q_s, q_s = p_s^2 / (p_s + 0.30), p_s = max(-l + 0.25, 0)
+            let delta_sh_ev = prev_p10_ev - raw_p10_ev;
+            let sh_solve = if delta_sh_ev.abs() > 0.08 {
+                let p_s = (-raw_p10_ev + 0.25).max(0.0);
+                let q_s = (p_s * p_s) / (p_s + 0.30);
+                if q_s > 0.08 {
+                    let coef = if delta_sh_ev >= 0.0 { 0.94 } else { 1.00 };
+                    ((delta_sh_ev / (coef * q_s)) * 0.72).clamp(-0.65, 0.50)
+                } else {
+                    0.0
+                }
+            } else {
+                0.0
+            };
+
+            // Solve input_adjust.wgsl soft-knee highlight offset:
+            // delta_hi = -hi * hi_coef * q_h, q_h = p_h^2 / (p_h + 0.30), p_h = max(l + 0.25, 0)
+            let delta_hi_ev = prev_p90_ev - raw_p90_ev;
+            let hi_solve = if delta_hi_ev.abs() > 0.08 {
+                let p_h = (raw_p90_ev + 0.25).max(0.0);
+                let q_h = (p_h * p_h) / (p_h + 0.30);
+                if q_h > 0.08 {
+                    let coef = if delta_hi_ev <= 0.0 { 0.94 } else { 0.90 };
+                    ((-delta_hi_ev / (coef * q_h)) * 0.70).clamp(-0.45, 0.65)
+                } else {
+                    0.0
+                }
+            } else {
+                0.0
+            };
+            (hi_solve, sh_solve)
+        }
+        _ => (0.0_f32, 0.0_f32),
+    };
+
+    into_raw_c_string(format!(
+        r#"{{"ok":true,"exposure_ev":{:.4},"highlights":{:.4},"shadows":{:.4},"temperature":0.0,"tint":0.0}}"#,
+        exposure_ev, highlights, shadows
+    ))
+}
+
+
+/// Aligns and merges 1..=4 RAW DNG frames into a single denoised HDR DNG at `out_dng_path_utf8`.
+/// `frame_paths_json_utf8` is a JSON array of file paths (index 0 = reference 0-EV ZSL frame).
+/// Returns a JSON string matching `HdrMergeReport` (caller must free with `photon_free_string`).
+#[no_mangle]
+pub extern "C" fn photon_merge_hdr_dng_burst(
+    frame_paths_json_utf8: *const c_char,
+    out_dng_path_utf8: *const c_char,
+    max_extend_stops: f32,
+) -> *mut c_char {
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        photon_merge_hdr_dng_burst_inner(frame_paths_json_utf8, out_dng_path_utf8, max_extend_stops)
+    }));
+    match result {
+        Ok(ptr) => ptr,
+        Err(payload) => into_raw_c_string(format!(
+            r#"{{"ok":false,"input_frames":0,"merged_frames":0,"dropped_frames":0,"headroom_stops":0.0,"error":{}}}"#,
+            serde_json::json!(format!("hdr merge panic: {}", panic_payload_message(payload)))
+        )),
+    }
+}
+
+fn photon_merge_hdr_dng_burst_inner(
+    frame_paths_json_utf8: *const c_char,
+    out_dng_path_utf8: *const c_char,
+    max_extend_stops: f32,
+) -> *mut c_char {
+    let (Some(paths_json), Some(out_path_s)) = (
+        unsafe { from_c_str(frame_paths_json_utf8) },
+        unsafe { from_c_str(out_dng_path_utf8) },
+    ) else {
+        return into_raw_c_string(
+            r#"{"ok":false,"input_frames":0,"merged_frames":0,"dropped_frames":0,"headroom_stops":0.0,"error":"invalid utf8 argument"}"#.to_string(),
+        );
+    };
+
+    #[derive(serde::Deserialize)]
+    struct HdrBurstPayload {
+        paths: Vec<String>,
+        #[serde(default)]
+        exposure_products: Option<Vec<f32>>,
+    }
+    let (path_strings, exp_products) = if let Ok(v) = serde_json::from_str::<Vec<String>>(&paths_json) {
+        (v, None)
+    } else if let Ok(p) = serde_json::from_str::<HdrBurstPayload>(&paths_json) {
+        (p.paths, p.exposure_products)
+    } else {
+        return into_raw_c_string(
+            r#"{"ok":false,"input_frames":0,"merged_frames":0,"dropped_frames":0,"headroom_stops":0.0,"error":"invalid frame_paths json"}"#.to_string(),
+        );
+    };
+
+    let paths: Vec<&Path> = path_strings.iter().map(|s| Path::new(s.as_str())).collect();
+    let report = photon_core::run_throttled_if_enabled(|| {
+        photon_core::hdr_merge::merge_raw_dng_burst_with_exposures(
+            &paths,
+            exp_products.as_deref(),
+            Path::new(&out_path_s),
+            max_extend_stops,
+        )
+    });
+    let json = serde_json::to_string(&report).unwrap_or_else(|_| {
+        r#"{"ok":false,"input_frames":0,"merged_frames":0,"dropped_frames":0,"headroom_stops":0.0,"error":"serialization error"}"#.to_string()
+    });
+    into_raw_c_string(json)
 }
 
 #[cfg(test)]
@@ -1742,5 +2569,96 @@ mod tests {
             }
             photon_core::export::save_rgba8_png(&out_png, grid_w, grid_h, &canvas).unwrap();
         }
+    }
+
+    #[test]
+    fn round36_camera_subpreview_renders_in_memory_rgba_with_preset() {
+        let w = 32_u32;
+        let h = 24_u32;
+        let mut rgba = vec![0_u8; (w * h * 4) as usize];
+        for px in rgba.chunks_exact_mut(4) {
+            px[0] = 160;
+            px[1] = 128;
+            px[2] = 96;
+            px[3] = 255;
+        }
+        let doc = EditDocument::default();
+        let doc_json = CString::new(serde_json::to_string(&doc).unwrap()).unwrap();
+        let mut ow = 0_u32;
+        let mut oh = 0_u32;
+        let mut olen = 0_usize;
+        let ptr = photon_render_camera_subpreview_rgba(
+            rgba.as_ptr(),
+            w,
+            h,
+            doc_json.as_ptr(),
+            &mut ow,
+            &mut oh,
+            &mut olen,
+        );
+        assert!(!ptr.is_null(), "subpreview render returned null");
+        assert_eq!(ow, w);
+        assert_eq!(oh, h);
+        assert_eq!(olen, (w * h * 4) as usize);
+        let out_bytes = unsafe { std::slice::from_raw_parts(ptr, olen) };
+        assert!(out_bytes.iter().any(|&b| b > 20), "rendered pixels should not be all black");
+        unsafe { photon_free_bytes(ptr, olen); }
+    }
+
+    #[test]
+    fn round36_fix7_match_raw_to_preview_aligns_exposure_without_wb_override() {
+        let tmp = std::env::temp_dir().join("photon_r36_fix6_match_test.png");
+        // Synthetic "captured" image: cooler/bluer & darker than preview, plus a tiny bright lamp
+        let w = 48_u32;
+        let h = 48_u32;
+        let mut raw_rgba = vec![0_u8; (w * h * 4) as usize];
+        for y in 0..h {
+            for x in 0..w {
+                let idx = ((y * w + x) * 4) as usize;
+                if y < 6 && x < 12 {
+                    // Bright lamp corner
+                    raw_rgba[idx] = 255;
+                    raw_rgba[idx + 1] = 255;
+                    raw_rgba[idx + 2] = 255;
+                } else {
+                    // Cool dim midtone
+                    raw_rgba[idx] = 75;
+                    raw_rgba[idx + 1] = 95;
+                    raw_rgba[idx + 2] = 125;
+                }
+                raw_rgba[idx + 3] = 255;
+            }
+        }
+        photon_core::export::save_rgba8_png(&tmp, w, h, &raw_rgba).unwrap();
+
+        // Synthetic live preview: warmer & brighter neutral midtone
+        let mut prev_rgba = vec![0_u8; (w * h * 4) as usize];
+        for px in prev_rgba.chunks_exact_mut(4) {
+            px[0] = 155;
+            px[1] = 140;
+            px[2] = 115;
+            px[3] = 255;
+        }
+        let c_path = CString::new(tmp.to_str().unwrap()).unwrap();
+        let doc_json = CString::new(serde_json::to_string(&EditDocument::default()).unwrap()).unwrap();
+        let out_ptr = unsafe {
+            photon_match_raw_to_preview(c_path.as_ptr(), prev_rgba.as_ptr(), w, h, doc_json.as_ptr())
+        };
+        let out_str = unsafe { CStr::from_ptr(out_ptr).to_str().unwrap().to_owned() };
+        unsafe { photon_free_string(out_ptr) };
+        let _ = std::fs::remove_file(&tmp);
+
+        let v: serde_json::Value = serde_json::from_str(&out_str).unwrap();
+        assert_eq!(v["ok"], true, "match_raw_to_preview failed: {out_str}");
+        let temp = v["temperature"].as_f64().unwrap();
+        let tint = v["tint"].as_f64().unwrap();
+        let ev = v["exposure_ev"].as_f64().unwrap();
+        assert_eq!(temp, 0.0, "Import must never override temperature (WB is calibrated in DNG AsShotNeutral)");
+        assert_eq!(tint, 0.0, "Import must never override tint (WB is calibrated in DNG AsShotNeutral)");
+        assert!(ev > 0.1 && ev <= 2.5, "Darker RAW with bright lamp must produce positive midtone EV boost, got {ev}");
+        let hi = v["highlights"].as_f64().unwrap();
+        let sh = v["shadows"].as_f64().unwrap();
+        assert!((-0.45..=0.65).contains(&hi), "highlights={hi} out of safe range");
+        assert!((-0.65..=0.50).contains(&sh), "shadows={sh} out of safe range");
     }
 }

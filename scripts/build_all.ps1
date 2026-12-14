@@ -40,7 +40,33 @@ if (-not $env:ANDROID_NDK_HOME) {
     }
 }
 
-# Ensure Visual Studio MSVC environment is loaded for Windows Rust & CMake builds
+function Assert-LastExit($StepName) {
+    if ($LASTEXITCODE -ne 0) {
+        throw "Step failed ($LASTEXITCODE): $StepName"
+    }
+}
+
+# Snapshot clean process environment before loading MSVC so Flutter Windows CMake/MSBuild
+# is never polluted by vcvars64.bat locale/PATH variables (prevents flutter_assemble UTF-8/GBK crash).
+$CleanEnv = @{}
+foreach ($entry in [Environment]::GetEnvironmentVariables("Process").GetEnumerator()) {
+    $CleanEnv[$entry.Key] = $entry.Value
+}
+
+function Restore-CleanEnv {
+    $currentKeys = @([Environment]::GetEnvironmentVariables("Process").Keys)
+    foreach ($k in $currentKeys) {
+        if (-not $CleanEnv.ContainsKey($k)) {
+            [Environment]::SetEnvironmentVariable($k, $null, "Process")
+        }
+    }
+    foreach ($kv in $CleanEnv.GetEnumerator()) {
+        [Environment]::SetEnvironmentVariable($kv.Key, $kv.Value, "Process")
+    }
+}
+
+# Ensure Visual Studio MSVC environment is loaded ONLY for Rust builds (steps 1-3)
+$LoadedMsvcEnv = $false
 if (-not (Get-Command link.exe -ErrorAction SilentlyContinue)) {
     $vcvars = $null
     $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
@@ -58,44 +84,58 @@ if (-not (Get-Command link.exe -ErrorAction SilentlyContinue)) {
             -ErrorAction SilentlyContinue | Sort-Object FullName -Descending | Select-Object -First 1 -ExpandProperty FullName
     }
     if ($vcvars -and (Test-Path $vcvars)) {
-        Write-Host "[Env] Loading MSVC x64 environment from $vcvars"
-        $envDump = cmd /c "`"$vcvars`" >nul && set"
+        $vcDir = Split-Path (Split-Path (Split-Path $vcvars -Parent) -Parent) -Parent
+        $msvcRoot = Join-Path $vcDir "VC\Tools\MSVC"
+        $vcvarsArgs = ""
+        if (Test-Path $msvcRoot) {
+            $latestMsvc = Get-ChildItem -Path $msvcRoot -Directory -ErrorAction SilentlyContinue |
+                Where-Object { Test-Path (Join-Path $_.FullName "bin\Hostx64\x64\link.exe") } |
+                Sort-Object Name -Descending | Select-Object -First 1
+            if ($latestMsvc) {
+                $vcvarsArgs = " -vcvars_ver=$($latestMsvc.Name)"
+            }
+        }
+        Write-Host "[Env] Loading MSVC x64 environment from $vcvars$vcvarsArgs"
+        $envDump = cmd /c "`"$vcvars`"$vcvarsArgs >nul && set"
         foreach ($line in $envDump) {
             if ($line -match '^([^=]+)=(.*)$') {
                 [Environment]::SetEnvironmentVariable($matches[1], $matches[2], "Process")
             }
         }
+        $LoadedMsvcEnv = $true
     }
 }
 
-function Assert-LastExit($StepName) {
-    if ($LASTEXITCODE -ne 0) {
-        throw "Step failed ($LASTEXITCODE): $StepName"
-    }
-}
-
-if (-not $SkipTests) {
-    Invoke-TimedStep "[1/7] Running Rust workspace unit tests" {
-        cargo test --manifest-path (Join-Path $Root "rust\Cargo.toml")
-        Assert-LastExit "cargo test"
-    }
-}
-
-$JniLibsDir = Join-Path $Root "app\android\app\src\main\jniLibs"
-Push-Location (Join-Path $Root "rust")
 try {
-    Invoke-TimedStep "[2/7] Building Rust photon_ffi for Android (arm64-v8a)" {
-        cargo ndk -t arm64-v8a -o $JniLibsDir build --release -p photon_ffi
-        Assert-LastExit "cargo ndk"
+    if (-not $SkipTests) {
+        Invoke-TimedStep "[1/7] Running Rust workspace unit tests" {
+            cargo test --manifest-path (Join-Path $Root "rust\Cargo.toml")
+            Assert-LastExit "cargo test"
+        }
     }
 
-    Invoke-TimedStep "[3/7] Building Rust photon_ffi for Windows (x64 Release)" {
-        cargo build --release -p photon_ffi
-        Assert-LastExit "cargo build windows release"
+    $JniLibsDir = Join-Path $Root "app\android\app\src\main\jniLibs"
+    Push-Location (Join-Path $Root "rust")
+    try {
+        Invoke-TimedStep "[2/7] Building Rust photon_ffi for Android (arm64-v8a)" {
+            cargo ndk -t arm64-v8a -o $JniLibsDir build --release -p photon_ffi
+            Assert-LastExit "cargo ndk"
+        }
+
+        Invoke-TimedStep "[3/7] Building Rust photon_ffi for Windows (x64 Release)" {
+            cargo build --release -p photon_ffi
+            Assert-LastExit "cargo build windows release"
+        }
+    }
+    finally {
+        Pop-Location
     }
 }
 finally {
-    Pop-Location
+    if ($LoadedMsvcEnv) {
+        Write-Host "[Env] Restoring clean process environment for Flutter builds"
+        Restore-CleanEnv
+    }
 }
 
 Push-Location (Join-Path $Root "app")

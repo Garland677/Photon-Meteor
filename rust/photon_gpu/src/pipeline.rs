@@ -1,15 +1,22 @@
+use std::collections::HashMap;
 use std::borrow::Cow;
 use std::sync::Mutex;
 
 use bytemuck::{Pod, Zeroable};
-use photon_core::curve::{bake_curve_lut, ExtrapolationMode};
+use photon_core::curve::{bake_circular_hue_curve_lut, bake_curve_lut, ExtrapolationMode};
 use photon_core::decode::DecodedImage;
+use photon_core::activation::{
+    compute_freq_spectrum_map, compute_texture_activation_from_freq,
+    compute_texture_activation_maps, evaluate_single_wavelength_probe, FreqSpectrumMap,
+    TextureActivationMaps,
+};
 use photon_core::schema::{
-    AutoExposureMode, EditDocument, InputMeteringMode, LayerKind, OutputColorSpace,
+    resolve_chromogenic_vdir_unit_weights, AutoExposureMode, EditDocument, InputMeteringMode,
+    LayerKind, OutputColorSpace,
 };
 use photon_core::spectral::{
     bake_layer_hue_rec2020_lut, band_visual_visibility, band_wavelength, compute_wb_rec2020_matrix,
-    evaluate_sources_response, evaluate_stray_light_weights, hybrid_spectral_basis,
+    evaluate_sources_base_response, evaluate_sources_response, evaluate_stray_light_weights, hybrid_spectral_basis,
     spectral_basis, HUE_SPEC_LUT_SIZE, NUM_BANDS,
 };
 use rayon::prelude::*;
@@ -34,6 +41,8 @@ pub enum GpuError {
     DeviceInit(String),
     #[error("GPU buffer readback failed")]
     ReadbackFailed,
+    #[error("GPU device error: {0}")]
+    DeviceError(String),
 }
 
 #[derive(Debug, Clone)]
@@ -145,13 +154,125 @@ struct PreviewWorkspaceCache {
     luma_partial_buf: wgpu::Buffer,
     luma_rb_buf: wgpu::Buffer,
 
-    hue_lut_cache: Vec<(u32, wgpu::Buffer)>,
+    hue_lut_cache: HashMap<u16, (u64, wgpu::Buffer)>,
+    hue_lut_clock: u64,
 
     last_roi_key: u64,
     last_roi_img: Option<DecodedImage>,
 
     last_scaled_key: u64,
     last_scaled_img: Option<DecodedImage>,
+
+
+    last_act_maps: Option<std::sync::Arc<CachedActivationMaps>>,
+}
+
+struct CachedActivationLayerState {
+    /// L1 key: input + upstream optical layers + this layer's wavelength sources.
+    b_key: u64,
+    single_wl_b: Vec<f32>,
+    /// L2 key: `b_key` (6-band edge-aware frequency spectrum depends only on `single_wl_b`).
+    freq_key: u64,
+    freq_map: FreqSpectrumMap,
+    /// L3 key: `freq_key` + `texture_activation_enabled` + `texture_activation_curve`.
+    self_key: u64,
+    tex_maps: TextureActivationMaps,
+}
+
+struct CachedActivationMaps {
+    key: u64,
+    act_w: u32,
+    act_h: u32,
+    /// Per-layer 3-level incremental CPU cache (L1 single_wl_b, L2 freq_map, L3 tex_maps).
+    layers: Vec<CachedActivationLayerState>,
+    /// Per visible chromogenic layer, optional GPU-resident texture self-inhibitor map (`y < 1`).
+    tex_self_gpu_bufs: Vec<Option<wgpu::Buffer>>,
+    /// Per visible chromogenic layer, optional GPU-resident texture inter-inhibitor map (`y > 1`).
+    tex_inter_gpu_bufs: Vec<Option<wgpu::Buffer>>,
+}
+
+/// Computes a stable FNV-1a cache key for global quarter-resolution activation maps.
+/// Intentionally excludes ROI rect, zoom level, viewport size, Print params, Curve A/B, and DIR inhibition
+/// so zooming/panning/grading print parameters hits the cache with zero recomputation.
+fn compute_activation_cache_key(
+    ref_id: u64,
+    ref_w: u32,
+    ref_h: u32,
+    doc: &EditDocument,
+    input_meter_gain: f32,
+) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325_u64;
+    #[inline]
+    fn mix(h: &mut u64, v: u64) {
+        *h ^= v;
+        *h = h.wrapping_mul(0x100000001b3);
+    }
+    #[inline]
+    fn mix_f32(h: &mut u64, v: f32) {
+        mix(h, v.to_bits() as u64);
+    }
+
+    mix(&mut h, ref_id);
+    mix(&mut h, ref_w as u64);
+    mix(&mut h, ref_h as u64);
+    mix_f32(&mut h, input_meter_gain);
+    mix_f32(&mut h, doc.input.exposure_ev);
+    mix_f32(&mut h, doc.input.temperature);
+    mix_f32(&mut h, doc.input.tint);
+    mix_f32(&mut h, doc.input.highlights);
+    mix_f32(&mut h, doc.input.shadows);
+    mix(&mut h, doc.input.luma_curve.points.len() as u64);
+    for pt in &doc.input.luma_curve.points {
+        mix_f32(&mut h, pt.x);
+        mix_f32(&mut h, pt.y);
+    }
+
+    for layer in &doc.layers {
+        if !layer.visible {
+            continue;
+        }
+        match &layer.kind {
+            LayerKind::Filter(fl) => {
+                mix(&mut h, 1);
+                mix_f32(&mut h, fl.scattering);
+                mix_f32(&mut h, fl.reflection);
+                mix(&mut h, fl.filter_curve.points.len() as u64);
+                for pt in &fl.filter_curve.points {
+                    mix_f32(&mut h, pt.x);
+                    mix_f32(&mut h, pt.y);
+                }
+            }
+            LayerKind::Chromogenic(ch) => {
+                mix(&mut h, 2);
+                mix(&mut h, ch.sources.len() as u64);
+                for s in &ch.sources {
+                    mix_f32(&mut h, s.wavelength_nm);
+                    mix_f32(&mut h, s.effective_left_half_nm());
+                    mix_f32(&mut h, s.effective_right_half_nm());
+                    mix_f32(&mut h, s.softness);
+                    if let Some(sc) = &s.sensitivity_curve {
+                        mix(&mut h, sc.points.len() as u64);
+                        for pt in &sc.points {
+                            mix_f32(&mut h, pt.x);
+                            mix_f32(&mut h, pt.y);
+                        }
+                    } else {
+                        mix(&mut h, 0);
+                    }
+                }
+                mix_f32(&mut h, ch.absorption);
+                mix_f32(&mut h, ch.stray_light_tolerance);
+                mix_f32(&mut h, ch.stray_light_permeability);
+                mix(&mut h, if ch.texture_activation_enabled { 1 } else { 0 });
+                mix(&mut h, ch.texture_activation_curve.points.len() as u64);
+                for pt in &ch.texture_activation_curve.points {
+                    mix_f32(&mut h, pt.x);
+                    mix_f32(&mut h, pt.y);
+                }
+            }
+        }
+    }
+    h
 }
 
 impl PreviewWorkspaceCache {
@@ -205,11 +326,13 @@ impl PreviewWorkspaceCache {
             dummy_curve_buf,
             luma_partial_buf,
             luma_rb_buf,
-            hue_lut_cache: Vec::new(),
+            hue_lut_cache: HashMap::new(),
+            hue_lut_clock: 0,
             last_roi_key: 0,
             last_roi_img: None,
             last_scaled_key: 0,
             last_scaled_img: None,
+            last_act_maps: None,
         }
     }
 
@@ -310,10 +433,16 @@ impl PreviewWorkspaceCache {
         }
     }
 
-    fn get_or_bake_hue_lut(&mut self, device: &wgpu::Device, output_softness: f32) -> usize {
-        let key = output_softness.clamp(0.0, 1.0).to_bits();
-        if let Some(pos) = self.hue_lut_cache.iter().position(|(k, _)| *k == key) {
-            return pos;
+    fn begin_hue_lut_frame(&mut self) -> u64 {
+        self.hue_lut_clock = self.hue_lut_clock.saturating_add(1);
+        self.hue_lut_clock
+    }
+
+    fn get_or_bake_hue_lut(&mut self, device: &wgpu::Device, output_softness: f32, frame_ts: u64) -> u16 {
+        let key = (output_softness.clamp(0.0, 1.0) * 2000.0).round() as u16;
+        if let Some(entry) = self.hue_lut_cache.get_mut(&key) {
+            entry.0 = frame_ts;
+            return key;
         }
         let baked = bake_layer_hue_rec2020_lut(output_softness);
         let buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -321,11 +450,19 @@ impl PreviewWorkspaceCache {
             contents: bytemuck::cast_slice(&baked),
             usage: wgpu::BufferUsages::STORAGE,
         });
-        if self.hue_lut_cache.len() >= 32 {
-            self.hue_lut_cache.remove(0);
+        // Evict only stale entries from earlier frames (never evict a key needed by the current frame).
+        if self.hue_lut_cache.len() >= 64 {
+            if let Some((&evict_key, _)) = self
+                .hue_lut_cache
+                .iter()
+                .filter(|(_, (ts, _))| *ts < frame_ts)
+                .min_by_key(|(_, (ts, _))| *ts)
+            {
+                self.hue_lut_cache.remove(&evict_key);
+            }
         }
-        self.hue_lut_cache.push((key, buf));
-        self.hue_lut_cache.len() - 1
+        self.hue_lut_cache.insert(key, (frame_ts, buf));
+        key
     }
 }
 
@@ -355,6 +492,9 @@ pub struct SpectralGpuEngine {
     bgl_chromo_absorb: wgpu::BindGroupLayout,
     pipe_chromo_stray_energy: wgpu::ComputePipeline,
     pipe_chromo_stray_purity: wgpu::ComputePipeline,
+    pipe_chromo_single_wl_b: wgpu::ComputePipeline,
+    pipe_chromo_mul_factor: wgpu::ComputePipeline,
+    pipe_act_upsample_bilinear: wgpu::ComputePipeline,
     pipe_chromo_absorb: wgpu::ComputePipeline,
     pipe_beam_to_rec2020: wgpu::ComputePipeline,
     pipe_filter_absorb: wgpu::ComputePipeline,
@@ -372,6 +512,7 @@ pub struct SpectralGpuEngine {
     pipe_scalar_blur_h: wgpu::ComputePipeline,
     pipe_scalar_blur_v: wgpu::ComputePipeline,
     pipe_accum_competitive: wgpu::ComputePipeline,
+    pipe_accum_texture_inhib: wgpu::ComputePipeline,
     pipe_chromo_emit: wgpu::ComputePipeline,
 
     // Ideal sensor
@@ -412,11 +553,16 @@ impl SpectralGpuEngine {
                 label: Some("photon_spectral_device"),
                 required_features: wgpu::Features::empty(),
                 required_limits,
-                memory_hints: wgpu::MemoryHints::Performance,
+                memory_hints: wgpu::MemoryHints::MemoryUsage,
             },
             None,
         ))
         .map_err(|e| GpuError::DeviceInit(e.to_string()))?;
+
+        // Prevent uncaptured Vulkan OOM / DeviceLost errors from panicking across the FFI boundary.
+        device.on_uncaptured_error(Box::new(|err| {
+            eprintln!("[photon_gpu] uncaptured wgpu error: {err}");
+        }));
 
         // Upload static global spectral tables once.
         let hb = hybrid_spectral_basis();
@@ -550,6 +696,27 @@ impl SpectralGpuEngine {
             &mod_layer,
             "chromogenic_stray_purity",
         );
+        let pipe_chromo_single_wl_b = make_pipe(
+            &device,
+            "chromogenic_single_wl_b",
+            &bgl_layer_op,
+            &mod_layer,
+            "chromogenic_single_wl_b",
+        );
+        let pipe_chromo_mul_factor = make_pipe(
+            &device,
+            "chromogenic_mul_factor",
+            &bgl_layer_op,
+            &mod_layer,
+            "chromogenic_mul_factor",
+        );
+        let pipe_act_upsample_bilinear = make_pipe(
+            &device,
+            "act_upsample_bilinear",
+            &bgl_layer_op,
+            &mod_layer,
+            "act_upsample_bilinear",
+        );
         let pipe_chromo_absorb = make_pipe(
             &device,
             "chromogenic_absorb",
@@ -664,6 +831,13 @@ impl SpectralGpuEngine {
             &mod_dir,
             "accumulate_competitive",
         );
+        let pipe_accum_texture_inhib = make_pipe(
+            &device,
+            "accumulate_texture_inhib",
+            &bgl_dir,
+            &mod_dir,
+            "accumulate_texture_inhib",
+        );
         let pipe_chromo_emit = make_pipe(
             &device,
             "chromogenic_emit_accumulate",
@@ -708,6 +882,9 @@ impl SpectralGpuEngine {
             bgl_chromo_absorb,
             pipe_chromo_stray_energy,
             pipe_chromo_stray_purity,
+            pipe_chromo_single_wl_b,
+            pipe_chromo_mul_factor,
+            pipe_act_upsample_bilinear,
             pipe_chromo_absorb,
             pipe_beam_to_rec2020,
             pipe_filter_absorb,
@@ -723,6 +900,7 @@ impl SpectralGpuEngine {
             pipe_scalar_blur_h,
             pipe_scalar_blur_v,
             pipe_accum_competitive,
+            pipe_accum_texture_inhib,
             pipe_chromo_emit,
             bgl_sensor,
             pipe_sensor,
@@ -818,7 +996,12 @@ impl SpectralGpuEngine {
             .count();
         let input_meter_gain = compute_input_meter_gain(img, doc);
 
-        if total_px <= SINGLE_PASS_MAX_PIXELS && visible_chromo_count <= 6 {
+        if !photon_core::is_background_throttled()
+            && total_px <= SINGLE_PASS_MAX_PIXELS
+            && visible_chromo_count <= 6
+        {
+            let _gpu_slot = photon_core::acquire_export_gpu_slot();
+            let act_maps: Option<std::sync::Arc<CachedActivationMaps>> = None;
             self.render_emitted_region(
                 &img.linear_rec2020,
                 img.width,
@@ -827,9 +1010,21 @@ impl SpectralGpuEngine {
                 img.width,
                 img.height,
                 input_meter_gain,
+                act_maps.as_deref().map(|m| (m, [0.0, 0.0, 1.0, 1.0])),
             )
         } else {
-            self.render_emitted_tiled(img, doc, tile_size, dynamic_halo, input_meter_gain)
+            let throttled_tile_size = if photon_core::is_background_throttled() {
+                tile_size.min(512)
+            } else {
+                tile_size
+            };
+            self.render_emitted_tiled(
+                img,
+                doc,
+                throttled_tile_size,
+                dynamic_halo,
+                input_meter_gain,
+            )
         }
     }
 
@@ -841,7 +1036,24 @@ impl SpectralGpuEngine {
         emitted_full: &[[f32; 4]],
         request_high_bit: bool,
     ) -> Result<RenderOutput, GpuError> {
-        self.finalize_ideal_sensor(img, doc, emitted_full, request_high_bit)
+        self.finalize_ideal_sensor_selective(
+            img,
+            doc,
+            emitted_full,
+            request_high_bit,
+            request_high_bit,
+        )
+    }
+
+    pub fn finalize_ideal_sensor_selective(
+        &self,
+        img: &DecodedImage,
+        doc: &EditDocument,
+        emitted_full: &[[f32; 4]],
+        need_rgba16: bool,
+        need_hdr_linear: bool,
+    ) -> Result<RenderOutput, GpuError> {
+        self.finalize_ideal_sensor_inner(img, doc, emitted_full, need_rgba16, need_hdr_linear)
     }
 
     /// Publicly testable entry point allowing forced tiled execution to verify tile consistency.
@@ -867,6 +1079,7 @@ impl SpectralGpuEngine {
 
         let input_meter_gain = compute_input_meter_gain(img, doc);
         let emitted_full = if total_px <= single_pass_max_pixels && visible_chromo_count <= 6 {
+            let act_maps: Option<std::sync::Arc<CachedActivationMaps>> = None;
             self.render_emitted_region(
                 &img.linear_rec2020,
                 img.width,
@@ -875,6 +1088,7 @@ impl SpectralGpuEngine {
                 img.width,
                 img.height,
                 input_meter_gain,
+                act_maps.as_deref().map(|m| (m, [0.0, 0.0, 1.0, 1.0])),
             )?
         } else {
             self.render_emitted_tiled(img, doc, tile_size, tile_halo, input_meter_gain)?
@@ -892,6 +1106,7 @@ impl SpectralGpuEngine {
         request_high_bit: bool,
     ) -> Result<RenderOutput, GpuError> {
         let input_meter_gain = compute_input_meter_gain(img, doc);
+        let act_maps: Option<std::sync::Arc<CachedActivationMaps>> = None;
         let emitted_full = self.render_emitted_region(
             &img.linear_rec2020,
             img.width,
@@ -900,6 +1115,7 @@ impl SpectralGpuEngine {
             img.width,
             img.height,
             input_meter_gain,
+            act_maps.as_deref().map(|m| (m, [0.0, 0.0, 1.0, 1.0])),
         )?;
         self.finalize_ideal_sensor(img, doc, &emitted_full, request_high_bit)
     }
@@ -953,17 +1169,26 @@ impl SpectralGpuEngine {
                 .count()
         };
 
+        let act_maps = if bypass_imaging {
+            None
+        } else {
+            self.compute_or_get_activation_at_res(img, image_id, doc, input_meter_gain)
+        };
         let mut cache = self.preview_cache.lock().unwrap();
         cache.ensure_src_buf(&self.device, &self.queue, image_id, w, h, &img.linear_rec2020);
         cache.ensure_work_buffers(&self.device, w, h, visible_chromo_count, reflect_count);
 
-        let mut hue_indices = Vec::with_capacity(visible_chromo_count);
+        let hue_frame_ts = cache.begin_hue_lut_frame();
+        let mut hue_keys = Vec::with_capacity(visible_chromo_count);
         if !bypass_imaging {
             for layer in &doc.layers {
                 if layer.visible {
                     if let LayerKind::Chromogenic(ch) = &layer.kind {
-                        hue_indices
-                            .push(cache.get_or_bake_hue_lut(&self.device, ch.output_softness));
+                        hue_keys.push(cache.get_or_bake_hue_lut(
+                            &self.device,
+                            ch.output_softness,
+                            hue_frame_ts,
+                        ));
                     }
                 }
             }
@@ -976,7 +1201,7 @@ impl SpectralGpuEngine {
             });
         let c = &*cache;
         let hue_bufs: Vec<&wgpu::Buffer> =
-            hue_indices.iter().map(|&idx| &c.hue_lut_cache[idx].1).collect();
+            hue_keys.iter().map(|k| &c.hue_lut_cache[k].1).collect();
         self.encode_spectral_passes(
             &mut enc,
             c.cached_src_buf.as_ref().unwrap(),
@@ -1002,6 +1227,7 @@ impl SpectralGpuEngine {
             input_meter_gain,
             2,
             bypass_imaging,
+            act_maps.as_deref().map(|m| (m, [0.0, 0.0, 1.0, 1.0])),
         );
 
         let reduce_u = make_uniform_buf(
@@ -1070,6 +1296,7 @@ impl SpectralGpuEngine {
             None,
             2,
             false,
+            None,
         )
     }
 
@@ -1086,6 +1313,7 @@ impl SpectralGpuEngine {
         sensor_override: Option<SensorOverride>,
         quality_level: u8,
         bypass_imaging: bool,
+        precomputed_act: Option<(std::sync::Arc<CachedActivationMaps>, [f32; 4])>,
     ) -> Result<RenderOutput, GpuError> {
         let w = img.width.max(1);
         let h = img.height.max(1);
@@ -1138,18 +1366,31 @@ impl SpectralGpuEngine {
             )
         };
 
+        let resolved_act = if bypass_imaging {
+            None
+        } else if precomputed_act.is_some() {
+            precomputed_act
+        } else {
+            self.compute_or_get_activation_at_res(img, image_id, doc, input_meter_gain)
+                .map(|m| (m, [0.0, 0.0, 1.0, 1.0]))
+        };
+
         let mut cache = self.preview_cache.lock().unwrap();
         cache.ensure_src_buf(&self.device, &self.queue, image_id, w, h, &img.linear_rec2020);
         cache.ensure_work_buffers(&self.device, w, h, visible_chromo_count, reflect_count);
         cache.ensure_out_buffers(&self.device, ow, oh);
 
-        let mut hue_indices = Vec::with_capacity(visible_chromo_count);
+        let hue_frame_ts = cache.begin_hue_lut_frame();
+        let mut hue_keys = Vec::with_capacity(visible_chromo_count);
         if !bypass_imaging {
             for layer in &doc.layers {
                 if layer.visible {
                     if let LayerKind::Chromogenic(ch) = &layer.kind {
-                        hue_indices
-                            .push(cache.get_or_bake_hue_lut(&self.device, ch.output_softness));
+                        hue_keys.push(cache.get_or_bake_hue_lut(
+                            &self.device,
+                            ch.output_softness,
+                            hue_frame_ts,
+                        ));
                     }
                 }
             }
@@ -1183,7 +1424,7 @@ impl SpectralGpuEngine {
             });
         let c = &*cache;
         let hue_bufs: Vec<&wgpu::Buffer> =
-            hue_indices.iter().map(|&idx| &c.hue_lut_cache[idx].1).collect();
+            hue_keys.iter().map(|k| &c.hue_lut_cache[k].1).collect();
         self.encode_spectral_passes(
             &mut enc,
             c.cached_src_buf.as_ref().unwrap(),
@@ -1209,6 +1450,7 @@ impl SpectralGpuEngine {
             input_meter_gain,
             quality_level,
             bypass_imaging,
+            resolved_act.as_ref().map(|(m, rect)| (m.as_ref(), *rect)),
         );
 
         let auto_gain = if let Some(ov_gain) = sensor_auto_gain_override {
@@ -1275,6 +1517,11 @@ impl SpectralGpuEngine {
         };
 
         let total_gain = auto_gain * doc.print.exposure_ev.exp2();
+        let eff_dr_stops = if bypass_imaging {
+            11.0
+        } else {
+            doc.print.dynamic_range_stops.clamp(3.0, 32.0)
+        };
         let sensor_u_buf = make_uniform_buf(
             &self.device,
             "preview_sensor_u",
@@ -1282,7 +1529,7 @@ impl SpectralGpuEngine {
                 dims: [w as f32, h as f32, ow as f32, oh as f32],
                 exposure_dr: [
                     total_gain,
-                    doc.print.dynamic_range_stops.clamp(4.0, 18.0),
+                    eff_dr_stops,
                     doc.print.resolution_scale.clamp(0.1, 2.0),
                     rot_rad,
                 ],
@@ -1295,7 +1542,17 @@ impl SpectralGpuEngine {
                 ],
                 dist_info: [dist_center[0], dist_center[1], dist_tan[0], dist_tan[1]],
                 roi_xform,
-                full_dims,
+                full_dims: {
+                    let eff_sw = if full_dims[0] > 0.5 { full_dims[0] } else { w as f32 };
+                    let eff_sh = if full_dims[1] > 0.5 { full_dims[1] } else { h as f32 };
+                    let dist_str = doc.print.distortion_strength.clamp(0.0, 1.5);
+                    let zoom_in = img
+                        .distortion
+                        .as_ref()
+                        .map(|d| d.compute_inscribe_zoom(eff_sw, eff_sh, dist_str))
+                        .unwrap_or(1.0);
+                    [full_dims[0], full_dims[1], zoom_in, full_dims[3]]
+                },
             },
         );
         let bg_sensor = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -1408,15 +1665,34 @@ impl SpectralGpuEngine {
             (spec.max_work_px as usize).clamp(80_000, 3_600_000)
         };
         if !spec.is_zoomed || (roi_w >= 0.98 && roi_h >= 0.98) {
-            let bw = base_preview.width.max(1);
-            let bh = base_preview.height.max(1);
-            let base_px = (bw as usize) * (bh as usize);
-            if base_px > work_px_cap {
-                let s = (work_px_cap as f32 / base_px as f32).sqrt();
+            let base_short = base_preview.width.min(base_preview.height);
+            let base_px = (base_preview.width.max(1) as usize) * (base_preview.height.max(1) as usize);
+            let use_full_for_fullscreen = full_img
+                .map(|f| {
+                    spec.viewport_short_px > base_short.saturating_add(16)
+                        && work_px_cap > base_px
+                        && f.width.min(f.height) > base_short
+                })
+                .unwrap_or(false);
+            let src = if use_full_for_fullscreen {
+                full_img.unwrap()
+            } else {
+                base_preview
+            };
+            let src_id = if use_full_for_fullscreen {
+                base_id ^ 0x4655_4C4C_0000_0001_u64
+            } else {
+                base_id
+            };
+            let bw = src.width.max(1);
+            let bh = src.height.max(1);
+            let src_px = (bw as usize) * (bh as usize);
+            if src_px > work_px_cap {
+                let s = (work_px_cap as f32 / src_px as f32).sqrt();
                 let work_w = ((bw as f32 * s).floor() as u32).max(64).min(bw);
                 let work_h = ((bh as f32 * s).floor() as u32).max(64).min(bh);
                 let mut scaled_key: u64 = 0x517cc1b727220a95_u64;
-                for v in [base_id, work_w as u64, work_h as u64] {
+                for v in [src_id, work_w as u64, work_h as u64] {
                     scaled_key ^= v;
                     scaled_key = scaled_key.wrapping_mul(0x100000001b3);
                 }
@@ -1430,7 +1706,7 @@ impl SpectralGpuEngine {
                     }
                 }
                 .unwrap_or_else(|| {
-                    let res = resample_decoded_subrect(base_preview, 0.0, 0.0, 1.0, 1.0, work_w, work_h);
+                    let res = resample_decoded_subrect(src, 0.0, 0.0, 1.0, 1.0, work_w, work_h);
                     let mut cache = self.preview_cache.lock().unwrap();
                     cache.last_scaled_key = scaled_key;
                     cache.last_scaled_img = Some(res.clone());
@@ -1447,11 +1723,12 @@ impl SpectralGpuEngine {
                     None,
                     q_level,
                     bypass_imaging,
+                    None,
                 );
             }
             return self.render_preview_cached_inner(
-                base_preview,
-                base_id,
+                src,
+                src_id,
                 doc,
                 Some(global_input_meter_gain),
                 scene_avg_gain_override,
@@ -1460,6 +1737,7 @@ impl SpectralGpuEngine {
                 None,
                 q_level,
                 bypass_imaging,
+                None,
             );
         }
 
@@ -1636,6 +1914,7 @@ impl SpectralGpuEngine {
             }),
             q_level,
             bypass_imaging,
+            None,
         )
     }
 
@@ -1649,6 +1928,7 @@ impl SpectralGpuEngine {
     ) -> Result<Vec<[f32; 4]>, GpuError> {
         let w = img.width;
         let h = img.height;
+        let act_maps: Option<std::sync::Arc<CachedActivationMaps>> = None;
         let mut full_emitted = vec![[0.0_f32, 0.0, 0.0, 1.0]; (w as usize) * (h as usize)];
 
         let mut ty = 0_u32;
@@ -1672,15 +1952,25 @@ impl SpectralGpuEngine {
                         .extend_from_slice(&img.linear_rec2020[row_start..row_start + rw as usize]);
                 }
 
-                let region_out = self.render_emitted_region(
-                    &region_pixels,
-                    rw,
-                    rh,
-                    doc,
-                    w,
-                    h,
-                    input_meter_gain,
-                )?;
+                let tile_sub = [
+                    rx0 as f32 / (w.max(1) as f32),
+                    ry0 as f32 / (h.max(1) as f32),
+                    rw as f32 / (w.max(1) as f32),
+                    rh as f32 / (h.max(1) as f32),
+                ];
+                let region_out = {
+                    let _gpu_slot = photon_core::acquire_export_gpu_slot();
+                    self.render_emitted_region(
+                        &region_pixels,
+                        rw,
+                        rh,
+                        doc,
+                        w,
+                        h,
+                        input_meter_gain,
+                        act_maps.as_deref().map(|m| (m, tile_sub)),
+                    )?
+                };
 
                 let off_x = (tx - rx0) as usize;
                 let off_y = (ty - ry0) as usize;
@@ -1689,6 +1979,11 @@ impl SpectralGpuEngine {
                     let dst_start = ((ty as usize) + dy) * (w as usize) + (tx as usize);
                     full_emitted[dst_start..dst_start + (tile_w as usize)]
                         .copy_from_slice(&region_out[src_start..src_start + (tile_w as usize)]);
+                }
+
+                if photon_core::is_background_throttled() {
+                    // Yield GPU/SurfaceFlinger frame window so Camera2 main preview stays 60fps.
+                    std::thread::sleep(std::time::Duration::from_millis(20));
                 }
 
                 tx += tile_size;
@@ -1971,6 +2266,7 @@ impl SpectralGpuEngine {
         full_w: u32,
         full_h: u32,
         input_meter_gain: f32,
+        precomputed_act: Option<(&CachedActivationMaps, [f32; 4])>,
     ) -> Result<Vec<[f32; 4]>, GpuError> {
         let px_count = (w as usize) * (h as usize);
         let spec_byte_size = px_count * 16 * 4;
@@ -2081,6 +2377,7 @@ impl SpectralGpuEngine {
             input_meter_gain,
             2,
             false,
+            precomputed_act,
         );
 
         let readback_len = (px_count * 16) as u64;
@@ -2094,6 +2391,611 @@ impl SpectralGpuEngine {
         self.queue.submit(Some(enc.finish()));
 
         readback_vec(&self.device, &readback)
+    }
+
+    /// Computes (or fetches from `preview_cache`) the activation maps at the exact resolution of
+    /// `ref_img` (current preview/ROI resolution) using the 3-level incremental cache
+    /// (L1 `single_wl_b`, L2 6-band `FreqSpectrumMap`, L3 `self_act`) and keeps the final combined
+    /// maps resident on GPU.
+    fn compute_or_get_activation_at_res(
+        &self,
+        ref_img: &DecodedImage,
+        ref_id: u64,
+        doc: &EditDocument,
+        input_meter_gain: f32,
+    ) -> Option<std::sync::Arc<CachedActivationMaps>> {
+        let has_active_tex = doc.layers.iter().any(|l| {
+            l.visible
+                && matches!(&l.kind, LayerKind::Chromogenic(ch) if ch.has_active_texture_activation())
+        });
+        if !has_active_tex {
+            return None;
+        }
+        let act_w = ref_img.width.max(1);
+        let act_h = ref_img.height.max(1);
+
+        let key = compute_activation_cache_key(
+            ref_id,
+            act_w,
+            act_h,
+            doc,
+            input_meter_gain,
+        );
+        let mut prev_cached: Option<std::sync::Arc<CachedActivationMaps>> = None;
+
+        if ref_id != 0 {
+            let cache = self.preview_cache.lock().unwrap();
+            if let Some(cached) = &cache.last_act_maps {
+                if cached.key == key {
+                    return Some(std::sync::Arc::clone(cached));
+                }
+                if cached.act_w == act_w && cached.act_h == act_h {
+                    prev_cached = Some(std::sync::Arc::clone(cached));
+                }
+            }
+        }
+
+        let computed = self.compute_activation_incremental(
+            ref_img,
+            ref_id,
+            doc,
+            input_meter_gain,
+            key,
+            prev_cached.as_deref(),
+        );
+        let arc = std::sync::Arc::new(computed);
+        if ref_id != 0 {
+            let mut cache = self.preview_cache.lock().unwrap();
+            cache.last_act_maps = Some(std::sync::Arc::clone(&arc));
+        }
+        Some(arc)
+    }
+
+    /// Incrementally computes preview-resolution activation maps for all visible chromogenic layers.
+    /// Reuses L1 (`single_wl_b`), L2 (`trigger + area_px`), and L3 (`self_act`) from `prev` whenever
+    /// upstream keys match — avoiding GPU spectral recomputation, GPU->CPU readbacks, and CCL when
+    /// dragging `activation_self_*`, `activation_tolerance`, or `activation_adjacent/cross`.
+    fn compute_activation_incremental(
+        &self,
+        small_img: &DecodedImage,
+        ref_id: u64,
+        doc: &EditDocument,
+        input_meter_gain: f32,
+        cache_key: u64,
+        prev: Option<&CachedActivationMaps>,
+    ) -> CachedActivationMaps {
+        let w = small_img.width.max(1);
+        let h = small_img.height.max(1);
+        let px_count = (w as usize) * (h as usize);
+        let short_side = w.min(h) as f32;
+        let basis = spectral_basis();
+
+        #[inline]
+        fn mix(h: &mut u64, v: u64) {
+            *h ^= v;
+            *h = h.wrapping_mul(0x100000001b3);
+        }
+        #[inline]
+        fn mix_f32(h: &mut u64, v: f32) {
+            mix(h, v.to_bits() as u64);
+        }
+
+        // Compute base input hash (shared prefix for all layers)
+        let mut prefix_h: u64 = 0xcbf29ce484222325_u64;
+        mix(&mut prefix_h, ref_id);
+        mix(&mut prefix_h, w as u64);
+        mix(&mut prefix_h, h as u64);
+        mix_f32(&mut prefix_h, input_meter_gain);
+        mix_f32(&mut prefix_h, doc.input.exposure_ev);
+        mix_f32(&mut prefix_h, doc.input.temperature);
+        mix_f32(&mut prefix_h, doc.input.tint);
+        mix_f32(&mut prefix_h, doc.input.highlights);
+        mix_f32(&mut prefix_h, doc.input.shadows);
+        mix(&mut prefix_h, doc.input.luma_curve.points.len() as u64);
+        for pt in &doc.input.luma_curve.points {
+            mix_f32(&mut prefix_h, pt.x);
+            mix_f32(&mut prefix_h, pt.y);
+        }
+
+        let chromo_layers: Vec<&photon_core::schema::ChromogenicLayer> = doc
+            .layers
+            .iter()
+            .filter(|l| l.visible)
+            .filter_map(|l| match &l.kind {
+                LayerKind::Chromogenic(ch) => Some(ch),
+                LayerKind::Filter(_) => None,
+            })
+            .collect();
+        let m_chromo = chromo_layers.len();
+
+        // Precompute per-layer L1/L2/L3 keys to know whether GPU spectral pass is needed at all
+        let mut layer_b_keys = vec![0u64; m_chromo];
+        let mut layer_area_keys = vec![0u64; m_chromo];
+        let mut layer_self_keys = vec![0u64; m_chromo];
+        let mut layer_l1_hit = vec![false; m_chromo];
+        let mut last_l1_miss: Option<usize> = None;
+        let mut has_filter_before_miss = false;
+
+        {
+            let mut h_acc = prefix_h;
+            let mut ci = 0usize;
+            for layer in &doc.layers {
+                if !layer.visible {
+                    continue;
+                }
+                match &layer.kind {
+                    LayerKind::Filter(fl) => {
+                        mix(&mut h_acc, 1);
+                        mix_f32(&mut h_acc, fl.scattering);
+                        mix_f32(&mut h_acc, fl.reflection);
+                        mix(&mut h_acc, fl.filter_curve.points.len() as u64);
+                        for pt in &fl.filter_curve.points {
+                            mix_f32(&mut h_acc, pt.x);
+                            mix_f32(&mut h_acc, pt.y);
+                        }
+                    }
+                    LayerKind::Chromogenic(ch) => {
+                        // L1 key: upstream beam state + this layer's single-wavelength probe sources
+                        let mut bk = h_acc;
+                        mix(&mut bk, 2);
+                        mix(&mut bk, ch.sources.len() as u64);
+                        for s in &ch.sources {
+                            mix_f32(&mut bk, s.wavelength_nm);
+                        }
+                        layer_b_keys[ci] = bk;
+
+                        // L2 key: L1 only (edge-aware multi-scale frequency spectrum is threshold-independent)
+                        layer_area_keys[ci] = bk;
+
+                        // L3 key: L2 + texture_activation_enabled + texture_activation_curve
+                        let mut sk = bk;
+                        mix(&mut sk, if ch.texture_activation_enabled { 1 } else { 0 });
+                        mix(&mut sk, ch.texture_activation_curve.points.len() as u64);
+                        for pt in &ch.texture_activation_curve.points {
+                            mix_f32(&mut sk, pt.x);
+                            mix_f32(&mut sk, pt.y);
+                        }
+                        layer_self_keys[ci] = sk;
+
+                        let hit = prev
+                            .and_then(|p| p.layers.get(ci))
+                            .map(|pl| pl.b_key == bk && pl.single_wl_b.len() == px_count)
+                            .unwrap_or(false);
+                        layer_l1_hit[ci] = hit;
+                        if !hit {
+                            last_l1_miss = Some(ci);
+                        }
+
+                        // Advance beam hash with this layer's full absorption + final activation state
+                        for s in &ch.sources {
+                            mix_f32(&mut h_acc, s.wavelength_nm);
+                            mix_f32(&mut h_acc, s.effective_left_half_nm());
+                            mix_f32(&mut h_acc, s.effective_right_half_nm());
+                            mix_f32(&mut h_acc, s.softness);
+                            if let Some(sc) = &s.sensitivity_curve {
+                                mix(&mut h_acc, sc.points.len() as u64);
+                                for pt in &sc.points {
+                                    mix_f32(&mut h_acc, pt.x);
+                                    mix_f32(&mut h_acc, pt.y);
+                                }
+                            } else {
+                                mix(&mut h_acc, 0);
+                            }
+                        }
+                        mix_f32(&mut h_acc, ch.absorption);
+                        mix_f32(&mut h_acc, ch.stray_light_tolerance);
+                        mix_f32(&mut h_acc, ch.stray_light_permeability);
+                        ci += 1;
+                    }
+                }
+            }
+            if let Some(last_miss) = last_l1_miss {
+                let mut ci2 = 0usize;
+                for layer in &doc.layers {
+                    if !layer.visible {
+                        continue;
+                    }
+                    match &layer.kind {
+                        LayerKind::Filter(_) => {
+                            if ci2 <= last_miss {
+                                has_filter_before_miss = true;
+                            }
+                        }
+                        LayerKind::Chromogenic(_) => {
+                            ci2 += 1;
+                        }
+                    }
+                }
+            }
+        }
+
+        struct GpuActPassCtx {
+            enc: wgpu::CommandEncoder,
+            beam_buf: wgpu::Buffer,
+            aux_spec_buf: Option<wgpu::Buffer>,
+            dummy_latent_buf: Option<wgpu::Buffer>,
+            guide_a_buf: wgpu::Buffer,
+            guide_b_buf: wgpu::Buffer,
+            dummy_spec_param: wgpu::Buffer,
+            wg_x: u32,
+            wg_y: u32,
+        }
+
+        let mut gpu_ctx: Option<GpuActPassCtx> = if let Some(last_miss) = last_l1_miss {
+            let spec_byte_size = px_count * 16 * 4;
+            let src_vec4: Vec<[f32; 4]> = small_img
+                .linear_rec2020
+                .iter()
+                .map(|p| [p[0], p[1], p[2], 1.0])
+                .collect();
+            let src_buf = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("act_q_src_rgb"),
+                contents: bytemuck::cast_slice(&src_vec4),
+                usage: wgpu::BufferUsages::STORAGE,
+            });
+            let work_rgb_buf = make_rw_buffer(&self.device, "act_q_work_rgb", px_count * 16);
+            let guide_a_buf = make_rw_buffer(&self.device, "act_q_guide_a", px_count * 8);
+            let guide_b_buf = make_rw_buffer(&self.device, "act_q_guide_b", px_count * 8);
+            let beam_buf = make_rw_buffer(&self.device, "act_q_beam", spec_byte_size);
+            let aux_spec_buf = if has_filter_before_miss {
+                Some(make_rw_buffer(&self.device, "act_q_aux_spec", spec_byte_size))
+            } else {
+                None
+            };
+            let dummy_latent_buf = if last_miss > 0 {
+                Some(make_rw_buffer(&self.device, "act_q_dummy_latent", spec_byte_size))
+            } else {
+                None
+            };
+            let dummy_spec_param = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("act_q_dummy_spec_param"),
+                contents: bytemuck::cast_slice(&[1.0_f32; NUM_BANDS * 3]),
+                usage: wgpu::BufferUsages::STORAGE,
+            });
+
+            let luma_curve_data = bake_curve_lut(
+                &doc.input.luma_curve,
+                CURVE_X_MIN,
+                CURVE_X_MAX,
+                CURVE_LUT_SAMPLES,
+                ExtrapolationMode::Tangent,
+            );
+            let luma_curve_buf = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("act_q_luma_curve"),
+                contents: bytemuck::cast_slice(&luma_curve_data),
+                usage: wgpu::BufferUsages::STORAGE,
+            });
+
+            let has_hi_sh = doc.input.highlights.abs() > 1e-4 || doc.input.shadows.abs() > 1e-4;
+            let blur_rad = if has_hi_sh {
+                (short_side * 0.015).round().clamp(4.0, 20.0)
+            } else {
+                0.0
+            };
+            let wb_m = compute_wb_rec2020_matrix(doc.input.temperature, doc.input.tint);
+            let input_u_buf = make_uniform_buf(
+                &self.device,
+                "act_q_input_u",
+                &InputUniforms {
+                    dims_exp_hi: [
+                        w as f32,
+                        h as f32,
+                        input_meter_gain * doc.input.exposure_ev.exp2(),
+                        doc.input.highlights,
+                    ],
+                    sh_curve: [
+                        doc.input.shadows,
+                        CURVE_LUT_SAMPLES as f32,
+                        CURVE_X_MIN,
+                        CURVE_X_MAX,
+                    ],
+                    blur: [blur_rad, 0.06, 0.0, 0.0],
+                    wb_row0: [wb_m[0][0], wb_m[0][1], wb_m[0][2], 0.0],
+                    wb_row1: [wb_m[1][0], wb_m[1][1], wb_m[1][2], 0.0],
+                    wb_row2: [wb_m[2][0], wb_m[2][1], wb_m[2][2], 0.0],
+                },
+            );
+            let bg_input = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("act_q_bg_input"),
+                layout: &self.bgl_input,
+                entries: &[
+                    entry_buf(0, &input_u_buf),
+                    entry_buf(1, &src_buf),
+                    entry_buf(2, &work_rgb_buf),
+                    entry_buf(3, &guide_a_buf),
+                    entry_buf(4, &guide_b_buf),
+                    entry_buf(5, &luma_curve_buf),
+                ],
+            });
+            let spec_u_buf = make_uniform_buf(
+                &self.device,
+                "act_q_spec_u",
+                &SpectralUniforms {
+                    dims_lut: [w as f32, h as f32, 0.0, 0.0],
+                },
+            );
+            let bg_rgb2spec = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("act_q_bg_rgb2spec"),
+                layout: &self.bgl_rgb2spec,
+                entries: &[
+                    entry_buf(0, &spec_u_buf),
+                    entry_buf(1, &work_rgb_buf),
+                    entry_buf(2, &self.hybrid_basis_buf),
+                    entry_buf(3, &self.d65_buf),
+                    entry_buf(4, &beam_buf),
+                ],
+            });
+
+            let wg_x = w.div_ceil(8);
+            let wg_y = h.div_ceil(8);
+            let mut enc = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("act_q_enc"),
+            });
+            {
+                let mut pass = enc.begin_compute_pass(&Default::default());
+                pass.set_bind_group(0, &bg_input, &[]);
+                pass.set_pipeline(&self.pipe_exposure);
+                pass.dispatch_workgroups(wg_x, wg_y, 1);
+                if has_hi_sh {
+                    pass.set_pipeline(&self.pipe_box_blur_h);
+                    pass.dispatch_workgroups(wg_x, wg_y, 1);
+                    pass.set_pipeline(&self.pipe_box_blur_v);
+                    pass.dispatch_workgroups(wg_x, wg_y, 1);
+                    pass.set_pipeline(&self.pipe_guide_ab);
+                    pass.dispatch_workgroups(wg_x, wg_y, 1);
+                    pass.set_pipeline(&self.pipe_box_blur_h);
+                    pass.dispatch_workgroups(wg_x, wg_y, 1);
+                    pass.set_pipeline(&self.pipe_box_blur_v);
+                    pass.dispatch_workgroups(wg_x, wg_y, 1);
+                }
+                pass.set_pipeline(&self.pipe_input_tone);
+                pass.dispatch_workgroups(wg_x, wg_y, 1);
+                pass.set_pipeline(&self.pipe_rgb2spec);
+                pass.set_bind_group(0, &bg_rgb2spec, &[]);
+                pass.dispatch_workgroups(wg_x, wg_y, 1);
+            }
+            Some(GpuActPassCtx {
+                enc,
+                beam_buf,
+                aux_spec_buf,
+                dummy_latent_buf,
+                guide_a_buf,
+                guide_b_buf,
+                dummy_spec_param,
+                wg_x,
+                wg_y,
+            })
+        } else {
+            None
+        };
+
+        let mut new_layers: Vec<CachedActivationLayerState> = Vec::with_capacity(m_chromo);
+        let mut tex_self_gpu_bufs: Vec<Option<wgpu::Buffer>> = Vec::with_capacity(m_chromo);
+        let mut tex_inter_gpu_bufs: Vec<Option<wgpu::Buffer>> = Vec::with_capacity(m_chromo);
+        let mut c_idx = 0usize;
+
+        for layer in &doc.layers {
+            if !layer.visible {
+                continue;
+            }
+            match &layer.kind {
+                LayerKind::Chromogenic(ch) => {
+                    let b_key = layer_b_keys[c_idx];
+                    let area_key = layer_area_keys[c_idx];
+                    let self_key = layer_self_keys[c_idx];
+                    let prev_layer = prev.and_then(|p| p.layers.get(c_idx));
+                    let need_downstream_beam = last_l1_miss.map(|lm| c_idx < lm).unwrap_or(false);
+
+                    let mut resp_buf_opt: Option<wgpu::Buffer> = None;
+                    let mut ref_e = 1.0_f32;
+                    if !layer_l1_hit[c_idx] || need_downstream_beam {
+                        let base_resp = evaluate_sources_base_response(&ch.sources);
+                        let resp = evaluate_sources_response(&ch.sources);
+                        let stray_w = evaluate_stray_light_weights(
+                            &ch.sources,
+                            &base_resp,
+                            ch.stray_light_tolerance,
+                        );
+                        let mut resp_vis = [0.0_f32; NUM_BANDS];
+                        for b in 0..NUM_BANDS {
+                            resp_vis[b] = base_resp[b] * band_visual_visibility(b);
+                        }
+                        ref_e = ((0..NUM_BANDS)
+                            .map(|b| base_resp[b] * basis.d65[b])
+                            .sum::<f32>()
+                            * 0.5)
+                            .max(1e-6);
+                        let wl_probe = evaluate_single_wavelength_probe(&ch.sources);
+                        let mut packed = [0.0_f32; NUM_BANDS * 4];
+                        packed[..NUM_BANDS].copy_from_slice(&resp);
+                        packed[NUM_BANDS..NUM_BANDS * 2].copy_from_slice(&stray_w);
+                        packed[NUM_BANDS * 2..NUM_BANDS * 3].copy_from_slice(&resp_vis);
+                        packed[NUM_BANDS * 3..].copy_from_slice(&wl_probe);
+                        resp_buf_opt = Some(self.device.create_buffer_init(
+                            &wgpu::util::BufferInitDescriptor {
+                                label: Some("act_q_chromo_resp"),
+                                contents: bytemuck::cast_slice(&packed),
+                                usage: wgpu::BufferUsages::STORAGE,
+                            },
+                        ));
+                    }
+
+                    // L1: single_wl_b
+                    let single_wl_b = if layer_l1_hit[c_idx] {
+                        prev_layer.unwrap().single_wl_b.clone()
+                    } else {
+                        let ctx = gpu_ctx.as_mut().unwrap();
+                        self.compute_single_wl_b_readback(
+                            &mut ctx.enc,
+                            w,
+                            h,
+                            resp_buf_opt.as_ref().unwrap(),
+                            &ctx.beam_buf,
+                            &ctx.guide_a_buf,
+                        )
+                    };
+
+                    // L2: 6-band edge-aware spatial frequency spectrum (depends only on single_wl_b)
+                    let freq_map = if let Some(pl) = prev_layer {
+                        if pl.freq_key == area_key && pl.freq_map.bands.len() == px_count {
+                            pl.freq_map.clone()
+                        } else {
+                            compute_freq_spectrum_map(w as usize, h as usize, &single_wl_b)
+                        }
+                    } else {
+                        compute_freq_spectrum_map(w as usize, h as usize, &single_wl_b)
+                    };
+
+                    // L3: tex_maps (self_inhib for y < 1, inter_inhib for y > 1)
+                    let tex_maps = if let Some(pl) = prev_layer {
+                        if pl.self_key == self_key {
+                            pl.tex_maps.clone()
+                        } else {
+                            compute_texture_activation_from_freq(
+                                w as usize,
+                                h as usize,
+                                &single_wl_b,
+                                &freq_map,
+                                ch,
+                            )
+                        }
+                    } else {
+                        compute_texture_activation_from_freq(
+                            w as usize,
+                            h as usize,
+                            &single_wl_b,
+                            &freq_map,
+                            ch,
+                        )
+                    };
+
+                    let self_gpu = if tex_maps.has_self && tex_maps.self_inhib.len() == px_count {
+                        Some(self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                            label: Some("tex_act_self_gpu"),
+                            contents: bytemuck::cast_slice(&tex_maps.self_inhib),
+                            usage: wgpu::BufferUsages::STORAGE,
+                        }))
+                    } else {
+                        None
+                    };
+                    let inter_gpu = if tex_maps.has_inter && tex_maps.inter_inhib.len() == px_count {
+                        Some(self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                            label: Some("tex_act_inter_gpu"),
+                            contents: bytemuck::cast_slice(&tex_maps.inter_inhib),
+                            usage: wgpu::BufferUsages::STORAGE,
+                        }))
+                    } else {
+                        None
+                    };
+
+                    // Only attenuate beam_buf if a downstream chromogenic layer actually missed L1.
+                    // Activation no longer modulates absorption (zero causal loop).
+                    if need_downstream_beam {
+                        let ctx = gpu_ctx.as_mut().unwrap();
+                        self.dispatch_chromogenic_absorb(
+                            &mut ctx.enc,
+                            w,
+                            h,
+                            ch,
+                            ref_e,
+                            resp_buf_opt.as_ref().unwrap(),
+                            &ctx.dummy_spec_param,
+                            &ctx.beam_buf,
+                            ctx.dummy_latent_buf.as_ref().unwrap(),
+                            &ctx.guide_a_buf,
+                            &ctx.guide_b_buf,
+                            None,
+                            2,
+                        );
+                    }
+
+                    new_layers.push(CachedActivationLayerState {
+                        b_key,
+                        single_wl_b,
+                        freq_key: area_key,
+                        freq_map,
+                        self_key,
+                        tex_maps,
+                    });
+                    tex_self_gpu_bufs.push(self_gpu);
+                    tex_inter_gpu_bufs.push(inter_gpu);
+                    c_idx += 1;
+                }
+                LayerKind::Filter(fl) => {
+                    let need_filter = last_l1_miss.map(|lm| c_idx <= lm).unwrap_or(false);
+                    if !need_filter {
+                        continue;
+                    }
+                    let ctx = gpu_ctx.as_mut().unwrap();
+                    let aux_buf = ctx.aux_spec_buf.as_ref().unwrap();
+                    let mut trans = [1.0_f32; NUM_BANDS];
+                    for (k, tr) in trans.iter_mut().enumerate() {
+                        let abs = bake_curve_lut(
+                            &fl.filter_curve,
+                            band_wavelength(k),
+                            band_wavelength(k),
+                            2,
+                            ExtrapolationMode::HorizontalClamp { min: 0.0, max: 1.0 },
+                        )[0];
+                        *tr = (1.0 - abs).clamp(0.0, 1.0);
+                    }
+                    let f_buf = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                        label: Some("act_q_filter_trans"),
+                        contents: bytemuck::cast_slice(&trans),
+                        usage: wgpu::BufferUsages::STORAGE,
+                    });
+                    let u_filt = make_uniform_buf(
+                        &self.device,
+                        "act_q_filt_u",
+                        &LayerOpUniforms {
+                            params: [w as f32, h as f32, 0.0, 0.0],
+                        },
+                    );
+                    let bg_filt = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                        label: Some("act_q_bg_filt"),
+                        layout: &self.bgl_layer_op,
+                        entries: &[
+                            entry_buf(0, &u_filt),
+                            entry_buf(1, &f_buf),
+                            entry_buf(2, &ctx.beam_buf),
+                            entry_buf(3, aux_buf),
+                        ],
+                    });
+                    {
+                        let mut pass = ctx.enc.begin_compute_pass(&Default::default());
+                        pass.set_pipeline(&self.pipe_filter_absorb);
+                        pass.set_bind_group(0, &bg_filt, &[]);
+                        pass.dispatch_workgroups(ctx.wg_x, ctx.wg_y, 1);
+                    }
+                    if fl.scattering > 1e-4 {
+                        self.dispatch_spectral_scattering(
+                            &mut ctx.enc,
+                            &ctx.beam_buf,
+                            aux_buf,
+                            &ctx.dummy_spec_param,
+                            w,
+                            h,
+                            fl.scattering,
+                            short_side,
+                            2,
+                        );
+                    }
+                }
+            }
+        }
+
+        if let Some(ctx) = gpu_ctx {
+            self.queue.submit(Some(ctx.enc.finish()));
+        }
+
+        CachedActivationMaps {
+            key: cache_key,
+            act_w: w,
+            act_h: h,
+            layers: new_layers,
+            tex_self_gpu_bufs,
+            tex_inter_gpu_bufs,
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2123,6 +3025,7 @@ impl SpectralGpuEngine {
         input_meter_gain: f32,
         quality_level: u8,
         bypass_imaging: bool,
+        precomputed_act: Option<(&CachedActivationMaps, [f32; 4])>,
     ) {
         let px_count = (w as usize) * (h as usize);
         let spec_byte_size = px_count * 16 * 4;
@@ -2133,8 +3036,14 @@ impl SpectralGpuEngine {
             enc.clear_buffer(lat, 0, None);
         }
 
+        let identity_luma_curve = photon_core::schema::Curve1D::linear_exposure_identity();
+        let luma_curve_ref = if bypass_imaging {
+            &identity_luma_curve
+        } else {
+            &doc.input.luma_curve
+        };
         let luma_curve_data = bake_curve_lut(
-            &doc.input.luma_curve,
+            luma_curve_ref,
             CURVE_X_MIN,
             CURVE_X_MAX,
             CURVE_LUT_SAMPLES,
@@ -2289,20 +3198,23 @@ impl SpectralGpuEngine {
             }
             match &layer.kind {
                 LayerKind::Chromogenic(ch) => {
+                    let base_resp = evaluate_sources_base_response(&ch.sources);
                     let resp = evaluate_sources_response(&ch.sources);
                     let stray_w =
-                        evaluate_stray_light_weights(&ch.sources, &resp, ch.stray_light_tolerance);
+                        evaluate_stray_light_weights(&ch.sources, &base_resp, ch.stray_light_tolerance);
                     let mut resp_vis = [0.0_f32; NUM_BANDS];
                     for b in 0..NUM_BANDS {
-                        resp_vis[b] = resp[b] * band_visual_visibility(b);
+                        resp_vis[b] = base_resp[b] * band_visual_visibility(b);
                     }
                     let ref_e: f32 =
-                        (0..NUM_BANDS).map(|b| resp[b] * basis.d65[b]).sum::<f32>() * 0.5;
+                        (0..NUM_BANDS).map(|b| base_resp[b] * basis.d65[b]).sum::<f32>() * 0.5;
                     chromo_ref_energies.push(ref_e.max(1e-6));
-                    let mut packed = [0.0_f32; NUM_BANDS * 3];
+                    let wl_probe = evaluate_single_wavelength_probe(&ch.sources);
+                    let mut packed = [0.0_f32; NUM_BANDS * 4];
                     packed[..NUM_BANDS].copy_from_slice(&resp);
                     packed[NUM_BANDS..NUM_BANDS * 2].copy_from_slice(&stray_w);
-                    packed[NUM_BANDS * 2..].copy_from_slice(&resp_vis);
+                    packed[NUM_BANDS * 2..NUM_BANDS * 3].copy_from_slice(&resp_vis);
+                    packed[NUM_BANDS * 3..].copy_from_slice(&wl_probe);
                     let buf = self
                         .device
                         .create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -2344,6 +3256,13 @@ impl SpectralGpuEngine {
         let mut has_pending_up = vec![false; n_layers];
         let mut has_pending_down = vec![false; n_layers];
         let mut remaining_energy_bound = 1.0_f32;
+
+        // Per-chromogenic-layer Texture Activation inhibitor release buffers (`y < 1` self, `y > 1` inter).
+        let mut tex_self_bufs: Vec<Option<wgpu::Buffer>> =
+            (0..chromo_layers.len()).map(|_| None).collect();
+        let mut tex_inter_bufs: Vec<Option<wgpu::Buffer>> =
+            (0..chromo_layers.len()).map(|_| None).collect();
+        let mut tex_computed = vec![false; chromo_layers.len()];
 
         for bounce in 0..=max_bounces {
             if bounce > 0 && remaining_energy_bound < 0.002 {
@@ -2409,6 +3328,97 @@ impl SpectralGpuEngine {
                     match &layer.kind {
                         LayerKind::Chromogenic(ch) => {
                             let c_idx = layer_to_chromo[idx].unwrap();
+                            if bounce == 0 && !tex_computed[c_idx] && ch.has_active_texture_activation() {
+                                tex_computed[c_idx] = true;
+                                if let Some((act_maps, sub_rect)) = precomputed_act {
+                                    let mut resample_opt = |src_opt: Option<&wgpu::Buffer>, label: &str| -> Option<wgpu::Buffer> {
+                                        let src_gpu_buf = src_opt?;
+                                        let dst_buf = make_rw_buffer(&self.device, label, px_count * 4);
+                                        let u_up = make_uniform_buf(
+                                            &self.device,
+                                            "act_up_u",
+                                            &LayerOpUniforms {
+                                                params: [w as f32, h as f32, 0.0, 0.0],
+                                            },
+                                        );
+                                        let rect_params = [
+                                            act_maps.act_w as f32,
+                                            act_maps.act_h as f32,
+                                            sub_rect[0],
+                                            sub_rect[1],
+                                            sub_rect[2],
+                                            sub_rect[3],
+                                            0.0_f32,
+                                            0.0_f32,
+                                        ];
+                                        let rect_buf = self.device.create_buffer_init(
+                                            &wgpu::util::BufferInitDescriptor {
+                                                label: Some("act_up_rect"),
+                                                contents: bytemuck::cast_slice(&rect_params),
+                                                usage: wgpu::BufferUsages::STORAGE,
+                                            },
+                                        );
+                                        let bg_up = self.device.create_bind_group(
+                                            &wgpu::BindGroupDescriptor {
+                                                label: Some("bg_act_upsample"),
+                                                layout: &self.bgl_layer_op,
+                                                entries: &[
+                                                    entry_buf(0, &u_up),
+                                                    entry_buf(1, &rect_buf),
+                                                    entry_buf(2, src_gpu_buf),
+                                                    entry_buf(3, &dst_buf),
+                                                ],
+                                            },
+                                        );
+                                        let mut pass = enc.begin_compute_pass(&Default::default());
+                                        pass.set_pipeline(&self.pipe_act_upsample_bilinear);
+                                        pass.set_bind_group(0, &bg_up, &[]);
+                                        pass.dispatch_workgroups(wg_x, wg_y, 1);
+                                        Some(dst_buf)
+                                    };
+                                    tex_self_bufs[c_idx] = resample_opt(
+                                        act_maps.tex_self_gpu_bufs.get(c_idx).and_then(|o| o.as_ref()),
+                                        "tex_self_up",
+                                    );
+                                    tex_inter_bufs[c_idx] = resample_opt(
+                                        act_maps.tex_inter_gpu_bufs.get(c_idx).and_then(|o| o.as_ref()),
+                                        "tex_inter_up",
+                                    );
+                                } else {
+                                    let single_wl_b = self.compute_single_wl_b_readback(
+                                        enc,
+                                        w,
+                                        h,
+                                        layer_resps[idx].as_ref().unwrap(),
+                                        beam_buf,
+                                        guide_a_buf,
+                                    );
+                                    let tm = compute_texture_activation_maps(
+                                        w as usize,
+                                        h as usize,
+                                        &single_wl_b,
+                                        ch,
+                                    );
+                                    if tm.has_self && tm.self_inhib.len() == px_count {
+                                        tex_self_bufs[c_idx] = Some(self.device.create_buffer_init(
+                                            &wgpu::util::BufferInitDescriptor {
+                                                label: Some("tex_self_direct"),
+                                                contents: bytemuck::cast_slice(&tm.self_inhib),
+                                                usage: wgpu::BufferUsages::STORAGE,
+                                            },
+                                        ));
+                                    }
+                                    if tm.has_inter && tm.inter_inhib.len() == px_count {
+                                        tex_inter_bufs[c_idx] = Some(self.device.create_buffer_init(
+                                            &wgpu::util::BufferInitDescriptor {
+                                                label: Some("tex_inter_direct"),
+                                                contents: bytemuck::cast_slice(&tm.inter_inhib),
+                                                usage: wgpu::BufferUsages::STORAGE,
+                                            },
+                                        ));
+                                    }
+                                }
+                            }
                             self.dispatch_chromogenic_absorb(
                                 enc,
                                 w,
@@ -2421,6 +3431,7 @@ impl SpectralGpuEngine {
                                 &chromo_latent_bufs[c_idx],
                                 guide_a_buf,
                                 guide_b_buf,
+                                None,
                                 quality_level,
                             );
                         }
@@ -2573,6 +3584,7 @@ impl SpectralGpuEngine {
                                 &chromo_latent_bufs[c_idx],
                                 guide_a_buf,
                                 guide_b_buf,
+                                None,
                                 quality_level,
                             );
                         }
@@ -2665,26 +3677,44 @@ impl SpectralGpuEngine {
 
         // Determine which chromogenic layers actually participate in DIR inhibition
         let nc = chromo_layers.len();
-        let resolved_inhibs: Vec<(f32, f32)> = (0..nc)
-            .map(|i| photon_core::schema::resolve_chromogenic_inhibitions(&chromo_layers, i))
+        let resolved_inhibs: Vec<Vec<f32>> = (0..nc)
+            .map(|i| photon_core::schema::resolve_chromogenic_inhibition_weights(&chromo_layers, i))
+            .collect();
+        let vdir_unit_inhibs: Vec<Vec<f32>> = (0..nc)
+            .map(|i| resolve_chromogenic_vdir_unit_weights(&chromo_layers, i))
             .collect();
         let mut need_diffused = vec![false; nc];
         let mut has_incoming_inhib = vec![false; nc];
         for i in 0..nc {
             let rel = chromo_layers[i];
-            if rel.inhibition_tolerance.clamp(0.0, 1.0) <= 1e-5 {
-                continue;
-            }
-            for j in 0..nc {
-                let w_rel = match i.abs_diff(j) {
-                    0 => rel.inhibition_self,
-                    1 => resolved_inhibs[i].0,
-                    _ => resolved_inhibs[i].1,
+            if rel.inhibition_tolerance.clamp(0.0, 1.0) > 1e-5 {
+                for j in 0..nc {
+                    let w_rel = if i == j {
+                        rel.inhibition_self
+                    } else {
+                        resolved_inhibs[i][j]
+                    }
+                    .clamp(0.0, 1.0);
+                    if w_rel > 1e-5 {
+                        need_diffused[i] = true;
+                        has_incoming_inhib[j] = true;
+                    }
                 }
-                .clamp(0.0, 1.0);
-                if w_rel > 1e-5 {
-                    need_diffused[i] = true;
-                    has_incoming_inhib[j] = true;
+            }
+            if tex_self_bufs[i].is_some() && (1.0 - rel.inhibition_self.clamp(0.0, 1.0)) > 1e-5 {
+                has_incoming_inhib[i] = true;
+            }
+            if tex_inter_bufs[i].is_some() {
+                for j in 0..nc {
+                    if i == j {
+                        continue;
+                    }
+                    let tex_w = ((1.0 - resolved_inhibs[i][j].clamp(0.0, 1.0))
+                        * vdir_unit_inhibs[i][j].clamp(0.0, 1.0))
+                        .clamp(0.0, 1.0);
+                    if tex_w > 1e-5 {
+                        has_incoming_inhib[j] = true;
+                    }
                 }
             }
         }
@@ -2775,10 +3805,10 @@ impl SpectralGpuEngine {
                     let releaser = chromo_layers[i];
                     let tolerance = releaser.inhibition_tolerance.clamp(0.0, 1.0);
                     let dist = i.abs_diff(j);
-                    let weight = match dist {
-                        0 => releaser.inhibition_self,
-                        1 => resolved_inhibs[i].0,
-                        _ => resolved_inhibs[i].1,
+                    let weight = if dist == 0 {
+                        releaser.inhibition_self
+                    } else {
+                        resolved_inhibs[i][j]
                     }
                     .clamp(0.0, 1.0);
                     if weight <= 1e-5 || tolerance <= 1e-5 {
@@ -2818,6 +3848,62 @@ impl SpectralGpuEngine {
                     pass.set_bind_group(0, &bg, &[]);
                     pass.dispatch_workgroups(wg_x, wg_y, 1);
                 }
+                // Superpose unblurred Texture Activation inhibitor release (`y < 1` self, `y > 1` V-DIR inter)
+                for i in 0..nc {
+                    let releaser = chromo_layers[i];
+                    let (tex_buf_opt, tex_weight) = if i == j {
+                        (
+                            tex_self_bufs[i].as_ref(),
+                            (1.0 - releaser.inhibition_self.clamp(0.0, 1.0)).clamp(0.0, 1.0),
+                        )
+                    } else {
+                        (
+                            tex_inter_bufs[i].as_ref(),
+                            ((1.0 - resolved_inhibs[i][j].clamp(0.0, 1.0))
+                                * vdir_unit_inhibs[i][j].clamp(0.0, 1.0))
+                                .clamp(0.0, 1.0),
+                        )
+                    };
+                    let Some(tex_buf) = tex_buf_opt else {
+                        continue;
+                    };
+                    if tex_weight <= 1e-5 {
+                        continue;
+                    }
+                    let u_tex = make_uniform_buf(
+                        &self.device,
+                        "tex_inhib_merge_u",
+                        &DirUniforms {
+                            dims_params: [w as f32, h as f32, 0.0, 0.0],
+                            curve_info: [CURVE_LUT_SAMPLES as f32, CURVE_X_MIN, CURVE_X_MAX, tex_weight],
+                            extra: [
+                                if i == j { 1.0 } else { 0.0 },
+                                HUE_SPEC_LUT_SIZE as f32,
+                                self.d65_sum,
+                                1.0,
+                            ],
+                        },
+                    );
+                    let bg_tex = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                        label: Some("bg_tex_inhib_accum"),
+                        layout: &self.bgl_dir,
+                        entries: &[
+                            entry_buf(0, &u_tex),
+                            entry_buf(1, &chromo_latent_bufs[j]),
+                            entry_buf(2, tex_buf),
+                            entry_buf(3, guide_b_buf),
+                            entry_buf(4, emitted_buf),
+                            entry_buf(5, &raw_d_bufs[j]),
+                            entry_buf(6, dummy_curve_buf),
+                            entry_buf(7, &self.cie_basis_buf),
+                            entry_buf(8, &self.hue_spec_lut_buf),
+                        ],
+                    });
+                    let mut pass = enc.begin_compute_pass(&Default::default());
+                    pass.set_pipeline(&self.pipe_accum_texture_inhib);
+                    pass.set_bind_group(0, &bg_tex, &[]);
+                    pass.dispatch_workgroups(wg_x, wg_y, 1);
+                }
             }
 
             let eff_ca = ch.effective_curve_a();
@@ -2829,12 +3915,11 @@ impl SpectralGpuEngine {
                 ExtrapolationMode::Tangent,
             );
             let eff_cb = ch.effective_curve_b();
-            let cb_data = bake_curve_lut(
+            let cb_data = bake_circular_hue_curve_lut(
                 &eff_cb,
                 CURVE_X_MIN,
                 CURVE_X_MAX,
                 CURVE_LUT_SAMPLES,
-                ExtrapolationMode::HorizontalClamp { min: 0.0, max: 1.0 },
             );
             let ca_buf = self
                 .device
@@ -2896,6 +3981,60 @@ impl SpectralGpuEngine {
         }
     }
 
+    fn compute_single_wl_b_readback(
+        &self,
+        enc: &mut wgpu::CommandEncoder,
+        w: u32,
+        h: u32,
+        layer_resp_buf: &wgpu::Buffer,
+        beam_buf: &wgpu::Buffer,
+        guide_a_buf: &wgpu::Buffer,
+    ) -> Vec<f32> {
+        let wg_x = w.div_ceil(8);
+        let wg_y = h.div_ceil(8);
+        let px_bytes = ((w as usize) * (h as usize) * 4).max(16) as u64;
+        let u_wl = make_uniform_buf(
+            &self.device,
+            "single_wl_u",
+            &LayerOpUniforms {
+                params: [w as f32, h as f32, 0.0, 0.0],
+            },
+        );
+        let bg_wl = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("bg_single_wl_b"),
+            layout: &self.bgl_layer_op,
+            entries: &[
+                entry_buf(0, &u_wl),
+                entry_buf(1, layer_resp_buf),
+                entry_buf(2, beam_buf),
+                entry_buf(3, guide_a_buf),
+            ],
+        });
+        {
+            let mut pass = enc.begin_compute_pass(&Default::default());
+            pass.set_pipeline(&self.pipe_chromo_single_wl_b);
+            pass.set_bind_group(0, &bg_wl, &[]);
+            pass.dispatch_workgroups(wg_x, wg_y, 1);
+        }
+        let staging = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("single_wl_b_staging"),
+            size: px_bytes,
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        enc.copy_buffer_to_buffer(guide_a_buf, 0, &staging, 0, px_bytes);
+        let finished = std::mem::replace(
+            enc,
+            self.device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("optical_post_act_enc"),
+                }),
+        );
+        self.queue.submit(Some(finished.finish()));
+        readback_vec::<f32>(&self.device, &staging)
+            .unwrap_or_else(|_| vec![1.0_f32; (w as usize) * (h as usize)])
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn dispatch_chromogenic_absorb(
         &self,
@@ -2910,6 +4049,7 @@ impl SpectralGpuEngine {
         latent_buf: &wgpu::Buffer,
         guide_a_buf: &wgpu::Buffer,
         guide_b_buf: &wgpu::Buffer,
+        act_buf: Option<&wgpu::Buffer>,
         quality_level: u8,
     ) {
         let wg_x = w.div_ceil(8);
@@ -2963,6 +4103,36 @@ impl SpectralGpuEngine {
             pass.dispatch_workgroups(wg_x, wg_y, 1);
         }
 
+        let (use_factor, factor_buf): (bool, &wgpu::Buffer) = match (use_stray, act_buf) {
+            (true, Some(ab)) => {
+                let u_mul = make_uniform_buf(
+                    &self.device,
+                    "mul_act_u",
+                    &LayerOpUniforms {
+                        params: [w as f32, h as f32, 0.0, 0.0],
+                    },
+                );
+                let bg_mul = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("bg_mul_act"),
+                    layout: &self.bgl_layer_op,
+                    entries: &[
+                        entry_buf(0, &u_mul),
+                        entry_buf(1, dummy_spec_param),
+                        entry_buf(2, ab),
+                        entry_buf(3, guide_b_buf),
+                    ],
+                });
+                let mut pass = enc.begin_compute_pass(&Default::default());
+                pass.set_pipeline(&self.pipe_chromo_mul_factor);
+                pass.set_bind_group(0, &bg_mul, &[]);
+                pass.dispatch_workgroups(wg_x, wg_y, 1);
+                (true, guide_b_buf)
+            }
+            (true, None) => (true, guide_b_buf),
+            (false, Some(ab)) => (true, ab),
+            (false, None) => (false, guide_b_buf),
+        };
+
         let u_abs = make_uniform_buf(
             &self.device,
             "chromo_u",
@@ -2971,7 +4141,7 @@ impl SpectralGpuEngine {
                     w as f32,
                     h as f32,
                     ch.absorption.clamp(0.0, 1.0),
-                    if use_stray { 1.0 } else { 0.0 },
+                    if use_factor { 1.0 } else { 0.0 },
                 ],
             },
         );
@@ -2983,7 +4153,7 @@ impl SpectralGpuEngine {
                 entry_buf(1, layer_resp_buf),
                 entry_buf(2, beam_buf),
                 entry_buf(3, latent_buf),
-                entry_buf(4, guide_b_buf),
+                entry_buf(4, factor_buf),
             ],
         });
         let mut pass = enc.begin_compute_pass(&Default::default());
@@ -3002,11 +4172,135 @@ impl SpectralGpuEngine {
         doc: &EditDocument,
         target_layer_idx: usize,
     ) -> Result<(RenderOutput, DecodedImage), GpuError> {
+        self.render_incident_before_layer_with_gain(img, doc, target_layer_idx, None)
+    }
+
+    /// Quality- and ROI-aware incident light renderer matching the active viewport resolution
+    /// and zoomed ROI (using `full_img` when zoomed or upgraded for fullscreen).
+    /// Returns `(oriented_srgb_preview, unrotated_linear_incident, effective_oriented_roi)`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_incident_before_layer_viewport_roi(
+        &self,
+        base_preview: &DecodedImage,
+        full_img: Option<&DecodedImage>,
+        doc: &EditDocument,
+        target_layer_idx: usize,
+        spec: &ViewportRoiSpec,
+        global_input_meter_gain: f32,
+    ) -> Result<(RenderOutput, DecodedImage, (f32, f32, f32, f32)), GpuError> {
+        let roi_l = spec.roi_left.clamp(0.0, 0.99);
+        let roi_t = spec.roi_top.clamp(0.0, 0.99);
+        let roi_w = spec.roi_w.clamp(0.01, 1.0 - roi_l);
+        let roi_h = spec.roi_h.clamp(0.01, 1.0 - roi_t);
+        let work_px_cap = if spec.max_work_px == 0 {
+            1_500_000_usize
+        } else {
+            (spec.max_work_px as usize).clamp(80_000, 3_600_000)
+        };
+        let short_cap = if spec.viewport_short_px == 0 {
+            base_preview.width.min(base_preview.height).clamp(240, 2400)
+        } else {
+            spec.viewport_short_px.clamp(240, 2400)
+        };
+
+        if !spec.is_zoomed || (roi_w >= 0.98 && roi_h >= 0.98) {
+            let base_short = base_preview.width.min(base_preview.height);
+            let base_px = (base_preview.width.max(1) as usize) * (base_preview.height.max(1) as usize);
+            let use_full = full_img
+                .map(|f| {
+                    short_cap > base_short.saturating_add(16)
+                        && work_px_cap > base_px
+                        && f.width.min(f.height) > base_short
+                })
+                .unwrap_or(false);
+            let src = if use_full {
+                full_img.unwrap()
+            } else {
+                base_preview
+            };
+            let bw = src.width.max(1);
+            let bh = src.height.max(1);
+            let src_short = bw.min(bh);
+            let mut scale = 1.0_f32;
+            if src_short > short_cap {
+                scale = scale.min(short_cap as f32 / src_short as f32);
+            }
+            let cur_px = ((bw as f32 * scale) * (bh as f32 * scale)) as usize;
+            if cur_px > work_px_cap {
+                scale *= (work_px_cap as f32 / cur_px.max(1) as f32).sqrt();
+            }
+            let (out, inc) = if scale < 0.995 {
+                let work_w = ((bw as f32 * scale).round() as u32).clamp(64, bw);
+                let work_h = ((bh as f32 * scale).round() as u32).clamp(64, bh);
+                let scaled = resample_decoded_subrect(src, 0.0, 0.0, 1.0, 1.0, work_w, work_h);
+                self.render_incident_before_layer_with_gain(
+                    &scaled,
+                    doc,
+                    target_layer_idx,
+                    Some(global_input_meter_gain),
+                )?
+            } else {
+                self.render_incident_before_layer_with_gain(
+                    src,
+                    doc,
+                    target_layer_idx,
+                    Some(global_input_meter_gain),
+                )?
+            };
+            return Ok((out, inc, (0.0, 0.0, 1.0, 1.0)));
+        }
+
+        let src = full_img.unwrap_or(base_preview);
+        let q_turns = doc.print.quarter_turns.rem_euclid(4);
+        let (min_sx, min_sy, sub_w_norm, sub_h_norm) = match q_turns {
+            1 => (roi_t, (1.0 - roi_l - roi_w).clamp(0.0, 0.99), roi_h, roi_w),
+            2 => (
+                (1.0 - roi_l - roi_w).clamp(0.0, 0.99),
+                (1.0 - roi_t - roi_h).clamp(0.0, 0.99),
+                roi_w,
+                roi_h,
+            ),
+            3 => ((1.0 - roi_t - roi_h).clamp(0.0, 0.99), roi_l, roi_h, roi_w),
+            _ => (roi_l, roi_t, roi_w, roi_h),
+        };
+        let sub_w_norm = sub_w_norm.clamp(0.005, 1.0 - min_sx);
+        let sub_h_norm = sub_h_norm.clamp(0.005, 1.0 - min_sy);
+
+        let nat_w = (sub_w_norm * src.width.max(1) as f32).round().max(32.0);
+        let nat_h = (sub_h_norm * src.height.max(1) as f32).round().max(32.0);
+        let nat_short = nat_w.min(nat_h);
+        let mut scale = 1.0_f32;
+        if nat_short > short_cap as f32 {
+            scale = scale.min(short_cap as f32 / nat_short);
+        }
+        let est_px = (nat_w * scale) * (nat_h * scale);
+        if est_px > work_px_cap as f32 {
+            scale *= (work_px_cap as f32 / est_px.max(1.0)).sqrt();
+        }
+        let work_w = (nat_w * scale).round().clamp(32.0, src.width.max(32) as f32) as u32;
+        let work_h = (nat_h * scale).round().clamp(32.0, src.height.max(32) as f32) as u32;
+        let cropped = resample_decoded_subrect(src, min_sx, min_sy, sub_w_norm, sub_h_norm, work_w, work_h);
+        let (out, inc) = self.render_incident_before_layer_with_gain(
+            &cropped,
+            doc,
+            target_layer_idx,
+            Some(global_input_meter_gain),
+        )?;
+        Ok((out, inc, (roi_l, roi_t, roi_w, roi_h)))
+    }
+
+    fn render_incident_before_layer_with_gain(
+        &self,
+        img: &DecodedImage,
+        doc: &EditDocument,
+        target_layer_idx: usize,
+        input_meter_gain_override: Option<f32>,
+    ) -> Result<(RenderOutput, DecodedImage), GpuError> {
         let w = img.width;
         let h = img.height;
         let px_count = (w as usize) * (h as usize);
         let prefix_len = target_layer_idx.min(doc.layers.len());
-        let input_meter_gain = compute_input_meter_gain(img, doc);
+        let input_meter_gain = input_meter_gain_override.unwrap_or_else(|| compute_input_meter_gain(img, doc));
         let short_side = w.min(h) as f32;
 
         let src_vec4: Vec<[f32; 4]> = img
@@ -3167,20 +4461,23 @@ impl SpectralGpuEngine {
                         "inc_latent",
                         spec_byte_size,
                     ));
+                    let base_resp = evaluate_sources_base_response(&ch.sources);
                     let resp = evaluate_sources_response(&ch.sources);
                     let stray_w =
-                        evaluate_stray_light_weights(&ch.sources, &resp, ch.stray_light_tolerance);
+                        evaluate_stray_light_weights(&ch.sources, &base_resp, ch.stray_light_tolerance);
                     let ref_e: f32 =
-                        (0..NUM_BANDS).map(|b| resp[b] * basis.d65[b]).sum::<f32>() * 0.5;
+                        (0..NUM_BANDS).map(|b| base_resp[b] * basis.d65[b]).sum::<f32>() * 0.5;
                     chromo_ref_energies.push(ref_e.max(1e-6));
                     let mut resp_vis = [0.0_f32; NUM_BANDS];
                     for b in 0..NUM_BANDS {
-                        resp_vis[b] = resp[b] * band_visual_visibility(b);
+                        resp_vis[b] = base_resp[b] * band_visual_visibility(b);
                     }
-                    let mut packed = [0.0_f32; NUM_BANDS * 3];
+                    let wl_probe = evaluate_single_wavelength_probe(&ch.sources);
+                    let mut packed = [0.0_f32; NUM_BANDS * 4];
                     packed[..NUM_BANDS].copy_from_slice(&resp);
                     packed[NUM_BANDS..NUM_BANDS * 2].copy_from_slice(&stray_w);
-                    packed[NUM_BANDS * 2..].copy_from_slice(&resp_vis);
+                    packed[NUM_BANDS * 2..NUM_BANDS * 3].copy_from_slice(&resp_vis);
+                    packed[NUM_BANDS * 3..].copy_from_slice(&wl_probe);
                     let buf = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                         label: Some("inc_chromo_resp"),
                         contents: bytemuck::cast_slice(&packed),
@@ -3309,6 +4606,7 @@ impl SpectralGpuEngine {
                                     &chromo_latent_bufs[c_idx],
                                     &guide_a_buf,
                                     &guide_b_buf,
+                                    None,
                                     2,
                                 );
                             }
@@ -3479,6 +4777,7 @@ impl SpectralGpuEngine {
                                     &chromo_latent_bufs[c_idx],
                                     &guide_a_buf,
                                     &guide_b_buf,
+                                    None,
                                     2,
                                 );
                             }
@@ -3624,6 +4923,23 @@ impl SpectralGpuEngine {
         emitted_full: &[[f32; 4]],
         request_high_bit: bool,
     ) -> Result<RenderOutput, GpuError> {
+        self.finalize_ideal_sensor_inner(
+            img,
+            doc,
+            emitted_full,
+            request_high_bit,
+            request_high_bit,
+        )
+    }
+
+    fn finalize_ideal_sensor_inner(
+        &self,
+        img: &DecodedImage,
+        doc: &EditDocument,
+        emitted_full: &[[f32; 4]],
+        need_rgba16: bool,
+        need_hdr_linear: bool,
+    ) -> Result<RenderOutput, GpuError> {
         let sw = img.width;
         let sh = img.height;
         let (q_turns, _fine_deg) = doc.print.effective_rotation();
@@ -3652,7 +4968,10 @@ impl SpectralGpuEngine {
         let total_gain = auto_gain * doc.print.exposure_ev.exp2();
 
         let max_buf_bytes = (emitted_full.len() * 16).max((ow as usize) * (oh as usize) * 16);
-        if max_buf_bytes <= 96 * 1024 * 1024 {
+        // While Camera2 is live (background throttled), always finalize on CPU to avoid
+        // allocating large full-res Vulkan storage/readback buffers alongside the camera pipeline.
+        if !photon_core::is_background_throttled() && max_buf_bytes <= 96 * 1024 * 1024 {
+            let _gpu_slot = photon_core::acquire_export_gpu_slot();
             return self.run_sensor_gpu(
                 img,
                 doc,
@@ -3662,7 +4981,8 @@ impl SpectralGpuEngine {
                 ow,
                 oh,
                 total_gain,
-                request_high_bit,
+                need_rgba16,
+                need_hdr_linear,
             );
         }
 
@@ -3675,7 +4995,8 @@ impl SpectralGpuEngine {
             ow,
             oh,
             total_gain,
-            request_high_bit,
+            need_rgba16,
+            need_hdr_linear,
         ))
     }
 
@@ -3690,7 +5011,8 @@ impl SpectralGpuEngine {
         ow: u32,
         oh: u32,
         total_gain: f32,
-        request_high_bit: bool,
+        need_rgba16: bool,
+        need_hdr_linear: bool,
     ) -> Result<RenderOutput, GpuError> {
         let out_px = (ow as usize) * (oh as usize);
         let emitted_buf = self
@@ -3714,9 +5036,17 @@ impl SpectralGpuEngine {
                 usage: wgpu::BufferUsages::STORAGE,
             });
 
-        let out_hdr_buf = make_rw_buffer(&self.device, "out_hdr", out_px * 16);
+        let out_hdr_buf = make_rw_buffer(
+            &self.device,
+            "out_hdr",
+            if need_hdr_linear { out_px * 16 } else { 16 },
+        );
         let out_rgba8_buf = make_rw_buffer(&self.device, "out_rgba8", out_px * 4);
-        let out_rgba16_buf = make_rw_buffer(&self.device, "out_rgba16", out_px * 8);
+        let out_rgba16_buf = make_rw_buffer(
+            &self.device,
+            "out_rgba16",
+            if need_rgba16 { out_px * 8 } else { 16 },
+        );
 
         let cs_id = match doc.print.output_color_space {
             OutputColorSpace::SRgb => 0.0,
@@ -3734,7 +5064,7 @@ impl SpectralGpuEngine {
                 dims: [sw as f32, sh as f32, ow as f32, oh as f32],
                 exposure_dr: [
                     total_gain,
-                    doc.print.dynamic_range_stops.clamp(4.0, 18.0),
+                    doc.print.dynamic_range_stops.clamp(3.0, 32.0),
                     doc.print.resolution_scale.clamp(0.1, 2.0),
                     rot_rad,
                 ],
@@ -3743,11 +5073,20 @@ impl SpectralGpuEngine {
                     doc.print.distortion_strength.clamp(0.0, 1.5),
                     cs_id,
                     q_turns as f32,
-                    if request_high_bit { 1.0 } else { 0.0 },
+                    ((if need_rgba16 { 1_u32 } else { 0_u32 })
+                        | (if need_hdr_linear { 2_u32 } else { 0_u32 })) as f32,
                 ],
                 dist_info: [dist_center[0], dist_center[1], dist_tan[0], dist_tan[1]],
                 roi_xform: [0.0, 0.0, 1.0, 1.0],
-                full_dims: [0.0, 0.0, 0.0, 0.0],
+                full_dims: [
+                    0.0,
+                    0.0,
+                    img.distortion
+                        .as_ref()
+                        .map(|d| d.compute_inscribe_zoom(sw as f32, sh as f32, doc.print.distortion_strength.clamp(0.0, 1.5)))
+                        .unwrap_or(1.0),
+                    0.0,
+                ],
             },
         );
 
@@ -3771,7 +5110,7 @@ impl SpectralGpuEngine {
             mapped_at_creation: false,
         });
 
-        let rb16 = request_high_bit.then(|| {
+        let rb16 = need_rgba16.then(|| {
             self.device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("rb16"),
                 size: (out_px * 8) as u64,
@@ -3779,7 +5118,7 @@ impl SpectralGpuEngine {
                 mapped_at_creation: false,
             })
         });
-        let rbhdr = request_high_bit.then(|| {
+        let rbhdr = need_hdr_linear.then(|| {
             self.device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("rbhdr"),
                 size: (out_px * 16) as u64,
@@ -3824,12 +5163,13 @@ impl SpectralGpuEngine {
     }
 }
 
-fn eval_distortion_uv_cpu(
+fn eval_distortion_uv_cpu_with_zoom(
     uv: [f32; 2],
     sw: u32,
     sh: u32,
     distortion: Option<&photon_core::distortion::LensDistortionModel>,
     strength: f32,
+    zoom_in: f32,
 ) -> (f32, f32) {
     let Some(d) = distortion else {
         return (uv[0], uv[1]);
@@ -3839,27 +5179,26 @@ fn eval_distortion_uv_cpu(
     }
     let aspect_w = sw.max(1) as f32;
     let aspect_h = sh.max(1) as f32;
-    let max_dx = d.center[0].max(1.0 - d.center[0]) * aspect_w;
-    let max_dy = d.center[1].max(1.0 - d.center[1]) * aspect_h;
-    let max_r = (max_dx * max_dx + max_dy * max_dy).sqrt().max(1.0);
+    let z = zoom_in.clamp(0.5, 1.0);
+    let eff_uv = [
+        d.center[0] + (uv[0] - d.center[0]) * z,
+        d.center[1] + (uv[1] - d.center[1]) * z,
+    ];
+    let warped = d.eval_warped_uv_raw(eff_uv, aspect_w, aspect_h, strength);
+    (warped[0], warped[1])
+}
 
-    let delta_u = uv[0] - d.center[0];
-    let delta_v = uv[1] - d.center[1];
-    let px = delta_u * aspect_w;
-    let py = delta_v * aspect_h;
-    let r_norm = ((px * px + py * py).sqrt() / max_r).clamp(0.0, 1.0);
-    let scale = d.eval_radial_scale(r_norm, strength);
-
-    let r2 = r_norm * r_norm;
-    let kt0 = d.tangential[0];
-    let kt1 = d.tangential[1];
-    let dt_x = 2.0 * kt0 * delta_u * delta_v + kt1 * (r2 + 2.0 * delta_u * delta_u);
-    let dt_y = kt0 * (r2 + 2.0 * delta_v * delta_v) + 2.0 * kt1 * delta_u * delta_v;
-
-    (
-        d.center[0] + delta_u * scale + dt_x * strength,
-        d.center[1] + delta_v * scale + dt_y * strength,
-    )
+fn eval_distortion_uv_cpu(
+    uv: [f32; 2],
+    sw: u32,
+    sh: u32,
+    distortion: Option<&photon_core::distortion::LensDistortionModel>,
+    strength: f32,
+) -> (f32, f32) {
+    let zoom_in = distortion
+        .map(|d| d.compute_inscribe_zoom(sw.max(1) as f32, sh.max(1) as f32, strength))
+        .unwrap_or(1.0);
+    eval_distortion_uv_cpu_with_zoom(uv, sw, sh, distortion, strength, zoom_in)
 }
 
 fn resample_decoded_subrect(
@@ -4023,9 +5362,10 @@ fn run_sensor_cpu_parallel(
     ow: u32,
     oh: u32,
     total_gain: f32,
-    request_high_bit: bool,
+    need_rgba16: bool,
+    need_hdr_linear: bool,
 ) -> RenderOutput {
-    let dr_stops = doc.print.dynamic_range_stops.clamp(4.0, 18.0);
+    let dr_stops = doc.print.dynamic_range_stops.clamp(3.0, 32.0);
     let res_scale = doc.print.resolution_scale.clamp(0.1, 2.0);
     let (cl, ct, cw, ch_crop) = doc.print.effective_crop();
     let (q_turns, fine_deg) = doc.print.effective_rotation();
@@ -4035,6 +5375,11 @@ fn run_sensor_cpu_parallel(
     let sn_r = rot_rad.sin();
     let aspect = rot_w as f32 / (rot_h as f32).max(1.0);
     let dist_strength = doc.print.distortion_strength.clamp(0.0, 1.5);
+    let dist_zoom_in = img
+        .distortion
+        .as_ref()
+        .map(|d| d.compute_inscribe_zoom(sw.max(1) as f32, sh.max(1) as f32, dist_strength))
+        .unwrap_or(1.0);
     let cs = doc.print.output_color_space;
 
     let sample_emitted = |u: f32, v: f32| -> [f32; 3] {
@@ -4059,16 +5404,57 @@ fn run_sensor_cpu_parallel(
         out
     };
 
+    let sample_emitted_catmull_rom = |u: f32, v: f32| -> [f32; 3] {
+        let fx = u.clamp(0.0, 1.0) * (sw - 1) as f32;
+        let fy = v.clamp(0.0, 1.0) * (sh - 1) as f32;
+        let ix = fx.floor() as isize;
+        let iy = fy.floor() as isize;
+        let tx = fx - ix as f32;
+        let ty = fy - iy as f32;
+        let cr = |t: f32| -> [f32; 4] {
+            let t2 = t * t;
+            let t3 = t2 * t;
+            [
+                -0.5 * t + t2 - 0.5 * t3,
+                1.0 - 2.5 * t2 + 1.5 * t3,
+                0.5 * t + 2.0 * t2 - 1.5 * t3,
+                -0.5 * t2 + 0.5 * t3,
+            ]
+        };
+        let wx = cr(tx);
+        let wy = cr(ty);
+        let max_x = (sw as isize) - 1;
+        let max_y = (sh as isize) - 1;
+        let mut acc = [0.0_f32; 3];
+        for j in -1_isize..=2 {
+            let yy = (iy + j).clamp(0, max_y) as usize;
+            let wj = wy[(j + 1) as usize];
+            let mut row_acc = [0.0_f32; 3];
+            for i in -1_isize..=2 {
+                let xx = (ix + i).clamp(0, max_x) as usize;
+                let wi = wx[(i + 1) as usize];
+                let p = emitted_full[yy * sw as usize + xx];
+                row_acc[0] += p[0] * wi;
+                row_acc[1] += p[1] * wi;
+                row_acc[2] += p[2] * wi;
+            }
+            acc[0] += row_acc[0] * wj;
+            acc[1] += row_acc[1] * wj;
+            acc[2] += row_acc[2] * wj;
+        }
+        [acc[0].max(0.0), acc[1].max(0.0), acc[2].max(0.0)]
+    };
+
     let rows: Vec<(Vec<u8>, Vec<u16>, Vec<[f32; 4]>)> = (0..oh)
         .into_par_iter()
         .map(|oy| {
             let mut r8 = Vec::with_capacity(ow as usize * 4);
-            let mut r16 = if request_high_bit {
+            let mut r16 = if need_rgba16 {
                 Vec::with_capacity(ow as usize * 4)
             } else {
                 Vec::new()
             };
-            let mut rhdr = if request_high_bit {
+            let mut rhdr = if need_hdr_linear {
                 Vec::with_capacity(ow as usize)
             } else {
                 Vec::new()
@@ -4095,21 +5481,14 @@ fn run_sensor_cpu_parallel(
                     _ => (ou, ov),
                 };
 
-                let (su, sv) = if let (Some(d), true) = (&img.distortion, dist_strength > 1e-6) {
-                    let dx = (bu - d.center[0]) * sw as f32;
-                    let dy = (bv - d.center[1]) * sh as f32;
-                    let max_dx = d.center[0].max(1.0 - d.center[0]) * sw as f32;
-                    let max_dy = d.center[1].max(1.0 - d.center[1]) * sh as f32;
-                    let max_r = (max_dx * max_dx + max_dy * max_dy).sqrt().max(1.0);
-                    let r_norm = (dx * dx + dy * dy).sqrt() / max_r;
-                    let scale = d.eval_radial_scale(r_norm, dist_strength);
-                    (
-                        d.center[0] + (bu - d.center[0]) * scale,
-                        d.center[1] + (bv - d.center[1]) * scale,
-                    )
-                } else {
-                    (bu, bv)
-                };
+                let (su, sv) = eval_distortion_uv_cpu_with_zoom(
+                    [bu, bv],
+                    sw,
+                    sh,
+                    img.distortion.as_ref(),
+                    dist_strength,
+                    dist_zoom_in,
+                );
 
                 let rec = if res_scale < 0.98 {
                     let step_u = cw / (ow as f32).max(1.0);
@@ -4127,6 +5506,8 @@ fn run_sensor_cpu_parallel(
                         }
                     }
                     [acc[0] / 9.0, acc[1] / 9.0, acc[2] / 9.0]
+                } else if dist_strength.abs() > 1e-6 || rot_rad.abs() > 1e-6 {
+                    sample_emitted_catmull_rom(su, sv)
                 } else {
                     sample_emitted(su, sv)
                 };
@@ -4157,11 +5538,13 @@ fn run_sensor_cpu_parallel(
                 r8.push(((enc[2] + dither).clamp(0.0, 1.0) * 255.0).round() as u8);
                 r8.push(255);
 
-                if request_high_bit {
+                if need_rgba16 {
                     r16.push((enc[0].clamp(0.0, 1.0) * 65535.0).round() as u16);
                     r16.push((enc[1].clamp(0.0, 1.0) * 65535.0).round() as u16);
                     r16.push((enc[2].clamp(0.0, 1.0) * 65535.0).round() as u16);
                     r16.push(65535);
+                }
+                if need_hdr_linear {
                     rhdr.push([hdr[0], hdr[1], hdr[2], 1.0]);
                 }
             }
@@ -4170,9 +5553,9 @@ fn run_sensor_cpu_parallel(
         .collect();
 
     let mut rgba8 = Vec::with_capacity(ow as usize * oh as usize * 4);
-    let mut rgba16 = request_high_bit.then(|| Vec::with_capacity(ow as usize * oh as usize * 4));
+    let mut rgba16 = need_rgba16.then(|| Vec::with_capacity(ow as usize * oh as usize * 4));
     let mut hdr_linear_rec2020 =
-        request_high_bit.then(|| Vec::with_capacity(ow as usize * oh as usize));
+        need_hdr_linear.then(|| Vec::with_capacity(ow as usize * oh as usize));
     for (r8, r16, rhdr) in rows {
         rgba8.extend_from_slice(&r8);
         if let Some(dst16) = &mut rgba16 {
@@ -4204,14 +5587,21 @@ fn neutral_drt_channel_cpu(x_in: f32, dr_stops: f32) -> f32 {
     if x <= 1e-7 {
         return 0.0;
     }
+    let dr = dr_stops.clamp(3.0, 32.0);
     let mid = 0.184;
     let head = 1.0 - mid;
-    let gamma = (1.04 - (dr_stops - 11.0) * 0.025).clamp(0.88, 1.25);
+    let gamma = if dr <= 11.0 {
+        1.04 + (11.0 - dr) * 0.095
+    } else {
+        (1.04 - (dr - 11.0) * 0.029).clamp(0.42, 1.04)
+    };
     if x <= mid {
         return mid * (x / mid).powf(gamma);
     }
-    let p = (3.4 - (dr_stops - 11.0) * 0.34).clamp(1.35, 6.0);
-    let u_val = (gamma * (x - mid)) / head;
+    let p = (3.4 - (dr - 11.0) * 0.34).clamp(1.15, 8.0);
+    let u_raw = (gamma * (x - mid)) / head;
+    let k = (dr - 11.0).max(0.0) * 0.18;
+    let u_val = if k > 1e-4 { (1.0 + k * u_raw).ln() / k } else { u_raw };
     let shoulder = u_val / (1.0 + u_val.powf(p)).powf(1.0 / p);
     mid + head * shoulder
 }

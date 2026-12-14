@@ -50,7 +50,12 @@ fn eval_curve_b_clamped(x: f32) -> f32 {
     }
     let pos = (x - x_min) / step;
     let i0 = min(u32(floor(pos)), n - 2u);
-    return mix(curve_b_lut[i0], curve_b_lut[i0 + 1u], pos - f32(i0));
+    let h0 = curve_b_lut[i0];
+    let h1 = curve_b_lut[i0 + 1u];
+    var dh = h1 - h0;
+    if (dh > 0.5) { dh = dh - 1.0; }
+    if (dh < -0.5) { dh = dh + 1.0; }
+    return fract(h0 + dh * (pos - f32(i0)) + 1.0);
 }
 
 // Computes gain-scaled, band-normalized inhibitor release D_i = E_i / (E_i + 0.184) in [0, 1).
@@ -148,6 +153,29 @@ fn accumulate_competitive(@builtin(global_invocation_id) gid: vec3<u32>) {
     let u_norm = clamp(excess / max(1.0 - tau, 0.05), 0.0, 1.0);
     let g = (u_norm * u_norm) / (u_norm * u_norm + (1.0 - u_norm) * 0.28 + 1e-6);
     let supp = clamp(strength * g, 0.0, 1.0);
+    let old_s = clamp(scalar_b[idx], 0.0, 1.0);
+    scalar_b[idx] = clamp(old_s + supp - old_s * supp, 0.0, 1.0);
+}
+
+// Accumulates Texture Activation inhibitor release directly (unblurred) onto receiver j's
+// suppression buffer `scalar_b` via probabilistic union `old_s + supp - old_s * supp`.
+// `scalar_a` holds per-pixel `tex_self` or `tex_inter` in [0, 1]; `u.curve_info.w` holds strength in [0, 1].
+@compute @workgroup_size(8, 8, 1)
+fn accumulate_texture_inhib(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let w = u32(u.dims_params.x);
+    let h = u32(u.dims_params.y);
+    if (gid.x >= w || gid.y >= h) { return; }
+    let idx = gid.y * w + gid.x;
+
+    let strength = clamp(u.curve_info.w, 0.0, 1.0);
+    if (strength <= 1e-5) {
+        return;
+    }
+    let m = clamp(scalar_a[idx], 0.0, 1.0);
+    let supp = clamp(strength * m, 0.0, 1.0);
+    if (supp <= 1e-6) {
+        return;
+    }
     let old_s = clamp(scalar_b[idx], 0.0, 1.0);
     scalar_b[idx] = clamp(old_s + supp - old_s * supp, 0.0, 1.0);
 }

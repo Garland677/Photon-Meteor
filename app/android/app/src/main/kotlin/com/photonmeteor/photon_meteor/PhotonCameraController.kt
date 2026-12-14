@@ -1,0 +1,7696 @@
+package com.photonmeteor.photon_meteor
+
+import android.Manifest
+import android.annotation.SuppressLint
+import android.app.Activity
+import android.content.ContentValues
+import android.content.Context
+import android.content.pm.PackageManager
+import android.graphics.Bitmap
+import android.graphics.ImageFormat
+import android.graphics.Rect
+import android.graphics.SurfaceTexture
+import android.hardware.camera2.CameraCaptureSession
+import android.hardware.camera2.CameraCharacteristics
+import android.hardware.camera2.CameraDevice
+import android.hardware.camera2.CameraManager
+import android.hardware.camera2.CameraMetadata
+import android.hardware.camera2.CaptureRequest
+import android.hardware.camera2.CaptureResult
+import android.hardware.camera2.DngCreator
+import android.hardware.camera2.TotalCaptureResult
+import android.hardware.camera2.params.MeteringRectangle
+import android.hardware.camera2.params.OutputConfiguration
+import android.hardware.camera2.params.DynamicRangeProfiles
+import android.hardware.camera2.params.SessionConfiguration
+import android.hardware.camera2.params.TonemapCurve
+import android.location.Location
+import android.location.LocationManager
+import android.media.ExifInterface
+import android.media.Image
+import android.media.ImageReader
+import android.net.Uri
+import android.os.Build
+import android.os.CancellationSignal
+import android.os.Environment
+import android.os.Handler
+import android.os.HandlerThread
+import android.os.Process
+import android.provider.MediaStore
+import android.util.Size
+import android.view.OrientationEventListener
+import android.view.Surface
+import androidx.core.content.ContextCompat
+import io.flutter.plugin.common.MethodChannel
+import io.flutter.view.TextureRegistry
+import java.io.File
+import java.io.FileOutputStream
+import java.io.RandomAccessFile
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
+import kotlin.math.abs
+import kotlin.math.exp
+import kotlin.math.hypot
+import kotlin.math.ln
+import kotlin.math.log2
+import kotlin.math.max
+import kotlin.math.min
+import kotlin.math.pow
+import kotlin.math.roundToInt
+import kotlin.math.roundToLong
+
+class PhotonCameraController(
+    private val activity: Activity,
+    private val textureRegistry: TextureRegistry,
+    private val channel: MethodChannel,
+) {
+    data class LensCandidate(
+        val id: String,
+        val openCameraId: String,
+        val supportsRaw: Boolean,
+        val focal35mm: Double,
+        val maxPixels: Long,
+        val score: Int,
+        val zoomRatioOverride: Float? = null,
+        val physicalCameraId: String? = null,
+        val wbGainR: Double = 1.0,
+        val wbGainB: Double = 1.0,
+        val facing: String = "back",
+    )
+
+    data class LensInfo(
+        val id: String,
+        val label: String,
+        val zoomRatio: Double,
+        val supportsRaw: Boolean,
+        val focal35mm: Double,
+        val candidates: List<LensCandidate> = emptyList(),
+        val facing: String = "back",
+    )
+
+    private enum class AfAeLockMode {
+        AUTO,
+        TAP_TEMPORARY,
+        PERMANENT,
+    }
+
+    private data class SubPreviewFrame(
+        val width: Int,
+        val height: Int,
+        val rgba: ByteArray,
+        val previewAvgLinY: Double,
+        val exposureNs: Long,
+        val capturedMs: Long = System.currentTimeMillis(),
+        val usedTonemapInverse: Boolean = false,
+        val yuvLayoutInfo: String = "",
+    )
+
+    private val cameraManager: CameraManager =
+        activity.getSystemService(Context.CAMERA_SERVICE) as CameraManager
+    private var cameraThread: HandlerThread? = null
+    private var cameraHandler: Handler? = null
+    private var subPreviewThread: HandlerThread? = null
+    private var subPreviewHandler: Handler? = null
+    private val ioExecutor = Executors.newFixedThreadPool(2) { r ->
+        Thread({
+            try {
+                Process.setThreadPriority(Process.THREAD_PRIORITY_BACKGROUND)
+            } catch (_: Throwable) {}
+            r.run()
+        }, "PhotonCameraIO").apply { priority = Thread.MIN_PRIORITY + 1 }
+    }
+
+    private var textureEntry: TextureRegistry.SurfaceTextureEntry? = null
+    private val openGeneration = AtomicLong(0L)
+    private var previewSurface: Surface? = null
+
+    /** Must be called on UI thread. Reuses existing SurfaceTextureEntry unless null or released. */
+    private fun ensureValidTextureEntryOnUi(): TextureRegistry.SurfaceTextureEntry {
+        val existing = textureEntry
+        if (existing != null) {
+            val released = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                try { existing.surfaceTexture().isReleased } catch (_: Throwable) { true }
+            } else {
+                false
+            }
+            if (!released) return existing
+            try { existing.release() } catch (_: Exception) {}
+            textureEntry = null
+        }
+        val created = textureRegistry.createSurfaceTexture()
+        textureEntry = created
+        return created
+    }
+    private var cameraDevice: CameraDevice? = null
+    private var captureSession: CameraCaptureSession? = null
+    private var stillReader: ImageReader? = null
+    private val stillReaderLock = Object()
+    private val stillReaderInFlightCount = java.util.IdentityHashMap<ImageReader, Int>()
+    private val stillReaderPendingClose =
+        java.util.Collections.newSetFromMap(java.util.IdentityHashMap<ImageReader, Boolean>())
+
+    private fun retainStillReaderForImage(reader: ImageReader?) {
+        if (reader == null) return
+        synchronized(stillReaderLock) {
+            stillReaderInFlightCount[reader] = (stillReaderInFlightCount[reader] ?: 0) + 1
+        }
+    }
+
+    private fun releaseStillReaderForImage(reader: ImageReader?) {
+        if (reader == null) return
+        var shouldClose = false
+        synchronized(stillReaderLock) {
+            val next = (stillReaderInFlightCount[reader] ?: 0) - 1
+            if (next <= 0) {
+                stillReaderInFlightCount.remove(reader)
+                if (stillReaderPendingClose.remove(reader)) {
+                    shouldClose = true
+                }
+            } else {
+                stillReaderInFlightCount[reader] = next
+            }
+        }
+        if (shouldClose) {
+            try { reader.close() } catch (_: Exception) {}
+        }
+    }
+
+    private fun closeStillReaderSafely(reader: ImageReader?) {
+        if (reader == null) return
+        try { reader.setOnImageAvailableListener(null, null) } catch (_: Exception) {}
+        var closeNow = false
+        synchronized(stillReaderLock) {
+            val inflight = stillReaderInFlightCount[reader] ?: 0
+            if (inflight > 0) {
+                stillReaderPendingClose.add(reader)
+            } else {
+                stillReaderPendingClose.remove(reader)
+                closeNow = true
+            }
+        }
+        if (closeNow) {
+            try { reader.close() } catch (_: Exception) {}
+        }
+    }
+    private var subPreviewReader: ImageReader? = null
+
+    private var activeLensId: String? = null
+    private var activeOpenCameraId: String? = null
+    private var activeChars: CameraCharacteristics? = null
+    private var activeStillChars: CameraCharacteristics? = null
+    private var activePhysicalCameraId: String? = null
+    private var activeSupportsRaw: Boolean = false
+    private var activeZoomRatio: Float? = null
+    @Volatile private var activeWbGainR: Double = 1.0
+    @Volatile private var activeWbGainB: Double = 1.0
+    private var sensorOrientation: Int = 90
+    @Volatile private var activeLensFacing: Int = CameraCharacteristics.LENS_FACING_BACK
+    @Volatile private var deviceRotationDeg: Int = 0
+    private var orientationListener: OrientationEventListener? = null
+    private var previewSize: Size = Size(1440, 1080)
+    private var availableLenses: List<LensInfo> = emptyList()
+
+    // Exposure & AF/AE state
+    private var evSteps: Int = 0
+    // Adaptive Auto-AE zero-point compensation for OEM HALs that intentionally underexpose
+    // RAW by 1.0-1.5 EV assuming their own DRC/LTM tonemap will lift midtones.
+    @Volatile private var autoMeterBiasSteps: Int = 0
+    // Auto dark slow-shutter assist: aggressively extends Auto shutter up to 1/10s (100ms)
+    // whenever Auto equivalent ISO exceeds 400 so dark scenes trade high ISO noise for 1/10s
+    // shutter with smooth closed-loop exposure tracking and hysteresis exit.
+    @Volatile private var autoDarkSlowShutterActive: Boolean = false
+    @Volatile private var autoDarkShutterNs: Long = 0L
+    @Volatile private var autoDarkIso: Int = 0
+    @Volatile private var autoDarkBoost: Int = 100
+    @Volatile private var autoDarkLowCount: Int = 0
+    @Volatile private var lastAutoDarkAdjustMs: Long = 0L
+    @Volatile private var autoDarkLastDir: Int = 0
+    @Volatile private var autoDarkLastDirMs: Long = 0L
+    @Volatile private var autoDarkHoldUntilMs: Long = 0L
+    @Volatile private var autoDarkHoldRefY: Double = 0.0
+
+    private fun clearAutoDarkSlowShutter() {
+        autoDarkSlowShutterActive = false
+        autoDarkShutterNs = 0L
+        autoDarkIso = 0
+        autoDarkBoost = 100
+        autoDarkLowCount = 0
+        lastAutoDarkAdjustMs = 0L
+        autoDarkLastDir = 0
+        autoDarkLastDirMs = 0L
+        autoDarkHoldUntilMs = 0L
+        autoDarkHoldRefY = 0.0
+    }
+    @Volatile private var lastAutoMeterAdjustMs: Long = 0L
+    private var manualShutterNs: Long? = null // null => Auto shutter
+    private var manualIso: Int? = null        // null => Auto ISO (total equivalent ISO)
+    @Volatile private var autoCompensatedTotalIso: Double = 200.0
+    @Volatile private var autoCompensatedShutterNs: Double = 10_000_000.0
+    @Volatile private var manualAnchorProduct: Double = 2_000_000_000.0
+    @Volatile private var manualAnchorEvSteps: Int = 0
+    @Volatile private var lastAeExposureNs: Long = 10_000_000L // 1/100s fallback
+    @Volatile private var lastPreviewNeutral: DoubleArray? = null
+    @Volatile private var lastPreviewAwbGains: DoubleArray? = null
+    @Volatile private var lastAeIso: Int = 200
+    @Volatile private var lastAePostRawBoost: Int = 100
+    @Volatile private var lastAeHasTelemetry: Boolean = false
+    @Volatile private var cachedLocation: Location? = null
+    @Volatile private var locationCancelSignal: CancellationSignal? = null
+    @Volatile private var lastTelemetryPushMs: Long = 0L
+    @Volatile private var lastPushedExposureNs: Long = 0L
+    @Volatile private var lastPushedIso: Int = 0
+    @Volatile private var lastPreviewAvgLinY: Double = 0.184
+    private val srgbToLinLut: DoubleArray = DoubleArray(256) { i ->
+        val s = i / 255.0
+        if (s <= 0.04045) s / 12.92 else ((s + 0.055) / 1.055).pow(2.4)
+    }
+    // Fallback inverse-ISP LUT used ONLY when HAL does not report TONEMAP_CURVE
+    private val fallbackInvIspLinLut: DoubleArray = DoubleArray(256) { i ->
+        val lin = srgbToLinLut[i]
+        if (lin <= 1e-6) 0.0 else (0.16 * (lin / 0.16).pow(0.78)).coerceIn(0.0, 1.0)
+    }
+    // Fixed deterministic sRGB OETF curve to disable HAL dynamic LTM/shadow-boost in Auto preview
+    private val standardSrgbTonemapCurve: TonemapCurve by lazy {
+        val pts = FloatArray(34)
+        for (i in 0 until 17) {
+            val x = i / 16.0f
+            val y = if (x <= 0.0031308f) {
+                (12.92f * x).coerceIn(0.0f, 1.0f)
+            } else {
+                (1.055f * x.toDouble().pow(1.0 / 2.4).toFloat() - 0.055f).coerceIn(0.0f, 1.0f)
+            }
+            pts[i * 2] = x
+            pts[i * 2 + 1] = y
+        }
+        TonemapCurve(pts, pts, pts)
+    }
+    private val fallbackInvIspRemapU8: ByteArray = ByteArray(256) { i ->
+        val lin = fallbackInvIspLinLut[i]
+        val srgb = if (lin <= 0.0031308) 12.92 * lin else 1.055 * lin.pow(1.0 / 2.4) - 0.055
+        (srgb.coerceIn(0.0, 1.0) * 255.0).roundToInt().coerceIn(0, 255).toByte()
+    }
+    @Volatile private var lockMode: AfAeLockMode = AfAeLockMode.AUTO
+    private var afRegion: MeteringRectangle? = null
+    private var aeRegion: MeteringRectangle? = null
+
+    private enum class FlashPrepState(val wire: String) {
+        OFF("off"),
+        PREPARING("preparing"),
+        READY("ready"),
+    }
+
+    @Volatile private var flashPrepState: FlashPrepState = FlashPrepState.OFF
+    @Volatile private var flashTorchActive: Boolean = false
+    @Volatile private var flashCaptureActive: Boolean = false
+    @Volatile private var flashMeasuredExposureNs: Long = 0L
+    @Volatile private var flashMeasuredIso: Int = 0
+    @Volatile private var flashMeasuredPostRawBoost: Int = 100
+    @Volatile private var flashPrepStartedMs: Long = 0L
+    @Volatile private var flashPrepStableFrames: Int = 0
+    @Volatile private var flashPrepPrevExpNs: Long = 0L
+    @Volatile private var flashPrepPrevIso: Int = 0
+    @Volatile private var flashPrepWaitAf: Boolean = true
+    @Volatile private var flashPrepAfTriggered: Boolean = false
+    @Volatile private var flashPrepAfTriggerMs: Long = 0L
+    @Volatile private var flashPrepSawActiveScan: Boolean = false
+    private var flashPrepAfStartRunnable: Runnable? = null
+    private var flashPrepTimeoutRunnable: Runnable? = null
+    @Volatile private var flashWarmupSkipLitFrames: Int = 0
+    @Volatile private var flashWarmupWaitFrames: Int = 0
+    @Volatile private var flashCaptureMinSensorTs: Long = 0L
+    @Volatile private var flashCaptureSeq: Long = 0L
+    @Volatile private var activeFlashCaptureTag: String? = null
+    @Volatile private var flashCaptureStartedMs: Long = 0L
+    private var flashWarmupCallback: (() -> Unit)? = null
+    private var flashWarmupTimeoutRunnable: Runnable? = null
+
+    private fun isFlashLitResult(request: CaptureRequest, result: TotalCaptureResult): Boolean {
+        val expectedTag = activeFlashCaptureTag
+        if (expectedTag != null) {
+            return request.tag == expectedTag
+        }
+        val reqFlash = request.get(CaptureRequest.FLASH_MODE)
+        val resFlash = result.get(CaptureResult.FLASH_MODE)
+        return reqFlash == CameraMetadata.FLASH_MODE_TORCH ||
+            resFlash == CameraMetadata.FLASH_MODE_TORCH
+    }
+
+    private fun restorePreviewAfterCapture() {
+        flashCaptureActive = false
+        flashTorchActive = false
+        flashWarmupSkipLitFrames = 0
+        flashWarmupWaitFrames = 0
+        flashCaptureMinSensorTs = 0L
+        activeFlashCaptureTag = null
+        if (flashPrepState == FlashPrepState.READY) {
+            clearLockedAeSnapshot()
+        }
+        updateRepeatingPreview(triggerAf = false)
+    }
+
+    private fun notifyFlashState(state: FlashPrepState) {
+        activity.runOnUiThread {
+            try {
+                channel.invokeMethod("onFlashStateChanged", mapOf("state" to state.wire))
+            } catch (_: Exception) {}
+        }
+    }
+
+    private fun resetFlashStateLocked(notify: Boolean = true) {
+        flashPrepAfStartRunnable?.let { cameraHandler?.removeCallbacks(it) }
+        flashPrepAfStartRunnable = null
+        flashPrepTimeoutRunnable?.let { cameraHandler?.removeCallbacks(it) }
+        flashPrepTimeoutRunnable = null
+        flashPrepAfTriggered = false
+        flashPrepAfTriggerMs = 0L
+        flashPrepSawActiveScan = false
+        flashWarmupTimeoutRunnable?.let { cameraHandler?.removeCallbacks(it) }
+        flashWarmupTimeoutRunnable = null
+        flashWarmupSkipLitFrames = 0
+        flashWarmupWaitFrames = 0
+        flashCaptureMinSensorTs = 0L
+        activeFlashCaptureTag = null
+        flashWarmupCallback = null
+        val changed = flashPrepState != FlashPrepState.OFF || flashTorchActive || flashCaptureActive
+        flashPrepState = FlashPrepState.OFF
+        flashTorchActive = false
+        flashCaptureActive = false
+        flashMeasuredExposureNs = 0L
+        flashMeasuredIso = 0
+        flashMeasuredPostRawBoost = 100
+        flashPrepStableFrames = 0
+        flashPrepPrevExpNs = 0L
+        flashPrepPrevIso = 0
+        if (notify && changed) {
+            notifyFlashState(FlashPrepState.OFF)
+        }
+    }
+
+    private fun completeFlashPrepareLocked(expNs: Long?, iso: Int?, postRawBoost: Int?) {
+        if (flashPrepState != FlashPrepState.PREPARING) return
+        flashPrepAfStartRunnable?.let { cameraHandler?.removeCallbacks(it) }
+        flashPrepAfStartRunnable = null
+        flashPrepTimeoutRunnable?.let { cameraHandler?.removeCallbacks(it) }
+        flashPrepTimeoutRunnable = null
+        flashPrepAfTriggered = false
+        flashPrepAfTriggerMs = 0L
+        flashPrepSawActiveScan = false
+        val effExp = (expNs?.takeIf { it > 0L } ?: lastAeExposureNs).coerceAtLeast(1_000_000L)
+        val effIso = (iso?.takeIf { it > 0 } ?: lastAeIso).coerceAtLeast(50)
+        val effBoost = (postRawBoost ?: lastAePostRawBoost).coerceIn(100, 1600)
+        flashMeasuredExposureNs = effExp
+        flashMeasuredIso = effIso
+        flashMeasuredPostRawBoost = effBoost
+        flashTorchActive = false
+        flashPrepState = FlashPrepState.READY
+        // Hold AF locked at flash-measured focus position while torch is off in standby.
+        lockMode = AfAeLockMode.PERMANENT
+        clearLockedAeSnapshot()
+        updateRepeatingPreview(triggerAf = false)
+        notifyFlashState(FlashPrepState.READY)
+    }
+    @Volatile private var tapLockTimestampMs: Long = 0L
+    @Volatile private var lockedLumaGrid: FloatArray? = null
+    @Volatile private var tapLockChangeStreak: Int = 0
+    @Volatile private var lockedAeHoldActive: Boolean = false
+    @Volatile private var lockedAeUseManualHold: Boolean = false
+    @Volatile private var lockedAeExposureNs: Long = 0L
+    @Volatile private var lockedAeIso: Int = 0
+    @Volatile private var lockedAePostRawBoost: Int = 100
+    @Volatile private var lockedAeEvSteps: Int = 0
+    private var splitAeRelockRunnable: Runnable? = null
+
+    // Sub-preview 2fps state
+    private val latestSubFrame = AtomicReference<SubPreviewFrame?>(null)
+    private val lastPreviewSnapshot = AtomicReference<SubPreviewFrame?>(null)
+    @Volatile private var lastSubFrameMs: Long = 0L
+    @Volatile private var subPreviewIntervalMs: Long = 85L
+    @Volatile private var lastPreviewCaptureResult: TotalCaptureResult? = null
+    @Volatile private var lastPreviewTonemapRemapU8: ByteArray? = null
+    @Volatile private var lastPreviewTonemapLinLut: DoubleArray? = null
+    @Volatile private var lastPreviewTonemapPoints: Int = 0
+    @Volatile private var lastPreviewNeutralIsPhysical: Boolean = false
+    @Volatile private var lastPreviewDynBl: Double? = null
+    @Volatile private var cameraSessionOpenedMs: Long = 0L
+    @Volatile private var subPreviewDisabledByFallback: Boolean = false
+    @Volatile private var previewBoundToPhysical: Boolean = false
+    @Volatile private var customLensOverrides: List<LensInfo>? = null
+    private val capturingNow = AtomicBoolean(false)
+    @Volatile private var captureStartedMs: Long = 0L
+    @Volatile private var pendingManualShutterNs: Long? = null
+    @Volatile private var hasPendingManualShutter: Boolean = false
+
+    private fun clearLockedAeSnapshot() {
+        lockedAeHoldActive = false
+        lockedAeUseManualHold = false
+        lockedAeExposureNs = 0L
+        lockedAeIso = 0
+        lockedAePostRawBoost = 100
+        lockedAeEvSteps = 0
+    }
+
+    private fun latchLockedAeSnapshot(
+        expNs: Long = lastAeExposureNs,
+        iso: Int = lastAeIso,
+        postRawBoost: Int = lastAePostRawBoost,
+    ) {
+        if (manualShutterNs != null || manualIso != null) {
+            clearLockedAeSnapshot()
+            return
+        }
+        if (expNs <= 0L || iso <= 0) return
+        val sensorChars = activeStillChars ?: activeChars
+        val (effExpMinNs, effExpMaxNs) = resolveEffectiveExposureRange()
+        val isoRange = sensorChars?.get(CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE)
+            ?: activeChars?.get(CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE)
+        val boostRange = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+            sensorChars?.get(CameraCharacteristics.CONTROL_POST_RAW_SENSITIVITY_BOOST_RANGE)
+                ?: activeChars?.get(CameraCharacteristics.CONTROL_POST_RAW_SENSITIVITY_BOOST_RANGE)
+        } else null
+        val clampedExp = expNs.coerceIn(effExpMinNs, effExpMaxNs)
+        val safeBoost = postRawBoost.coerceIn(100, 1600)
+        val effIsoRaw = (iso.toDouble() * (safeBoost / 100.0)).roundToInt().coerceAtLeast(1)
+        val maxBoostAvail = boostRange?.upper ?: 100
+        val isoClampedUnrecoverable =
+            (isoRange != null && effIsoRaw > (isoRange.upper * 1.15).roundToInt() && maxBoostAvail <= 100)
+        lockedAeExposureNs = clampedExp
+        lockedAeIso = iso
+        lockedAePostRawBoost = safeBoost
+        lockedAeEvSteps = evSteps
+        lockedAeUseManualHold = !isoClampedUnrecoverable
+        lockedAeHoldActive = true
+    }
+
+    private fun captureManualAnchorFromAuto() {
+        val effPreviewIso = lastAeIso.toDouble() * (lastAePostRawBoost.coerceIn(100, 1600) / 100.0)
+        manualAnchorProduct = (lastAeExposureNs.toDouble() * effPreviewIso).coerceAtLeast(1.0)
+        manualAnchorEvSteps = evSteps
+    }
+
+    private fun currentTargetManualProduct(): Double {
+        val evStep = activeChars?.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_STEP)?.toDouble() ?: (1.0 / 3.0)
+        val evDeltaStops = (evSteps - manualAnchorEvSteps) * evStep
+        return (manualAnchorProduct * 2.0.pow(evDeltaStops)).coerceAtLeast(1.0)
+    }
+
+    private fun recomputeLinkedManualValues() {
+        val targetProduct = currentTargetManualProduct()
+        val mShutter = manualShutterNs
+        val mIso = manualIso
+        if (mShutter != null && mShutter > 0L && mIso == null) {
+            val (effExpMinNs, effExpMaxNs) = resolveEffectiveExposureRange()
+            val (minIso, maxTotalIso) = resolveEffectiveIsoRange()
+            val clampedExp = mShutter.coerceIn(effExpMinNs, effExpMaxNs)
+            autoCompensatedTotalIso = (targetProduct / clampedExp.toDouble())
+                .coerceIn(minIso.toDouble(), maxTotalIso.toDouble())
+        } else if (mShutter == null && mIso != null && mIso > 0) {
+            val (effExpMinNs, effExpMaxNs) = resolveEffectiveExposureRange()
+            val (minIso, maxTotalIso) = resolveEffectiveIsoRange()
+            val clampedIso = mIso.coerceIn(minIso, maxTotalIso)
+            autoCompensatedShutterNs = (targetProduct / clampedIso.toDouble())
+                .coerceIn(effExpMinNs.toDouble(), effExpMaxNs.toDouble())
+        }
+    }
+
+    private val applyManualShutterRunnable = Runnable {
+        if (!hasPendingManualShutter) return@Runnable
+        hasPendingManualShutter = false
+        cancelSplitAeRelock()
+        val wasInAuto = (manualShutterNs == null && manualIso == null)
+        if (pendingManualShutterNs != null) clearAutoDarkSlowShutter()
+        manualShutterNs = pendingManualShutterNs
+        if (manualShutterNs != null) {
+            clearLockedAeSnapshot()
+        }
+        if (wasInAuto && manualShutterNs != null) {
+            captureManualAnchorFromAuto()
+        }
+        recomputeLinkedManualValues()
+        if (!isZslRingActive()) {
+            clearZslRing()
+        }
+        updateRepeatingPreview(triggerAf = false)
+    }
+
+    @Volatile private var pendingManualIso: Int? = null
+    @Volatile private var hasPendingManualIso: Boolean = false
+    private val applyManualIsoRunnable = Runnable {
+        if (!hasPendingManualIso) return@Runnable
+        hasPendingManualIso = false
+        cancelSplitAeRelock()
+        val wasInAuto = (manualShutterNs == null && manualIso == null)
+        manualIso = pendingManualIso
+        if (manualIso != null) {
+            clearLockedAeSnapshot()
+        }
+        if (wasInAuto && manualIso != null) {
+            captureManualAnchorFromAuto()
+        }
+        recomputeLinkedManualValues()
+        if (!isZslRingActive()) {
+            clearZslRing()
+        }
+        updateRepeatingPreview(triggerAf = false)
+    }
+
+    private data class ZslRawFrame(
+        val timestamp: Long,
+        val width: Int,
+        val height: Int,
+        val bytes: ByteArray,
+    )
+
+    // Scheme B: Application-level Zero-Shutter-Lag (ZSL) 4-frame RAW ring buffer
+    // Copies compact 16-bit RAW_SENSOR bytes immediately and releases the HAL Image slot
+    // so we can retain 4 pre-shutter frames without starving Camera2 ImageReader.
+    @Volatile private var zslRingEnabled: Boolean = true
+    @Volatile private var zslFallbackDisabled: Boolean = false
+    private val onDemandCaptureWaiting = AtomicBoolean(false)
+    private val hdrBurstWaiting = AtomicBoolean(false)
+    private val hdrBurstLock = Object()
+    private var hdrBurstExpected: Int = 0
+    private var hdrBurstBaseFrames: MutableList<Pair<ZslRawFrame, TotalCaptureResult>> = mutableListOf()
+    private var hdrBurstTargetTimestamps: MutableSet<Long> = mutableSetOf()
+    private var hdrBurstImagesByTs: MutableMap<Long, ZslRawFrame> = mutableMapOf()
+    private var hdrBurstResultsByTs: MutableMap<Long, TotalCaptureResult> = mutableMapOf()
+    private var hdrBurstEarlyImages: java.util.ArrayDeque<ZslRawFrame> = java.util.ArrayDeque()
+    private var hdrBurstIncludeGps: Boolean = true
+    private var hdrBurstExtendStops: Int = 3
+    private var hdrBurstCaptureMs: Long = 0L
+    private var pendingCaptureTimestampMs: Long = 0L
+    private var hdrBurstCallback: ((Map<String, Any?>?, String?) -> Unit)? = null
+    private var hdrBurstCustomFinishHook: ((Boolean) -> Unit)? = null
+    private var hdrBurstTimeoutRunnable: Runnable? = null
+
+    private val zslLock = Object()
+    private val zslImages = java.util.ArrayDeque<Pair<Long, ZslRawFrame>>()
+    private val zslResults = java.util.ArrayDeque<Pair<Long, TotalCaptureResult>>()
+    @Volatile private var lastZslCaptureHit: Boolean = false
+    @Volatile private var lastZslCaptureAgeMs: Long = -1L
+    @Volatile private var lastRawBufferDiag: String = "none"
+    @Volatile private var lastRawBufferCorrupt: Boolean = false
+
+    /**
+     * Inspects a RAW_SENSOR Image plane for OEM HAL stride/packing/truncation corruption
+     * (e.g., pixelStride != 2, buffer smaller than expected, or >18% trailing zero rows).
+     */
+    private fun inspectRawImageCorruption(img: Image): Pair<Boolean, String> {
+        return try {
+            val w = img.width
+            val h = img.height
+            val plane = img.planes[0]
+            val buf = plane.buffer.duplicate()
+            val rowStride = plane.rowStride
+            val pixelStride = plane.pixelStride
+            val limit = buf.limit()
+            val rowBytes = w * 2
+            val expectedCompact = w.toLong() * h.toLong() * 2L
+            val expectedStrided = if (h > 0) (h - 1).toLong() * rowStride.toLong() + rowBytes.toLong() else 0L
+
+            var zeroRows = 0
+            var sampledRows = 0
+            val stepY = max(1, h / 64)
+            val stepX = max(1, w / 32)
+            var y = 0
+            while (y < h) {
+                sampledRows++
+                val base = y * rowStride
+                if (base + rowBytes > limit) {
+                    zeroRows++
+                } else {
+                    var nonZero = false
+                    var x = 0
+                    while (x < w) {
+                        val p = base + x * 2
+                        if (p + 1 < limit) {
+                            val v = (buf.get(p).toInt() and 0xFF) or ((buf.get(p + 1).toInt() and 0xFF) shl 8)
+                            if (v != 0) {
+                                nonZero = true
+                                break
+                            }
+                        }
+                        x += stepX
+                    }
+                    if (!nonZero) zeroRows++
+                }
+                y += stepY
+            }
+            val zeroFrac = if (sampledRows > 0) zeroRows.toDouble() / sampledRows.toDouble() else 0.0
+            val corrupt = (pixelStride != 2) ||
+                (rowStride < rowBytes) ||
+                (limit.toLong() < expectedCompact) ||
+                (limit.toLong() < expectedStrided && zeroFrac > 0.12) ||
+                (zeroFrac > 0.18)
+            val diag = String.format(
+                Locale.US,
+                "size=%dx%d rs=%d ps=%d buf=%d expCompact=%d expStrided=%d zeroRows=%.1f%% corrupt=%s",
+                w, h, rowStride, pixelStride, limit, expectedCompact, expectedStrided, zeroFrac * 100.0, corrupt
+            )
+            Pair(corrupt, diag)
+        } catch (t: Throwable) {
+            Pair(false, "inspectErr=${t.message}")
+        }
+    }
+
+    /**
+     * Detects severe single-side solid-black bands (>20% edge rows/cols all black) on an upright
+     * RGBA8 sub-preview frame to catch OEM YUV_420_888 stride/layout corruption on front cameras.
+     */
+    private fun inspectSubPreviewCorruption(snap: SubPreviewFrame?): Pair<Boolean, Double> {
+        if (snap == null || snap.width < 16 || snap.height < 16) return Pair(false, 0.0)
+        val w = snap.width
+        val h = snap.height
+        val rgba = snap.rgba
+        if (rgba.size < w * h * 4) return Pair(true, 1.0)
+
+        fun colIsBlack(x: Int): Boolean {
+            val step = max(1, h / 32)
+            var y = 0
+            while (y < h) {
+                val idx = (y * w + x) * 4
+                val r = rgba[idx].toInt() and 0xFF
+                val g = rgba[idx + 1].toInt() and 0xFF
+                val b = rgba[idx + 2].toInt() and 0xFF
+                if (r > 3 || g > 3 || b > 3) return false
+                y += step
+            }
+            return true
+        }
+
+        fun rowIsBlack(y: Int): Boolean {
+            val step = max(1, w / 32)
+            var x = 0
+            while (x < w) {
+                val idx = (y * w + x) * 4
+                val r = rgba[idx].toInt() and 0xFF
+                val g = rgba[idx + 1].toInt() and 0xFF
+                val b = rgba[idx + 2].toInt() and 0xFF
+                if (r > 3 || g > 3 || b > 3) return false
+                x += step
+            }
+            return true
+        }
+
+        var rightBlack = 0
+        for (x in w - 1 downTo 0) { if (colIsBlack(x)) rightBlack++ else break }
+        var leftBlack = 0
+        for (x in 0 until w) { if (colIsBlack(x)) leftBlack++ else break }
+        var botBlack = 0
+        for (y in h - 1 downTo 0) { if (rowIsBlack(y)) botBlack++ else break }
+        var topBlack = 0
+        for (y in 0 until h) { if (rowIsBlack(y)) topBlack++ else break }
+
+        val maxBorderFrac = max(
+            max(rightBlack, leftBlack).toDouble() / w.toDouble(),
+            max(botBlack, topBlack).toDouble() / h.toDouble(),
+        )
+        // Only flag as single-side corruption when frame is NOT uniformly black (blackScreen handles all-black)
+        val corrupt = maxBorderFrac in 0.20..0.92
+        return Pair(corrupt, maxBorderFrac)
+    }
+
+    private fun copyCompactRaw16AndClose(img: Image): ZslRawFrame? {
+        return try {
+            val w = img.width
+            val h = img.height
+            val ts = img.timestamp
+            val plane = img.planes[0]
+            val buf = plane.buffer
+            val rowStride = plane.rowStride
+            val pixelStride = plane.pixelStride
+            val rowBytes = w * 2
+            val limit = buf.limit()
+            val expectedCompact = w.toLong() * h.toLong() * 2L
+            val expectedStrided = if (h > 0) (h - 1).toLong() * rowStride.toLong() + rowBytes.toLong() else 0L
+            val out = ByteArray(rowBytes * h)
+            var copiedRows = 0
+            if (rowStride == rowBytes && buf.remaining() >= out.size) {
+                buf.get(out, 0, out.size)
+                copiedRows = h
+            } else {
+                val dup = buf.duplicate()
+                for (row in 0 until h) {
+                    val srcPos = row * rowStride
+                    if (srcPos + rowBytes > dup.limit()) break
+                    dup.position(srcPos)
+                    dup.get(out, row * rowBytes, rowBytes)
+                    copiedRows++
+                }
+            }
+            val truncated = copiedRows < (h * 0.90).toInt()
+            lastRawBufferCorrupt = (pixelStride != 2) || (rowStride < rowBytes) || (limit.toLong() < expectedCompact) || truncated
+            lastRawBufferDiag = "size=${w}x${h} rs=$rowStride ps=$pixelStride buf=$limit expCompact=$expectedCompact expStrided=$expectedStrided copied=$copiedRows/$h corrupt=$lastRawBufferCorrupt"
+            ZslRawFrame(ts, w, h, out)
+        } catch (_: Throwable) {
+            null
+        } finally {
+            try { img.close() } catch (_: Exception) {}
+        }
+    }
+
+    // Rolling preview FPS telemetry for diagnostics
+    @Volatile private var lastPreviewFrameNano: Long = 0L
+    @Volatile private var emaPreviewFrameDeltaMs: Double = 0.0
+    @Volatile private var previewFrameCount: Long = 0L
+
+    private fun isZslRingActive(): Boolean {
+        if (!activeSupportsRaw || !zslRingEnabled || zslFallbackDisabled) return false
+        val m = manualShutterNs
+        if (m != null && m > 100_000_000L) return false
+        if (m == null && manualIso != null && autoCompensatedShutterNs > 100_000_000.0) return false
+        return true
+    }
+
+    private fun clearZslRing() {
+        synchronized(zslLock) {
+            zslImages.clear()
+            zslResults.clear()
+        }
+    }
+
+    private fun handleStillReaderImage(reader: ImageReader) {
+        val img = reader.acquireNextImage() ?: return
+        if (hdrBurstWaiting.get()) {
+            val rawFrame = copyCompactRaw16AndClose(img)
+            if (rawFrame != null) {
+                synchronized(hdrBurstLock) {
+                    if (hdrBurstWaiting.get()) {
+                        val matchedTs = hdrBurstTargetTimestamps.firstOrNull { ts ->
+                            abs(ts - rawFrame.timestamp) <= 5_000_000L
+                        }
+                        if (matchedTs != null) {
+                            hdrBurstImagesByTs[matchedTs] = rawFrame
+                            tryFinishHdrBurstLocked()
+                        } else {
+                            // Hold briefly in case onImageAvailable fired slightly ahead of onCaptureStarted;
+                            // stale in-flight ZSL repeating frames with older timestamps will be ignored.
+                            hdrBurstEarlyImages.addLast(rawFrame)
+                            while (hdrBurstEarlyImages.size > 12) {
+                                hdrBurstEarlyImages.removeFirst()
+                            }
+                        }
+                    }
+                }
+            }
+            return
+        }
+        if (onDemandCaptureWaiting.get()) {
+            onStillImageAvailable(img)
+            return
+        }
+        if (isZslRingActive()) {
+            val rawFrame = copyCompactRaw16AndClose(img) ?: return
+            synchronized(zslLock) {
+                zslImages.addLast(Pair(rawFrame.timestamp, rawFrame))
+                while (zslImages.size > 6) {
+                    zslImages.removeFirst()
+                }
+            }
+        } else {
+            try { img.close() } catch (_: Exception) {}
+        }
+    }
+
+    private fun popMatchedZslFrames(
+        maxCount: Int,
+        minSensorTs: Long = 0L,
+    ): List<Triple<ZslRawFrame, TotalCaptureResult, Long>> {
+        val out = mutableListOf<Triple<ZslRawFrame, TotalCaptureResult, Long>>()
+        synchronized(zslLock) {
+            if (zslImages.isEmpty() || zslResults.isEmpty()) return out
+            while (out.size < maxCount && zslImages.isNotEmpty()) {
+                val list = zslImages.toList()
+                var found: Triple<ZslRawFrame, TotalCaptureResult, Long>? = null
+                for (i in list.indices.reversed()) {
+                    val (imgTs, frame) = list[i]
+                    if (minSensorTs > 0L && imgTs < minSensorTs) continue
+                    var bestRes: TotalCaptureResult? = null
+                    var bestDiff = Long.MAX_VALUE
+                    for ((resTs, res) in zslResults) {
+                        if (minSensorTs > 0L && resTs < minSensorTs) continue
+                        val diff = abs(resTs - imgTs)
+                        if (diff < bestDiff) {
+                            bestDiff = diff
+                            bestRes = res
+                        }
+                    }
+                    if (bestRes != null && bestDiff <= 20_000_000L) {
+                        val it = zslImages.iterator()
+                        while (it.hasNext()) {
+                            if (it.next().second === frame) {
+                                it.remove()
+                                break
+                            }
+                        }
+                        val ageMs = ((System.nanoTime() - imgTs) / 1_000_000L).coerceAtLeast(0L)
+                        found = Triple(frame, bestRes, ageMs)
+                        break
+                    }
+                }
+                if (found != null) {
+                    out.add(found)
+                } else if (out.isEmpty() && minSensorTs <= 0L) {
+                    val (imgTs, newestFrame) = zslImages.removeLast()
+                    val newestRes = zslResults.peekLast()
+                    if (newestRes != null) {
+                        val ageMs = ((System.nanoTime() - imgTs) / 1_000_000L).coerceAtLeast(0L)
+                        out.add(Triple(newestFrame, newestRes.second, ageMs))
+                    }
+                    break
+                } else {
+                    break
+                }
+            }
+        }
+        return out
+    }
+
+    private fun popMatchedZslFrame(minSensorTs: Long = 0L): Triple<ZslRawFrame, TotalCaptureResult, Long>? {
+        return popMatchedZslFrames(1, minSensorTs = minSensorTs).firstOrNull()
+    }
+
+    private fun normalizeCameraAndPhysicalId(rawOpenId: String, rawPhysId: String?): Pair<String, String?> {
+        if (rawOpenId.contains("@phys_")) {
+            val base = rawOpenId.substringBefore("@phys_")
+            val parsedPhys = rawOpenId.substringAfter("@phys_").substringBefore("_").takeIf { it.isNotBlank() }
+            return Pair(base, rawPhysId ?: parsedPhys)
+        }
+        return Pair(rawOpenId, rawPhysId)
+    }
+    private val failedLensIds = java.util.Collections.synchronizedSet(HashSet<String>())
+    private val failedRawLensIds = java.util.Collections.synchronizedSet(HashSet<String>())
+    @Volatile private var lastWorkingLensId: String? = null
+
+    // Pending still capture sync
+    private val captureLock = Object()
+    private var pendingStillImage: Image? = null
+    private var pendingStillResult: TotalCaptureResult? = null
+    private var pendingStillCallback: ((Map<String, Any?>?, String?) -> Unit)? = null
+    private var pendingIncludeGps: Boolean = true
+
+    private fun ensureCameraThread() {
+        if (cameraThread == null || !cameraThread!!.isAlive) {
+            cameraThread = HandlerThread("PhotonCamera2", Process.THREAD_PRIORITY_URGENT_DISPLAY).apply {
+                start()
+            }
+            cameraHandler = Handler(cameraThread!!.looper)
+        }
+        if (subPreviewThread == null || !subPreviewThread!!.isAlive) {
+            subPreviewThread = HandlerThread("PhotonSubPreview", Process.THREAD_PRIORITY_BACKGROUND).apply {
+                start()
+            }
+            subPreviewHandler = Handler(subPreviewThread!!.looper)
+        }
+    }
+
+    fun setSubpreviewFps(fps: Int) {
+        val clamped = fps.coerceIn(5, 15)
+        subPreviewIntervalMs = maxOf(45L, (1000L / clamped) - 15L)
+    }
+
+    @Volatile private var antibandingMode: String = "auto"
+
+    fun setAntibandingMode(mode: String) {
+        val norm = when (mode.lowercase(Locale.US)) {
+            "50hz", "50" -> "50hz"
+            "60hz", "60" -> "60hz"
+            "off", "none" -> "off"
+            else -> "auto"
+        }
+        antibandingMode = norm
+        cameraHandler?.post { updateRepeatingPreview(triggerAf = false) }
+    }
+
+    private fun resolveAntibandingCaptureMode(chars: CameraCharacteristics?): Int {
+        val avail = chars?.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_ANTIBANDING_MODES)
+            ?: return CameraMetadata.CONTROL_AE_ANTIBANDING_MODE_AUTO
+        fun has(m: Int) = avail.any { it == m }
+        val desired = when (antibandingMode) {
+            "off" -> CameraMetadata.CONTROL_AE_ANTIBANDING_MODE_OFF
+            "50hz" -> CameraMetadata.CONTROL_AE_ANTIBANDING_MODE_50HZ
+            "60hz" -> CameraMetadata.CONTROL_AE_ANTIBANDING_MODE_60HZ
+            else -> CameraMetadata.CONTROL_AE_ANTIBANDING_MODE_AUTO
+        }
+        if (has(desired)) return desired
+        if (desired == CameraMetadata.CONTROL_AE_ANTIBANDING_MODE_AUTO) {
+            val country = Locale.getDefault().country.uppercase(Locale.US)
+            val prefer60 = country in setOf("US", "CA", "TW", "KR", "MX", "PH", "BR", "CO", "SA")
+            val fb = if (prefer60) CameraMetadata.CONTROL_AE_ANTIBANDING_MODE_60HZ else CameraMetadata.CONTROL_AE_ANTIBANDING_MODE_50HZ
+            if (has(fb)) return fb
+        }
+        return avail.firstOrNull() ?: CameraMetadata.CONTROL_AE_ANTIBANDING_MODE_OFF
+    }
+
+    private fun snapShutterForAntibanding(expNs: Long, minExp: Long, maxExp: Long): Long {
+        val halfCycleNs = when (antibandingMode) {
+            "50hz" -> 10_000_000L
+            "60hz" -> 8_333_333L
+            else -> return expNs.coerceIn(minExp, maxExp)
+        }
+        if (expNs < halfCycleNs) return expNs.coerceIn(minExp, maxExp)
+        val mult = max(1L, (expNs.toDouble() / halfCycleNs.toDouble()).roundToLong())
+        return (mult * halfCycleNs).coerceIn(minExp, maxExp)
+    }
+
+    fun setCustomLenses(rawSlots: List<Map<String, Any?>>?) {
+        failedLensIds.clear()
+        failedRawLensIds.clear()
+        if (rawSlots.isNullOrEmpty()) {
+            customLensOverrides = null
+            return
+        }
+        val needsFacingLookup = rawSlots.any { m ->
+            val f = m["facing"]?.toString()?.lowercase(Locale.US)
+            f != "front" && f != "back"
+        }
+        fun applySlots() {
+            val mapped = mutableListOf<LensInfo>()
+            for ((idx, m) in rawSlots.withIndex()) {
+                val slotId = m["id"]?.toString()?.takeIf { it.isNotBlank() } ?: "custom_$idx"
+                val label = m["label"]?.toString()?.takeIf { it.isNotBlank() } ?: "1x"
+                val rawOpenCamId = m["openCameraId"]?.toString()?.takeIf { it.isNotBlank() } ?: continue
+                val rawPhysId = m["physicalCameraId"]?.toString()?.takeIf { it.isNotBlank() }
+                val (openCamId, physId) = normalizeCameraAndPhysicalId(rawOpenCamId, rawPhysId)
+                val zoomOv = (m["zoomRatioOverride"] as? Number)?.toFloat()
+                val supportsRaw = (m["supportsRaw"] as? Boolean) ?: false
+                val focal35 = (m["focal35mm"] as? Number)?.toDouble() ?: 24.0
+                val zoomRatio = (m["zoomRatio"] as? Number)?.toDouble() ?: (zoomOv?.toDouble() ?: (focal35 / 24.0))
+                val wbR = ((m["wbGainR"] as? Number)?.toDouble() ?: 1.0).coerceIn(0.75, 1.35)
+                val wbB = ((m["wbGainB"] as? Number)?.toDouble() ?: 1.0).coerceIn(0.75, 1.35)
+                val facing = m["facing"]?.toString()?.lowercase(Locale.US)?.takeIf { it == "front" || it == "back" }
+                    ?: try {
+                        val fc = cameraManager.getCameraCharacteristics(openCamId).get(CameraCharacteristics.LENS_FACING)
+                        if (fc == CameraCharacteristics.LENS_FACING_FRONT) "front" else "back"
+                    } catch (_: Exception) { "back" }
+                val cand = LensCandidate(
+                    id = m["candidateId"]?.toString()?.takeIf { it.isNotBlank() } ?: slotId,
+                    openCameraId = openCamId,
+                    supportsRaw = supportsRaw,
+                    focal35mm = focal35,
+                    maxPixels = (m["maxPixels"] as? Number)?.toLong() ?: 12_000_000L,
+                    score = 100_000 - idx,
+                    zoomRatioOverride = zoomOv,
+                    physicalCameraId = physId,
+                    wbGainR = wbR,
+                    wbGainB = wbB,
+                    facing = facing,
+                )
+                mapped.add(
+                    LensInfo(
+                        id = slotId,
+                        label = label,
+                        zoomRatio = zoomRatio,
+                        supportsRaw = supportsRaw,
+                        focal35mm = focal35,
+                        candidates = listOf(cand),
+                        facing = facing,
+                    )
+                )
+            }
+            customLensOverrides = if (mapped.isNotEmpty()) mapped else null
+        }
+        if (needsFacingLookup) {
+            ensureCameraThread()
+            cameraHandler?.post { applySlots() } ?: applySlots()
+        } else {
+            applySlots()
+        }
+    }
+
+    fun listAllCameraCandidates(): List<Map<String, Any?>> {
+        val out = mutableListOf<Map<String, Any?>>()
+        try {
+            val openableIds = cameraManager.cameraIdList
+            // Estimate main wide focal length (~24mm eq)
+            var baseFocal = 24.0
+            for (id in openableIds) {
+                try {
+                    val c = cameraManager.getCameraCharacteristics(id)
+                    if (c.get(CameraCharacteristics.LENS_FACING) != CameraCharacteristics.LENS_FACING_BACK) continue
+                    val focals = c.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS)
+                    val phys = c.get(CameraCharacteristics.SENSOR_INFO_PHYSICAL_SIZE)
+                    if (focals != null && focals.isNotEmpty() && phys != null && phys.width > 0f) {
+                        val f35 = (focals[0].toDouble() / phys.width.toDouble()) * 36.0
+                        if (f35 in 20.0..32.0) {
+                            baseFocal = f35
+                            break
+                        }
+                    }
+                } catch (_: Exception) {}
+            }
+
+            for (id in openableIds) {
+                try {
+                    val c = cameraManager.getCameraCharacteristics(id)
+                    val lensFacing = c.get(CameraCharacteristics.LENS_FACING)
+                    if (lensFacing != CameraCharacteristics.LENS_FACING_BACK &&
+                        lensFacing != CameraCharacteristics.LENS_FACING_FRONT
+                    ) continue
+                    val facingStr = if (lensFacing == CameraCharacteristics.LENS_FACING_FRONT) "front" else "back"
+                    val caps = c.get(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES) ?: IntArray(0)
+                    val map = c.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP) ?: continue
+                    val rawSizes = map.getOutputSizes(ImageFormat.RAW_SENSOR)
+                    val jpegSizes = map.getOutputSizes(ImageFormat.JPEG)
+                    val hasRaw = caps.contains(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_RAW) && !rawSizes.isNullOrEmpty()
+                    val maxPx = max(
+                        rawSizes?.maxOfOrNull { it.width.toLong() * it.height.toLong() } ?: 0L,
+                        jpegSizes?.maxOfOrNull { it.width.toLong() * it.height.toLong() } ?: 0L,
+                    )
+                    val focals = c.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS)
+                    val phys = c.get(CameraCharacteristics.SENSOR_INFO_PHYSICAL_SIZE)
+                    val focal35 = if (focals != null && focals.isNotEmpty() && phys != null && phys.width > 0f) {
+                        (focals[0].toDouble() / phys.width.toDouble()) * 36.0
+                    } else 24.0
+                    val isLogical = Build.VERSION.SDK_INT >= Build.VERSION_CODES.P &&
+                        caps.contains(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_LOGICAL_MULTI_CAMERA)
+                    val ratio = (focal35 / baseFocal).coerceIn(0.3, 20.0)
+                    out.add(
+                        mapOf(
+                            "candidateId" to id,
+                            "openCameraId" to id,
+                            "physicalCameraId" to null,
+                            "zoomRatioOverride" to null,
+                            "focal35mm" to focal35,
+                            "zoomRatio" to ratio,
+                            "maxPixels" to maxPx,
+                            "supportsRaw" to hasRaw,
+                            "isLogical" to isLogical,
+                            "isPhysicalSub" to false,
+                            "facing" to facingStr,
+                            "label" to (if (facingStr == "front") "前置" else formatZoomLabel(ratio)),
+                        )
+                    )
+                    // Always provide a non-RAW JPEG fallback candidate for standalone RAW cameras
+                    // (e.g. vivo S30 front camera where HAL writes packed RAW10 into RAW_SENSOR buffer).
+                    if (hasRaw && !jpegSizes.isNullOrEmpty()) {
+                        val jpgPx = jpegSizes.maxOfOrNull { it.width.toLong() * it.height.toLong() } ?: maxPx
+                        out.add(
+                            mapOf(
+                                "candidateId" to "${id}_jpg",
+                                "openCameraId" to id,
+                                "physicalCameraId" to null,
+                                "zoomRatioOverride" to null,
+                                "focal35mm" to focal35,
+                                "zoomRatio" to ratio,
+                                "maxPixels" to jpgPx,
+                                "supportsRaw" to false,
+                                "isLogical" to isLogical,
+                                "isPhysicalSub" to false,
+                                "facing" to facingStr,
+                                "label" to (if (facingStr == "front") "前置" else formatZoomLabel(ratio)),
+                            )
+                        )
+                    }
+                    if (isLogical && Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                        val zoomRange = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                            c.get(CameraCharacteristics.CONTROL_ZOOM_RATIO_RANGE)
+                        } else null
+                        val minZ = zoomRange?.lower ?: 1.0f
+                        val maxZ = zoomRange?.upper ?: (c.get(CameraCharacteristics.SCALER_AVAILABLE_MAX_DIGITAL_ZOOM) ?: 1.0f)
+                        val physIds = try { c.physicalCameraIds } catch (_: Exception) { emptySet() }
+                        for (pid in physIds) {
+                            try {
+                                val pc = cameraManager.getCameraCharacteristics(pid)
+                                val pFacing = pc.get(CameraCharacteristics.LENS_FACING)
+                                if (pFacing != CameraCharacteristics.LENS_FACING_BACK &&
+                                    pFacing != CameraCharacteristics.LENS_FACING_FRONT
+                                ) continue
+                                val pFacingStr = if (pFacing == CameraCharacteristics.LENS_FACING_FRONT) "front" else "back"
+                                val pf = pc.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS)
+                                val pp = pc.get(CameraCharacteristics.SENSOR_INFO_PHYSICAL_SIZE)
+                                val pf35 = if (pf != null && pf.isNotEmpty() && pp != null && pp.width > 0f) {
+                                    (pf[0].toDouble() / pp.width.toDouble()) * 36.0
+                                } else focal35
+                                val pMap = pc.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
+                                val pRawPx = pMap?.getOutputSizes(ImageFormat.RAW_SENSOR)?.maxOfOrNull { it.width.toLong() * it.height.toLong() } ?: 0L
+                                val pJpegPx = pMap?.getOutputSizes(ImageFormat.JPEG)?.maxOfOrNull { it.width.toLong() * it.height.toLong() } ?: 0L
+                                val pCaps = pc.get(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES) ?: IntArray(0)
+                                val pHasRaw = hasRaw && pCaps.contains(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_RAW) && pRawPx > 0L
+                                val rawZoom = (pf35 / baseFocal).toFloat().coerceIn(minZ, maxZ)
+                                val pRatio = (pf35 / baseFocal).coerceIn(0.3, 20.0)
+                                // Offer RAW physical route when supported, plus non-RAW logical-zoom route
+                                if (pHasRaw) {
+                                    out.add(
+                                        mapOf(
+                                            "candidateId" to "${id}@phys_${pid}_raw",
+                                            "openCameraId" to id,
+                                            "physicalCameraId" to pid,
+                                            "zoomRatioOverride" to rawZoom.toDouble(),
+                                            "focal35mm" to pf35,
+                                            "zoomRatio" to pRatio,
+                                            "maxPixels" to max(pRawPx, pJpegPx),
+                                            "supportsRaw" to true,
+                                            "isLogical" to true,
+                                            "isPhysicalSub" to true,
+                                            "facing" to pFacingStr,
+                                            "label" to (if (pFacingStr == "front") "前置" else formatZoomLabel(pRatio)),
+                                        )
+                                    )
+                                }
+                                out.add(
+                                    mapOf(
+                                        "candidateId" to "${id}@phys_${pid}_jpg",
+                                        "openCameraId" to id,
+                                        "physicalCameraId" to pid,
+                                        "zoomRatioOverride" to rawZoom.toDouble(),
+                                        "focal35mm" to pf35,
+                                        "zoomRatio" to pRatio,
+                                        "maxPixels" to max(pRawPx, pJpegPx),
+                                        "supportsRaw" to false,
+                                        "isLogical" to true,
+                                        "isPhysicalSub" to true,
+                                        "facing" to pFacingStr,
+                                        "label" to (if (pFacingStr == "front") "前置" else formatZoomLabel(pRatio)),
+                                    )
+                                )
+                            } catch (_: Exception) {}
+                        }
+                    }
+                } catch (_: Exception) {}
+            }
+
+            // Pass 3 fallback for OEM HALs (e.g. vivo) that hide physicalCameraIds and standalone
+            // ultrawide/telephoto IDs from cameraIdList but still expose CONTROL_ZOOM_RATIO_RANGE.
+            val hasBackUw = out.any { (it["facing"] == "back") && (((it["zoomRatio"] as? Number)?.toDouble() ?: 1.0) < 0.85) }
+            val hasBackTele = out.any { (it["facing"] == "back") && (((it["zoomRatio"] as? Number)?.toDouble() ?: 1.0) >= 1.8) }
+            if (!hasBackUw || !hasBackTele) {
+                for (id in openableIds) {
+                    try {
+                        val c = cameraManager.getCameraCharacteristics(id)
+                        if (c.get(CameraCharacteristics.LENS_FACING) != CameraCharacteristics.LENS_FACING_BACK) continue
+                        val zoomRange = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                            c.get(CameraCharacteristics.CONTROL_ZOOM_RATIO_RANGE)
+                        } else null
+                        val minZ = zoomRange?.lower ?: 1.0f
+                        val maxZ = zoomRange?.upper ?: (c.get(CameraCharacteristics.SCALER_AVAILABLE_MAX_DIGITAL_ZOOM) ?: 1.0f)
+                        val map = c.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP) ?: continue
+                        val jpgPx = map.getOutputSizes(ImageFormat.JPEG)?.maxOfOrNull { it.width.toLong() * it.height.toLong() } ?: 12_000_000L
+                        val caps = c.get(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES) ?: IntArray(0)
+                        val isLogical = Build.VERSION.SDK_INT >= Build.VERSION_CODES.P &&
+                            caps.contains(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_LOGICAL_MULTI_CAMERA)
+                        var addedAny = false
+                        if (!hasBackUw && minZ <= 0.72f) {
+                            val uwZoom = max(0.5f, minZ)
+                            out.add(
+                                mapOf(
+                                    "candidateId" to "${id}@zoom_uw",
+                                    "openCameraId" to id,
+                                    "physicalCameraId" to null,
+                                    "zoomRatioOverride" to uwZoom.toDouble(),
+                                    "focal35mm" to (baseFocal * uwZoom.toDouble()),
+                                    "zoomRatio" to uwZoom.toDouble(),
+                                    "maxPixels" to jpgPx,
+                                    "supportsRaw" to false,
+                                    "isLogical" to isLogical,
+                                    "isPhysicalSub" to false,
+                                    "facing" to "back",
+                                    "label" to formatZoomLabel(uwZoom.toDouble()),
+                                )
+                            )
+                            addedAny = true
+                        }
+                        if (!hasBackTele && maxZ >= 2.0f) {
+                            val teleZoom = if (maxZ >= 3.0f) 3.0f else 2.0f
+                            out.add(
+                                mapOf(
+                                    "candidateId" to "${id}@zoom_tele",
+                                    "openCameraId" to id,
+                                    "physicalCameraId" to null,
+                                    "zoomRatioOverride" to teleZoom.toDouble(),
+                                    "focal35mm" to (baseFocal * teleZoom.toDouble()),
+                                    "zoomRatio" to teleZoom.toDouble(),
+                                    "maxPixels" to jpgPx,
+                                    "supportsRaw" to false,
+                                    "isLogical" to isLogical,
+                                    "isPhysicalSub" to false,
+                                    "facing" to "back",
+                                    "label" to formatZoomLabel(teleZoom.toDouble()),
+                                )
+                            )
+                            addedAny = true
+                        }
+                        if (addedAny) break
+                    } catch (_: Exception) {}
+                }
+            }
+        } catch (_: Exception) {}
+        return out
+    }
+
+    @SuppressLint("MissingPermission")
+    fun testOpenCandidate(spec: Map<String, Any?>, result: MethodChannel.Result) {
+        if (ContextCompat.checkSelfPermission(activity, Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
+            result.success(mapOf("ok" to false, "error" to "Camera permission not granted"))
+            return
+        }
+        val currentTextureEntry = ensureValidTextureEntryOnUi()
+        val gen = openGeneration.incrementAndGet()
+        ensureCameraThread()
+        val handler = cameraHandler!!
+        handler.post {
+            val responded = AtomicBoolean(false)
+            fun finishFail(msg: String) {
+                if (responded.compareAndSet(false, true)) {
+                    if (openGeneration.get() == gen) {
+                        closeCameraInternal(releaseTexture = false)
+                    }
+                    activity.runOnUiThread {
+                        result.success(mapOf("ok" to false, "error" to msg))
+                    }
+                }
+            }
+            if (openGeneration.get() != gen) {
+                finishFail("Superseded by newer camera request")
+                return@post
+            }
+            val watchdog = Runnable { finishFail("Timeout opening candidate") }
+            handler.postDelayed(watchdog, 2600L)
+            try {
+                closeCameraInternal(releaseTexture = false)
+                val rawOpenCamId = (spec["openCameraId"] ?: spec["cameraId"])?.toString()?.takeIf { it.isNotBlank() }
+                    ?: return@post finishFail("Missing openCameraId")
+                val rawPhysId = (spec["physicalCameraId"] ?: spec["physicalId"])?.toString()?.takeIf { it.isNotBlank() }
+                val (openCamId, physId) = normalizeCameraAndPhysicalId(rawOpenCamId, rawPhysId)
+                val wantRaw = (spec["supportsRaw"] as? Boolean) ?: (spec["preferRaw"] as? Boolean) ?: false
+                val label = spec["label"]?.toString() ?: "1x"
+                val candId = spec["candidateId"]?.toString() ?: openCamId
+                val focal35 = (spec["focal35mm"] as? Number)?.toDouble() ?: 24.0
+                val ratio = (spec["zoomRatio"] as? Number)?.toDouble() ?: 1.0
+                val zoomOv = (spec["zoomRatioOverride"] as? Number)?.toFloat()
+                    ?: if (physId != null && ratio > 1.05) ratio.toFloat() else null
+
+                val chars = cameraManager.getCameraCharacteristics(openCamId)
+                val map = chars.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
+                    ?: return@post finishFail("Missing stream map")
+                val bindPhysRaw = wantRaw && physId != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.P
+                val physChars = if (bindPhysRaw) {
+                    try { cameraManager.getCameraCharacteristics(physId!!) } catch (_: Exception) { null }
+                } else null
+
+                activeLensId = candId
+                activeOpenCameraId = openCamId
+                activeSupportsRaw = wantRaw
+                activeChars = chars
+                activeStillChars = physChars ?: chars
+                activePhysicalCameraId = if (physChars != null) physId else null
+                activeZoomRatio = zoomOv
+                activeWbGainR = ((spec["wbGainR"] as? Number)?.toDouble() ?: 1.0).coerceIn(0.75, 1.35)
+                activeWbGainB = ((spec["wbGainB"] as? Number)?.toDouble() ?: 1.0).coerceIn(0.75, 1.35)
+                sensorOrientation = chars.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 90
+                activeLensFacing = chars.get(CameraCharacteristics.LENS_FACING) ?: CameraCharacteristics.LENS_FACING_BACK
+                lastAeHasTelemetry = false
+                lastAePostRawBoost = 100
+                warmUpLocationAsync()
+
+                val previewSizes = map.getOutputSizes(SurfaceTexture::class.java)
+                    ?: return@post finishFail("No preview sizes")
+                previewSize = chooseBest4by3PreviewSize(previewSizes)
+                val st = currentTextureEntry.surfaceTexture()
+                st.setDefaultBufferSize(previewSize.width, previewSize.height)
+                previewSurface?.release()
+                previewSurface = Surface(st)
+
+                closeStillReaderSafely(stillReader)
+                if (wantRaw) {
+                    val stillCharsForRaw = physChars ?: chars
+                    val stillMap = stillCharsForRaw.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP) ?: map
+                    val rawSizes = stillMap.getOutputSizes(ImageFormat.RAW_SENSOR)
+                        ?: return@post finishFail("No RAW sizes")
+                    val rawActiveArr = stillCharsForRaw.get(CameraCharacteristics.SENSOR_INFO_PRE_CORRECTION_ACTIVE_ARRAY_SIZE)
+                        ?: stillCharsForRaw.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE)
+                    val bestRaw = chooseHardwareBinnedStillSize(rawSizes, rawActiveArr, preferActiveMatch = true)
+                    stillReader = try {
+                        ImageReader.newInstance(bestRaw.width, bestRaw.height, ImageFormat.RAW_SENSOR, 4)
+                    } catch (_: Throwable) {
+                        ImageReader.newInstance(bestRaw.width, bestRaw.height, ImageFormat.RAW_SENSOR, 3)
+                    }
+                } else {
+                    val jpegSizes = map.getOutputSizes(ImageFormat.JPEG)
+                        ?: return@post finishFail("No JPEG sizes")
+                    val bestJpeg = chooseHardwareBinnedStillSize(jpegSizes)
+                    stillReader = ImageReader.newInstance(bestJpeg.width, bestJpeg.height, ImageFormat.JPEG, 4)
+                }
+                zslFallbackDisabled = false
+                onDemandCaptureWaiting.set(false)
+                clearZslRing()
+                stillReader!!.setOnImageAvailableListener({ r -> handleStillReaderImage(r) }, subPreviewHandler ?: handler)
+
+                subPreviewReader?.close()
+                val yuvSizes = map.getOutputSizes(ImageFormat.YUV_420_888) ?: arrayOf(Size(320, 240))
+                val subSize = chooseSubPreviewSize(yuvSizes)
+                subPreviewReader = ImageReader.newInstance(subSize.width, subSize.height, ImageFormat.YUV_420_888, 3)
+                subPreviewReader!!.setOnImageAvailableListener({ r ->
+                    val img = r.acquireLatestImage() ?: return@setOnImageAvailableListener
+                    try {
+                        handleSubPreviewImage(img)
+                    } catch (_: Throwable) {
+                    } finally {
+                        try { img.close() } catch (_: Exception) {}
+                    }
+                }, handler)
+
+                cameraManager.openCamera(openCamId, object : CameraDevice.StateCallback() {
+                    override fun onOpened(device: CameraDevice) {
+                        if (openGeneration.get() != gen) {
+                            handler.removeCallbacks(watchdog)
+                            try { device.close() } catch (_: Exception) {}
+                            finishFail("Superseded by newer camera request")
+                            return
+                        }
+                        cameraDevice = device
+                        createPreviewSession { ok, err ->
+                            handler.removeCallbacks(watchdog)
+                            if (openGeneration.get() != gen) {
+                                if (cameraDevice === device) {
+                                    try { captureSession?.close() } catch (_: Exception) {}
+                                    captureSession = null
+                                    try { device.close() } catch (_: Exception) {}
+                                    cameraDevice = null
+                                }
+                                finishFail("Superseded by newer camera request")
+                                return@createPreviewSession
+                            }
+                            if (ok) {
+                                if (responded.compareAndSet(false, true)) {
+                                    val lens = LensInfo(candId, label, ratio, wantRaw, focal35)
+                                    val info = buildCameraInfoMap(chars, lens).toMutableMap()
+                                    info["ok"] = true
+                                    activity.runOnUiThread { result.success(info) }
+                                }
+                            } else {
+                                finishFail(err ?: "Session failed")
+                            }
+                        }
+                    }
+                    override fun onDisconnected(device: CameraDevice) {
+                        handler.removeCallbacks(watchdog)
+                        try { device.close() } catch (_: Exception) {}
+                        if (cameraDevice === device) { cameraDevice = null; captureSession = null }
+                        finishFail("Disconnected")
+                    }
+                    override fun onError(device: CameraDevice, error: Int) {
+                        handler.removeCallbacks(watchdog)
+                        try { device.close() } catch (_: Exception) {}
+                        if (cameraDevice === device) { cameraDevice = null; captureSession = null }
+                        finishFail("Camera error $error")
+                    }
+                }, handler)
+            } catch (e: Throwable) {
+                handler.removeCallbacks(watchdog)
+                finishFail(e.message ?: e.toString())
+            }
+        }
+    }
+
+    fun discoverBackLenses(ignoreCustomOverrides: Boolean = false): List<LensInfo> {
+        if (!ignoreCustomOverrides) {
+            val custom = customLensOverrides
+            if (!custom.isNullOrEmpty()) return custom
+        }
+        val rawCandidates = mutableListOf<LensInfo>()
+        try {
+            val openableIds = cameraManager.cameraIdList
+            val parsed = mutableListOf<LensCandidate>()
+            data class LogicalParentInfo(
+                val id: String,
+                val chars: CameraCharacteristics,
+                val supportsRaw: Boolean,
+                val hwScore: Int,
+                val baseFocal35: Double,
+                val minZoom: Float,
+                val maxZoom: Float,
+            )
+            val logicalParents = mutableListOf<LogicalParentInfo>()
+
+            val frontParsed = mutableListOf<LensCandidate>()
+
+            // Pass 1: Standalone openable back & front cameras in cameraManager.cameraIdList
+            for (id in openableIds) {
+                if (failedLensIds.contains(id)) continue
+                try {
+                    val c = cameraManager.getCameraCharacteristics(id)
+                    val lensFacing = c.get(CameraCharacteristics.LENS_FACING)
+                    if (lensFacing != CameraCharacteristics.LENS_FACING_BACK &&
+                        lensFacing != CameraCharacteristics.LENS_FACING_FRONT
+                    ) {
+                        continue
+                    }
+                    val isFrontCam = (lensFacing == CameraCharacteristics.LENS_FACING_FRONT)
+                    val caps = c.get(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES) ?: IntArray(0)
+                    if (!caps.contains(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_BACKWARD_COMPATIBLE)) {
+                        continue
+                    }
+                    val map = c.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP) ?: continue
+                    val prevSizes = map.getOutputSizes(SurfaceTexture::class.java)
+                    val yuvSizes = map.getOutputSizes(ImageFormat.YUV_420_888)
+                    val jpegSizes = map.getOutputSizes(ImageFormat.JPEG)
+                    if (prevSizes.isNullOrEmpty() || yuvSizes.isNullOrEmpty() || jpegSizes.isNullOrEmpty()) {
+                        continue
+                    }
+                    val rawSizes = map.getOutputSizes(ImageFormat.RAW_SENSOR)
+                    val hasRaw = !failedRawLensIds.contains(id) &&
+                        caps.contains(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_RAW) &&
+                        !rawSizes.isNullOrEmpty()
+
+                    val maxRawPx = rawSizes?.maxOfOrNull { it.width.toLong() * it.height.toLong() } ?: 0L
+                    val maxJpegPx = jpegSizes.maxOfOrNull { it.width.toLong() * it.height.toLong() } ?: 0L
+                    val maxPx = if (hasRaw && maxRawPx > 0L) maxRawPx else maxJpegPx
+                    // Skip tiny auxiliary depth/bokeh sensors (< 2MP)
+                    if (maxPx < 2_000_000L) continue
+
+                    val focals = c.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS)
+                    val phys = c.get(CameraCharacteristics.SENSOR_INFO_PHYSICAL_SIZE)
+                    if (focals == null || focals.isEmpty() || phys == null || phys.width <= 0f) {
+                        continue
+                    }
+                    val focal35 = (focals[0].toDouble() / phys.width.toDouble()) * 36.0
+                    if (focal35 < 8.0 || focal35 > 400.0) continue
+
+                    val hwLevel = c.get(CameraCharacteristics.INFO_SUPPORTED_HARDWARE_LEVEL)
+                        ?: CameraCharacteristics.INFO_SUPPORTED_HARDWARE_LEVEL_LEGACY
+                    val hwScore = when (hwLevel) {
+                        CameraCharacteristics.INFO_SUPPORTED_HARDWARE_LEVEL_3 -> 400
+                        CameraCharacteristics.INFO_SUPPORTED_HARDWARE_LEVEL_FULL -> 300
+                        CameraCharacteristics.INFO_SUPPORTED_HARDWARE_LEVEL_LIMITED -> 150
+                        else -> 50
+                    }
+                    val isLogicalMulti = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                        caps.contains(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_LOGICAL_MULTI_CAMERA)
+                    } else {
+                        false
+                    }
+                    val mpScore = ((maxPx / 1_000_000L).coerceAtMost(100L)).toInt()
+                    val score = (if (hasRaw) 10_000 else 0) +
+                        hwScore +
+                        (if (!isLogicalMulti) 120 else 0) +
+                        mpScore
+
+                    val candObj = LensCandidate(
+                        id = id,
+                        openCameraId = id,
+                        supportsRaw = hasRaw,
+                        focal35mm = focal35,
+                        maxPixels = maxPx,
+                        score = score,
+                        zoomRatioOverride = null,
+                        facing = if (isFrontCam) "front" else "back",
+                    )
+                    if (isFrontCam) {
+                        frontParsed.add(candObj)
+                        continue
+                    }
+                    parsed.add(candObj)
+
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                        val zoomRange = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                            c.get(CameraCharacteristics.CONTROL_ZOOM_RATIO_RANGE)
+                        } else {
+                            null
+                        }
+                        val minZ = zoomRange?.lower ?: 1.0f
+                        val maxZ = zoomRange?.upper
+                            ?: (c.get(CameraCharacteristics.SCALER_AVAILABLE_MAX_DIGITAL_ZOOM) ?: 1.0f)
+                        if (isLogicalMulti || minZ <= 0.72f || maxZ >= 2.0f) {
+                            logicalParents.add(
+                                LogicalParentInfo(
+                                    id = id,
+                                    chars = c,
+                                    supportsRaw = hasRaw,
+                                    hwScore = hwScore,
+                                    baseFocal35 = focal35,
+                                    minZoom = minZ,
+                                    maxZoom = maxZ,
+                                )
+                            )
+                        }
+                    }
+                } catch (_: Exception) {
+                }
+            }
+
+            // Pass 2 (API 28+): Inspect physicalCameraIds under each logical multi-camera.
+            // Route them safely via openCameraId = logicalParent.id + CONTROL_ZOOM_RATIO / SCALER_CROP_REGION
+            // so telephoto / ultrawide lenses hidden behind logical cameras work without crashing HALs.
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                for (parent in logicalParents) {
+                    val physIds = try {
+                        parent.chars.physicalCameraIds
+                    } catch (_: Exception) {
+                        emptySet()
+                    }
+                    if (physIds.isEmpty()) continue
+
+                    data class PhysMetrics(val physId: String, val focal35: Double, val maxPx: Long, val supportsRaw: Boolean)
+                    val physList = mutableListOf<PhysMetrics>()
+                    for (pid in physIds) {
+                        try {
+                            val pc = cameraManager.getCameraCharacteristics(pid)
+                            if (pc.get(CameraCharacteristics.LENS_FACING) != CameraCharacteristics.LENS_FACING_BACK) {
+                                continue
+                            }
+                            val pFocals = pc.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS)
+                            val pPhys = pc.get(CameraCharacteristics.SENSOR_INFO_PHYSICAL_SIZE)
+                            if (pFocals == null || pFocals.isEmpty() || pPhys == null || pPhys.width <= 0f) {
+                                continue
+                            }
+                            val pFocal35 = (pFocals[0].toDouble() / pPhys.width.toDouble()) * 36.0
+                            if (pFocal35 < 8.0 || pFocal35 > 400.0) continue
+
+                            val pMap = pc.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
+                            val pRawPx = pMap?.getOutputSizes(ImageFormat.RAW_SENSOR)
+                                ?.maxOfOrNull { it.width.toLong() * it.height.toLong() } ?: 0L
+                            val pJpegPx = pMap?.getOutputSizes(ImageFormat.JPEG)
+                                ?.maxOfOrNull { it.width.toLong() * it.height.toLong() } ?: 0L
+                            val pArr = pc.get(CameraCharacteristics.SENSOR_INFO_PIXEL_ARRAY_SIZE)
+                            val pArrPx = if (pArr != null) pArr.width.toLong() * pArr.height.toLong() else 0L
+                            val pCaps = pc.get(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES) ?: IntArray(0)
+                            val pHasRaw = pCaps.contains(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_RAW) && pRawPx > 0L
+                            val pMaxPx = max(max(pRawPx, pJpegPx), pArrPx)
+                            if (pMaxPx < 2_000_000L) continue
+
+                            physList.add(PhysMetrics(pid, pFocal35, pMaxPx, pHasRaw))
+                        } catch (_: Exception) {
+                        }
+                    }
+                    if (physList.isEmpty()) continue
+
+                    val logicalMainFocal = physList
+                        .filter { it.focal35 in 20.0..32.0 }
+                        .minByOrNull { abs(it.focal35 - 24.0) }?.focal35
+                        ?: parent.baseFocal35.coerceAtLeast(12.0)
+
+                    for (pm in physList) {
+                        val rawZoom = (pm.focal35 / logicalMainFocal).toFloat()
+                        // For ultrawide (< 0.85x), require the logical parent to actually support < 0.85x zoom
+                        // so HALs with minZoom == 1.0f never clamp 0.6x up to 1.0x.
+                        if (rawZoom < 0.85f && parent.minZoom > 0.85f) continue
+                        if (rawZoom < parent.minZoom - 0.15f || rawZoom > parent.maxZoom + 0.5f) continue
+                        val clampedZoom = rawZoom.coerceIn(parent.minZoom, parent.maxZoom)
+                        // Skip 1x duplicate if parent itself is already in parsed at ~1x
+                        if (abs(clampedZoom - 1.0f) < 0.12f) continue
+                        val candId = "${parent.id}@phys_${pm.physId}"
+                        if (failedLensIds.contains(candId)) continue
+                        val mpScore = ((pm.maxPx / 1_000_000L).coerceAtMost(100L)).toInt()
+                        // For telephoto (> 1x), bind RAW to the physical sensor when supported.
+                        // For logical-routed ultrawide (< 0.85x), avoid attaching RAW_SENSOR to the logical
+                        // session because many OEM HALs clamp CONTROL_ZOOM_RATIO to >= 1.0x when RAW is active;
+                        // standalone openable ultrawide IDs from Pass 1 still get full RAW support + priority.
+                        val candHasRaw = rawZoom >= 0.85f &&
+                            parent.supportsRaw &&
+                            pm.supportsRaw &&
+                            !failedRawLensIds.contains(candId)
+                        val score = (if (candHasRaw) 10_000 else 0) + parent.hwScore + 40 + mpScore
+                        parsed.add(
+                            LensCandidate(
+                                id = candId,
+                                openCameraId = parent.id,
+                                supportsRaw = candHasRaw,
+                                focal35mm = pm.focal35,
+                                maxPixels = pm.maxPx,
+                                score = score,
+                                zoomRatioOverride = clampedZoom,
+                                physicalCameraId = pm.physId,
+                            )
+                        )
+                    }
+                }
+            }
+
+            if (parsed.isEmpty()) return emptyList()
+
+            // Find main wide reference (~20-32mm eq, prefer highest score)
+            val mainRef = parsed
+                .filter { it.focal35mm in 20.0..32.0 }
+                .sortedWith(compareByDescending<LensCandidate> { it.score }.thenBy { abs(it.focal35mm - 24.0) })
+                .firstOrNull()
+                ?: parsed.minByOrNull { abs(it.focal35mm - 24.0) }!!
+            val baseFocal = mainRef.focal35mm.coerceAtLeast(12.0)
+
+            // Pass 3: OEM HAL fallback when a logical multi-camera hides physicalCameraIds completely.
+            // If CONTROL_ZOOM_RATIO_RANGE spans ultrawide (<= 0.72x) or telephoto (>= 3.0x) and no
+            // matching bucket exists yet, expose logical-zoom presets so telephoto/ultrawide stay usable.
+            val bestLogical = logicalParents
+                .sortedWith(compareByDescending<LogicalParentInfo> { it.supportsRaw }.thenByDescending { it.hwScore })
+                .firstOrNull()
+            if (bestLogical != null) {
+                val hasUw = parsed.any { (it.focal35mm / baseFocal) < 0.85 }
+                if (!hasUw && bestLogical.minZoom <= 0.72f) {
+                    val uwZoom = max(0.5f, bestLogical.minZoom)
+                    val uwId = "${bestLogical.id}@zoom_uw"
+                    if (!failedLensIds.contains(uwId)) {
+                        // Synthetic logical zoom without known physicalCameraId uses zoomed JPEG
+                        // so the HAL actually captures the requested ultrawide focal length rather than 1x RAW.
+                        parsed.add(
+                            LensCandidate(
+                                id = uwId,
+                                openCameraId = bestLogical.id,
+                                supportsRaw = false,
+                                focal35mm = baseFocal * uwZoom.toDouble(),
+                                maxPixels = 12_000_000L,
+                                score = bestLogical.hwScore + 20,
+                                zoomRatioOverride = uwZoom,
+                                physicalCameraId = null,
+                            )
+                        )
+                    }
+                }
+                val hasTele = parsed.any { (it.focal35mm / baseFocal) >= 1.8 }
+                if (!hasTele && bestLogical.maxZoom >= 2.0f) {
+                    val teleZoom = if (bestLogical.maxZoom >= 3.0f) 3.0f else 2.0f
+                    val teleId = "${bestLogical.id}@zoom_tele"
+                    if (!failedLensIds.contains(teleId)) {
+                        // Synthetic logical zoom without known physicalCameraId uses zoomed JPEG
+                        // so the HAL actually captures the 3x telephoto rather than 1x main RAW.
+                        parsed.add(
+                            LensCandidate(
+                                id = teleId,
+                                openCameraId = bestLogical.id,
+                                supportsRaw = false,
+                                focal35mm = baseFocal * teleZoom.toDouble(),
+                                maxPixels = 12_000_000L,
+                                score = bestLogical.hwScore + 20,
+                                zoomRatioOverride = teleZoom,
+                                physicalCameraId = null,
+                            )
+                        )
+                    }
+                }
+            }
+
+            // Strongly prefer standalone openable ultrawide IDs (zoomRatioOverride == null)
+            // over logical-routed 0@phys_uw / 0@zoom_uw so 0.6x always uses the real ultrawide lens.
+            val boosted = parsed.map { cand ->
+                val ratio = cand.focal35mm / baseFocal
+                if (cand.zoomRatioOverride == null && ratio < 0.85) {
+                    cand.copy(score = cand.score + 20_000)
+                } else {
+                    cand
+                }
+            }
+
+            // Group into focal-length buckets (~16% tolerance), keeping all ranked candidates per bucket
+            data class MutableBucket(
+                var ratio: Double,
+                val members: MutableList<LensCandidate>,
+            )
+            val buckets = mutableListOf<MutableBucket>()
+            for (cand in boosted.sortedByDescending { it.score }) {
+                val ratio = (cand.focal35mm / baseFocal).coerceIn(0.4, 15.0)
+                val existing = buckets.firstOrNull { abs(it.ratio - ratio) / max(ratio, 0.5) < 0.16 }
+                if (existing != null) {
+                    existing.members.add(cand)
+                } else {
+                    buckets.add(MutableBucket(ratio, mutableListOf(cand)))
+                }
+            }
+
+            val grouped = buckets.map { b ->
+                val ranked = b.members.sortedByDescending { it.score }
+                val best = ranked.first()
+                LensInfo(
+                    id = best.id,
+                    label = formatZoomLabel(b.ratio),
+                    zoomRatio = b.ratio,
+                    supportsRaw = best.supportsRaw,
+                    focal35mm = best.focal35mm,
+                    candidates = ranked,
+                )
+            }.sortedBy { it.zoomRatio }
+
+            rawCandidates.addAll(grouped)
+            if (frontParsed.isNotEmpty()) {
+                val rankedFront = frontParsed.sortedByDescending { it.score }
+                val bestFront = rankedFront.first()
+                rawCandidates.add(
+                    LensInfo(
+                        id = bestFront.id,
+                        label = "前置",
+                        zoomRatio = 1.0,
+                        supportsRaw = bestFront.supportsRaw,
+                        focal35mm = bestFront.focal35mm,
+                        candidates = rankedFront,
+                        facing = "front",
+                    )
+                )
+            }
+        } catch (_: Exception) {
+        }
+        return rawCandidates
+    }
+
+    private fun formatZoomLabel(ratio: Double): String {
+        return when {
+            ratio < 0.85 -> String.format(Locale.US, "%.1fx", (ratio * 10.0).roundToInt() / 10.0)
+            ratio < 1.35 -> "1x"
+            ratio < 10.0 -> {
+                val rounded = (ratio * 10.0).roundToInt() / 10.0
+                if (abs(rounded - rounded.roundToInt()) < 0.12) {
+                    "${rounded.roundToInt()}x"
+                } else {
+                    String.format(Locale.US, "%.1fx", rounded)
+                }
+            }
+            else -> "${ratio.roundToInt()}x"
+        }
+    }
+
+    private fun startOrientationListenerOnUi() {
+        if (orientationListener == null) {
+            orientationListener = object : OrientationEventListener(activity) {
+                override fun onOrientationChanged(orientation: Int) {
+                    if (orientation == ORIENTATION_UNKNOWN) return
+                    val next = when {
+                        orientation >= 335 || orientation <= 25 -> 0
+                        orientation in 65..115 -> 90
+                        orientation in 155..205 -> 180
+                        orientation in 245..295 -> 270
+                        else -> deviceRotationDeg
+                    }
+                    if (next != deviceRotationDeg) {
+                        deviceRotationDeg = next
+                        activity.runOnUiThread {
+                            try {
+                                channel.invokeMethod("onOrientationChanged", mapOf("degrees" to next))
+                            } catch (_: Exception) {}
+                        }
+                    }
+                }
+            }
+        }
+        if (orientationListener?.canDetectOrientation() == true) {
+            orientationListener?.enable()
+        }
+    }
+
+    private fun stopOrientationListenerOnUi() {
+        try {
+            orientationListener?.disable()
+        } catch (_: Exception) {}
+    }
+
+    @SuppressLint("MissingPermission")
+    fun openCamera(requestedLensId: String?, result: MethodChannel.Result) {
+        if (ContextCompat.checkSelfPermission(activity, Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
+            result.error("NO_PERMISSION", "Camera permission not granted", null)
+            return
+        }
+        // Flutter TextureRegistry.createSurfaceTexture() is @UiThread and MUST run on the main thread.
+        val currentTextureEntry = ensureValidTextureEntryOnUi()
+        val gen = openGeneration.incrementAndGet()
+        startOrientationListenerOnUi()
+        ensureCameraThread()
+        val handler = cameraHandler!!
+        handler.post {
+            try {
+                if (openGeneration.get() != gen) {
+                    activity.runOnUiThread {
+                        result.error("CANCELLED", "Camera open superseded", null)
+                    }
+                    return@post
+                }
+                closeCameraInternal(releaseTexture = false)
+                if (requestedLensId == null) {
+                    failedLensIds.clear()
+                    resetExposureAndAfStateForNewSession()
+                }
+                availableLenses = discoverBackLenses()
+                if (availableLenses.isEmpty() && (failedLensIds.isNotEmpty() || failedRawLensIds.isNotEmpty())) {
+                    failedLensIds.clear()
+                    failedRawLensIds.clear()
+                    availableLenses = discoverBackLenses()
+                }
+                if (availableLenses.isEmpty()) {
+                    activity.runOnUiThread {
+                        result.error("NO_CAMERA", "No back-facing camera available", null)
+                    }
+                    return@post
+                }
+                val targetBucket = availableLenses.firstOrNull { bucket ->
+                    bucket.id == requestedLensId || bucket.candidates.any { it.id == requestedLensId }
+                }
+                    ?: availableLenses.firstOrNull { it.facing == "back" && it.label == "1x" && it.supportsRaw }
+                    ?: availableLenses.firstOrNull { it.facing == "back" && it.label == "1x" }
+                    ?: availableLenses.firstOrNull { it.facing == "back" }
+                    ?: availableLenses.first()
+
+                // Build ordered attempt list: (candidate, useRaw, bucket)
+                data class OpenAttempt(val candidate: LensCandidate, val useRaw: Boolean, val bucket: LensInfo)
+                val attempts = mutableListOf<OpenAttempt>()
+                val bucketCandidates = if (targetBucket.candidates.isNotEmpty()) {
+                    targetBucket.candidates
+                } else {
+                    listOf(
+                        LensCandidate(
+                            id = targetBucket.id,
+                            openCameraId = targetBucket.id,
+                            supportsRaw = targetBucket.supportsRaw,
+                            focal35mm = targetBucket.focal35mm,
+                            maxPixels = 0L,
+                            score = 0,
+                            zoomRatioOverride = null,
+                        )
+                    )
+                }
+                for (cand in bucketCandidates) {
+                    if (failedLensIds.contains(cand.id)) continue
+                    if (cand.supportsRaw && !failedRawLensIds.contains(cand.id)) {
+                        attempts.add(OpenAttempt(cand, true, targetBucket))
+                    }
+                    attempts.add(OpenAttempt(cand, false, targetBucket))
+                }
+                // Fallback to last known working lens if requested bucket fails completely
+                val fallbackId = lastWorkingLensId
+                if (fallbackId != null && attempts.none { it.candidate.id == fallbackId }) {
+                    val fbBucket = availableLenses.firstOrNull { b -> b.id == fallbackId || b.candidates.any { it.id == fallbackId } }
+                    val fbCand = fbBucket?.candidates?.firstOrNull { it.id == fallbackId } ?: fbBucket?.candidates?.firstOrNull()
+                    if (fbBucket != null && fbCand != null) {
+                        attempts.add(OpenAttempt(fbCand, fbCand.supportsRaw && !failedRawLensIds.contains(fbCand.id), fbBucket))
+                    }
+                }
+                if (attempts.isEmpty()) {
+                    activity.runOnUiThread {
+                        result.error("NO_CAMERA", "No usable camera stream available", null)
+                    }
+                    return@post
+                }
+
+                fun tryAttempt(index: Int, lastError: String?) {
+                    if (index >= attempts.size) {
+                        activity.runOnUiThread {
+                            result.error("OPEN_ERROR", lastError ?: "Failed to open camera lens", null)
+                        }
+                        return
+                    }
+                    val attempt = attempts[index]
+                    val cand = attempt.candidate
+                    try {
+                        closeCameraInternal(releaseTexture = false)
+                        val chars = cameraManager.getCameraCharacteristics(cand.openCameraId)
+                        val map = chars.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
+                            ?: throw IllegalStateException("Missing stream configuration map for ${cand.openCameraId}")
+
+                        val bindPhysRaw = attempt.useRaw &&
+                            cand.physicalCameraId != null &&
+                            Build.VERSION.SDK_INT >= Build.VERSION_CODES.P
+                        val physChars = if (bindPhysRaw) {
+                            try { cameraManager.getCameraCharacteristics(cand.physicalCameraId!!) } catch (_: Exception) { null }
+                        } else {
+                            null
+                        }
+
+                        activeLensId = attempt.bucket.id
+                        activeOpenCameraId = attempt.candidate.openCameraId
+                        activeSupportsRaw = attempt.useRaw
+                        activeChars = chars
+                        activeStillChars = physChars ?: chars
+                        activePhysicalCameraId = if (physChars != null) cand.physicalCameraId else null
+                        activeZoomRatio = cand.zoomRatioOverride
+                        activeWbGainR = cand.wbGainR
+                        activeWbGainB = cand.wbGainB
+                        sensorOrientation = chars.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 90
+                        activeLensFacing = chars.get(CameraCharacteristics.LENS_FACING) ?: CameraCharacteristics.LENS_FACING_BACK
+                        lastAeHasTelemetry = false
+                        lastAePostRawBoost = 100
+                        warmUpLocationAsync()
+
+                        val previewSizes = map.getOutputSizes(SurfaceTexture::class.java) ?: arrayOf(Size(1440, 1080))
+                        previewSize = chooseBest4by3PreviewSize(previewSizes)
+
+                        val st = currentTextureEntry.surfaceTexture()
+                        st.setDefaultBufferSize(previewSize.width, previewSize.height)
+                        previewSurface?.release()
+                        previewSurface = Surface(st)
+
+                        // Still ImageReader (RAW_SENSOR preferred with hardware pixel binning, JPEG fallback)
+                        closeStillReaderSafely(stillReader)
+                        if (attempt.useRaw) {
+                            val stillCharsForRaw = physChars ?: chars
+                            val stillMap = stillCharsForRaw.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP) ?: map
+                            val rawSizes = stillMap.getOutputSizes(ImageFormat.RAW_SENSOR)
+                            if (rawSizes.isNullOrEmpty()) {
+                                failedRawLensIds.add(cand.id)
+                                tryAttempt(index + 1, "RAW sizes empty for ${cand.id}")
+                                return
+                            }
+                            val rawActiveArr = stillCharsForRaw.get(CameraCharacteristics.SENSOR_INFO_PRE_CORRECTION_ACTIVE_ARRAY_SIZE)
+                                ?: stillCharsForRaw.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE)
+                            val bestRaw = chooseHardwareBinnedStillSize(rawSizes, rawActiveArr, preferActiveMatch = true)
+                            stillReader = try {
+                        ImageReader.newInstance(bestRaw.width, bestRaw.height, ImageFormat.RAW_SENSOR, 4)
+                    } catch (_: Throwable) {
+                        ImageReader.newInstance(bestRaw.width, bestRaw.height, ImageFormat.RAW_SENSOR, 3)
+                    }
+                        } else {
+                            val jpegSizes = map.getOutputSizes(ImageFormat.JPEG)
+                            if (jpegSizes.isNullOrEmpty()) {
+                                failedLensIds.add(cand.id)
+                                tryAttempt(index + 1, "JPEG sizes empty for ${cand.id}")
+                                return
+                            }
+                            val bestJpeg = chooseHardwareBinnedStillSize(jpegSizes)
+                            stillReader = ImageReader.newInstance(bestJpeg.width, bestJpeg.height, ImageFormat.JPEG, 4)
+                        }
+                        zslFallbackDisabled = false
+                        onDemandCaptureWaiting.set(false)
+                        clearZslRing()
+                        stillReader!!.setOnImageAvailableListener({ reader ->
+                            handleStillReaderImage(reader)
+                        }, subPreviewHandler ?: handler)
+
+                        // Lightweight YUV ImageReader for 2fps sub-preview + scene-change luma tracking (3 buffers)
+                        subPreviewReader?.close()
+                        val yuvSizes = map.getOutputSizes(ImageFormat.YUV_420_888) ?: arrayOf(Size(320, 240))
+                        val subSize = chooseSubPreviewSize(yuvSizes)
+                        subPreviewReader = ImageReader.newInstance(subSize.width, subSize.height, ImageFormat.YUV_420_888, 3)
+                        subPreviewReader!!.setOnImageAvailableListener({ reader ->
+                            val img = reader.acquireLatestImage() ?: return@setOnImageAvailableListener
+                            try {
+                                handleSubPreviewImage(img)
+                            } finally {
+                                img.close()
+                            }
+                        }, subPreviewHandler ?: handler)
+
+                        // Reset AF/AE lock and initialize Auto-AE zero-point calibration on lens switch
+                        lockMode = AfAeLockMode.AUTO
+                        afRegion = null
+                        aeRegion = null
+                        lockedLumaGrid = null
+                        tapLockChangeStreak = 0
+                        clearLockedAeSnapshot()
+                        initDefaultAutoMeterBias(chars)
+                        capturingNow.set(false)
+
+                        if (openGeneration.get() != gen) {
+                            activity.runOnUiThread {
+                                result.error("CANCELLED", "Camera open superseded", null)
+                            }
+                            return
+                        }
+                        val responded = AtomicBoolean(false)
+                        cameraManager.openCamera(cand.openCameraId, object : CameraDevice.StateCallback() {
+                            override fun onOpened(device: CameraDevice) {
+                                if (openGeneration.get() != gen) {
+                                    try { device.close() } catch (_: Exception) {}
+                                    if (responded.compareAndSet(false, true)) {
+                                        activity.runOnUiThread {
+                                            result.error("CANCELLED", "Camera open superseded", null)
+                                        }
+                                    }
+                                    return
+                                }
+                                cameraDevice = device
+                                createPreviewSession { ok, err ->
+                                    if (openGeneration.get() != gen) {
+                                        if (cameraDevice === device) {
+                                            try { captureSession?.close() } catch (_: Exception) {}
+                                            captureSession = null
+                                            try { device.close() } catch (_: Exception) {}
+                                            cameraDevice = null
+                                        }
+                                        if (responded.compareAndSet(false, true)) {
+                                            activity.runOnUiThread {
+                                                result.error("CANCELLED", "Camera open superseded", null)
+                                            }
+                                        }
+                                        return@createPreviewSession
+                                    }
+                                    if (responded.compareAndSet(false, true)) {
+                                        if (ok) {
+                                            lastWorkingLensId = cand.id
+                                            val resolvedLens = attempt.bucket.copy(supportsRaw = attempt.useRaw)
+                                            val info = buildCameraInfoMap(chars, resolvedLens)
+                                            activity.runOnUiThread { result.success(info) }
+                                        } else {
+                                            android.util.Log.w(
+                                                "PhotonCameraController",
+                                                "createPreviewSession failed (cand=${cand.id}, useRaw=${attempt.useRaw}): $err",
+                                            )
+                                            if (attempt.useRaw) {
+                                                failedRawLensIds.add(cand.id)
+                                            } else {
+                                                failedLensIds.add(cand.id)
+                                            }
+                                            tryAttempt(index + 1, err ?: "Session configure failed for ${cand.id}")
+                                        }
+                                    }
+                                }
+                            }
+
+                            override fun onDisconnected(device: CameraDevice) {
+                                try { device.close() } catch (_: Exception) {}
+                                if (cameraDevice === device) {
+                                    cameraDevice = null
+                                    captureSession = null
+                                }
+                                if (openGeneration.get() != gen) {
+                                    if (responded.compareAndSet(false, true)) {
+                                        activity.runOnUiThread {
+                                            result.error("CANCELLED", "Camera open superseded", null)
+                                        }
+                                    }
+                                    return
+                                }
+                                // Never blacklist on transient onDisconnected (e.g., split-screen/overlay focus changes)
+                                if (responded.compareAndSet(false, true)) {
+                                    tryAttempt(index + 1, "Camera ${cand.id} disconnected")
+                                }
+                            }
+
+                            override fun onError(device: CameraDevice, error: Int) {
+                                try { device.close() } catch (_: Exception) {}
+                                if (cameraDevice === device) {
+                                    cameraDevice = null
+                                    captureSession = null
+                                }
+                                if (openGeneration.get() != gen) {
+                                    if (responded.compareAndSet(false, true)) {
+                                        activity.runOnUiThread {
+                                            result.error("CANCELLED", "Camera open superseded", null)
+                                        }
+                                    }
+                                    return
+                                }
+                                val isTransient = error == CameraDevice.StateCallback.ERROR_CAMERA_IN_USE ||
+                                    error == CameraDevice.StateCallback.ERROR_MAX_CAMERAS_IN_USE ||
+                                    error == CameraDevice.StateCallback.ERROR_CAMERA_DISABLED
+                                if (responded.compareAndSet(false, true)) {
+                                    if (!isTransient) {
+                                        failedLensIds.add(cand.id)
+                                    }
+                                    tryAttempt(index + 1, "Camera ${cand.id} error $error")
+                                }
+                            }
+                        }, handler)
+                    } catch (e: Exception) {
+                        if (openGeneration.get() != gen) {
+                            activity.runOnUiThread {
+                                result.error("CANCELLED", "Camera open superseded", null)
+                            }
+                            return
+                        }
+                        android.util.Log.w(
+                            "PhotonCameraController",
+                            "openCamera attempt failed (cand=${cand.id}, useRaw=${attempt.useRaw}): ${e.message}",
+                        )
+                        if (attempt.useRaw) {
+                            failedRawLensIds.add(cand.id)
+                        } else {
+                            failedLensIds.add(cand.id)
+                        }
+                        tryAttempt(index + 1, e.message ?: e.toString())
+                    }
+                }
+
+                tryAttempt(0, null)
+            } catch (e: Exception) {
+                activity.runOnUiThread {
+                    result.error("OPEN_ERROR", e.message ?: e.toString(), null)
+                }
+            }
+        }
+    }
+
+    private fun resolveEffectiveIsoRange(): Pair<Int, Int> {
+        val sensorChars = activeStillChars ?: activeChars
+        val isoRange = sensorChars?.get(CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE)
+            ?: activeChars?.get(CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE)
+        val boostRange = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+            sensorChars?.get(CameraCharacteristics.CONTROL_POST_RAW_SENSITIVITY_BOOST_RANGE)
+                ?: activeChars?.get(CameraCharacteristics.CONTROL_POST_RAW_SENSITIVITY_BOOST_RANGE)
+        } else null
+        val minIso = isoRange?.lower ?: 50
+        val maxAnalog = isoRange?.upper ?: 3200
+        val maxBoost = boostRange?.upper ?: 100
+        val maxTotal = ((maxAnalog.toDouble() * maxBoost.toDouble()) / 100.0).roundToInt().coerceAtLeast(minIso)
+        return Pair(minIso, maxTotal)
+    }
+
+    private fun resolveEffectiveExposureRange(): Pair<Long, Long> {
+        var minNs = Long.MAX_VALUE
+        var maxNs = 0L
+        val candidates = mutableListOf<CameraCharacteristics?>()
+        candidates.add(activeChars)
+        candidates.add(activeStillChars)
+        val physId = activePhysicalCameraId
+        if (physId != null) {
+            try {
+                candidates.add(cameraManager.getCameraCharacteristics(physId))
+            } catch (_: Exception) {}
+        }
+        for (c in candidates) {
+            val r = c?.get(CameraCharacteristics.SENSOR_INFO_EXPOSURE_TIME_RANGE) ?: continue
+            if (r.lower in 1L until minNs) minNs = r.lower
+            if (r.upper > maxNs) maxNs = r.upper
+        }
+        if (minNs == Long.MAX_VALUE || minNs <= 0L) minNs = 100_000L
+        // Logical multi-cam HALs (e.g. 1x/3x on Samsung) often cap SENSOR_INFO_EXPOSURE_TIME_RANGE
+        // at 1/7s (~142ms) even when the underlying sensor supports 1s+ in manual/still mode.
+        val effectiveMaxNs = max(maxNs, 2_000_000_000L)
+        return Pair(minNs, effectiveMaxNs)
+    }
+
+    private fun buildCameraInfoMap(chars: CameraCharacteristics, active: LensInfo): Map<String, Any?> {
+        val evRange = chars.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_RANGE)
+        val evStep = chars.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_STEP)
+        val (expMinNs, expMaxNs) = resolveEffectiveExposureRange()
+        val (minIso, maxTotalIso) = resolveEffectiveIsoRange()
+        val portrait = (sensorOrientation == 90 || sensorOrientation == 270)
+        val dispW = if (portrait) previewSize.height else previewSize.width
+        val dispH = if (portrait) previewSize.width else previewSize.height
+        return mapOf(
+            "sessionGeneration" to openGeneration.get(),
+            "textureId" to (textureEntry?.id() ?: -1L),
+            "previewWidth" to dispW,
+            "previewHeight" to dispH,
+            "sensorOrientation" to sensorOrientation,
+            "deviceOrientation" to deviceRotationDeg,
+            "activeLensId" to active.id,
+            "activeLensFacing" to active.facing,
+            "supportsRaw" to active.supportsRaw,
+            "hasFlash" to ((chars.get(CameraCharacteristics.FLASH_INFO_AVAILABLE) == true) && active.facing != "front"),
+            "minEvSteps" to (evRange?.lower ?: -12),
+            "maxEvSteps" to (evRange?.upper ?: 12),
+            "evStep" to (evStep?.toDouble() ?: (1.0 / 3.0)),
+            "minExposureNs" to expMinNs,
+            "maxExposureNs" to expMaxNs,
+            "minIso" to minIso,
+            "maxTotalIso" to maxTotalIso,
+            "lenses" to availableLenses.map {
+                mapOf(
+                    "id" to it.id,
+                    "label" to it.label,
+                    "zoomRatio" to it.zoomRatio,
+                    "supportsRaw" to it.supportsRaw,
+                    "facing" to it.facing,
+                )
+            },
+        )
+    }
+
+    /**
+     * Prefer native sensor hardware pixel binning (e.g. 12MP 4-in-1 / 9-in-1 Quad/Nona-Bayer RAW)
+     * when a high-MP camera (>= 28MP) exposes both unbinned full-res and hardware-binned 8-18MP 4:3
+     * output sizes in the default SCALER_STREAM_CONFIGURATION_MAP. Completely independent of
+     * Photon Meteor's software pixel binning.
+     */
+    private fun chooseHardwareBinnedStillSize(
+        sizes: Array<Size>,
+        activeArray: Rect? = null,
+        preferActiveMatch: Boolean = false,
+    ): Size {
+        if (preferActiveMatch && activeArray != null && activeArray.width() > 0 && activeArray.height() > 0) {
+            val aw = activeArray.width()
+            val ah = activeArray.height()
+            val activePx = aw.toLong() * ah.toLong()
+            val exact = sizes.firstOrNull { it.width == aw && it.height == ah }
+            if (exact != null && activePx < 28_000_000L) {
+                return exact
+            }
+            if (activePx >= 28_000_000L) {
+                // For high-MP sensors, prefer an exact integer divisor of ActiveArray (e.g., 1/2x1/2)
+                // so DngCreator and OEM HAL RAW_SENSOR stride stay strictly aligned.
+                val intBinned = sizes.filter { s ->
+                    val px = s.width.toLong() * s.height.toLong()
+                    px in 8_000_000L..18_000_000L &&
+                        (aw % max(s.width, 1) == 0 && ah % max(s.height, 1) == 0)
+                }
+                if (intBinned.isNotEmpty()) {
+                    return intBinned.maxByOrNull { it.width.toLong() * it.height.toLong() }!!
+                }
+                if (exact != null) {
+                    return exact
+                }
+            }
+        }
+        val maxPx = sizes.maxOf { it.width.toLong() * it.height.toLong() }
+        if (maxPx >= 28_000_000L) {
+            val binned4by3 = sizes.filter { s ->
+                val px = s.width.toLong() * s.height.toLong()
+                val aspect = s.width.toDouble() / max(s.height, 1)
+                px in 8_000_000L..18_000_000L && abs(aspect - (4.0 / 3.0)) < 0.12
+            }
+            if (binned4by3.isNotEmpty()) {
+                return binned4by3.maxByOrNull { it.width.toLong() * it.height.toLong() }!!
+            }
+        }
+        return sizes.maxByOrNull { it.width.toLong() * it.height.toLong() }!!
+    }
+
+    private fun chooseBest4by3PreviewSize(sizes: Array<Size>): Size {
+        val capped = sizes.filter { max(it.width, it.height) <= 1920 && min(it.width, it.height) >= 480 }
+        val pool = if (capped.isNotEmpty()) capped else sizes.toList()
+        return pool.sortedWith(
+            compareBy<Size> { abs((it.width.toDouble() / max(it.height, 1)) - (4.0 / 3.0)) }
+                .thenByDescending { it.width.toLong() * it.height.toLong() }
+        ).first()
+    }
+
+    private fun chooseSubPreviewSize(sizes: Array<Size>): Size {
+        val targetShort = 240
+        return sizes.minByOrNull { s ->
+            val shortSide = min(s.width, s.height)
+            val aspectErr = abs((s.width.toDouble() / max(s.height, 1)) - (4.0 / 3.0))
+            abs(shortSide - targetShort) + (aspectErr * 180.0).roundToInt()
+        } ?: Size(320, 240)
+    }
+
+    private fun createPreviewSession(
+        includeSubPreview: Boolean = true,
+        bindPreviewToPhysical: Boolean = true,
+        onReady: (Boolean, String?) -> Unit,
+    ) {
+        val device = cameraDevice ?: return onReady(false, "Camera closed")
+        val pSurf = previewSurface ?: return onReady(false, "Preview surface missing")
+        val sSurf = stillReader?.surface ?: return onReady(false, "Still reader missing")
+        val subSurf = if (includeSubPreview) subPreviewReader?.surface else null
+        val physId = activePhysicalCameraId
+        val wantPhysPreview = physId != null && bindPreviewToPhysical && Build.VERSION.SDK_INT >= Build.VERSION_CODES.P
+        subPreviewDisabledByFallback = !includeSubPreview
+        previewBoundToPhysical = wantPhysPreview
+
+        fun retryFallback(reason: String?) {
+            if (wantPhysPreview) {
+                // Fallback 1: OEM HAL rejected binding preview/subPreview to physical sub-camera;
+                // retry with logical preview + physical RAW still.
+                createPreviewSession(
+                    includeSubPreview = includeSubPreview,
+                    bindPreviewToPhysical = false,
+                    onReady = onReady,
+                )
+            } else if (includeSubPreview && subSurf != null) {
+                // Fallback 2: drop YUV sub-preview stream if 3-surface exceeds HAL stream quota.
+                try { subPreviewReader?.close() } catch (_: Exception) {}
+                subPreviewReader = null
+                createPreviewSession(
+                    includeSubPreview = false,
+                    bindPreviewToPhysical = false,
+                    onReady = onReady,
+                )
+            } else {
+                onReady(false, reason ?: "CameraCaptureSession configuration failed")
+            }
+        }
+
+        val stateCb = object : CameraCaptureSession.StateCallback() {
+            override fun onConfigured(session: CameraCaptureSession) {
+                captureSession = session
+                cameraSessionOpenedMs = System.currentTimeMillis()
+                updateRepeatingPreview(triggerAf = false)
+                onReady(true, null)
+            }
+
+            override fun onConfigureFailed(session: CameraCaptureSession) {
+                retryFallback("CameraCaptureSession configuration failed")
+            }
+        }
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                val pCfg = OutputConfiguration(pSurf)
+                val sCfg = OutputConfiguration(sSurf)
+                val cfgs = mutableListOf(pCfg, sCfg)
+                val subCfg = subSurf?.let { OutputConfiguration(it) }
+                if (subCfg != null) cfgs.add(subCfg)
+                if (physId != null) {
+                    if (activeSupportsRaw || wantPhysPreview) {
+                        sCfg.setPhysicalCameraId(physId)
+                    }
+                    if (wantPhysPreview) {
+                        // Bind Preview & SubPreview to the physical telephoto/ultrawide sensor too,
+                        // preventing low-light digital-crop fallback and aligning AE/AWB directly on physId.
+                        pCfg.setPhysicalCameraId(physId)
+                        subCfg?.setPhysicalCameraId(physId)
+                    }
+                }
+                // Force standard sRGB SDR dynamic range on API 33+ so Flutter Texture never
+                // misinterprets wide-gamut P3/HLG preview buffers as sRGB (fixes orange/red cast).
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    try {
+                        pCfg.dynamicRangeProfile = DynamicRangeProfiles.STANDARD
+                        subCfg?.dynamicRangeProfile = DynamicRangeProfiles.STANDARD
+                    } catch (_: Exception) {
+                    }
+                }
+                val sessionCfg = SessionConfiguration(
+                    SessionConfiguration.SESSION_REGULAR,
+                    cfgs,
+                    { runnable -> cameraHandler?.post(runnable) ?: runnable.run() },
+                    stateCb,
+                )
+                device.createCaptureSession(sessionCfg)
+            } else {
+                val surfs = if (subSurf != null) listOf(pSurf, sSurf, subSurf) else listOf(pSurf, sSurf)
+                @Suppress("DEPRECATION")
+                device.createCaptureSession(surfs, stateCb, cameraHandler)
+            }
+        } catch (e: Exception) {
+            retryFallback(e.message)
+        }
+    }
+
+    private fun initDefaultAutoMeterBias(chars: CameraCharacteristics?) {
+        val evRange = chars?.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_RANGE)
+        val evStep = chars?.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_STEP)?.toDouble() ?: (1.0 / 3.0)
+        if (evRange != null && evStep > 1e-4 && evRange.upper > 0) {
+            // Start with +1.0 EV zero-point offset to counter OEM HAL DRC/LTM underexposure;
+            // closed-loop feedback in handleSubPreviewImage fine-tunes this to [0.0, +1.5 EV].
+            autoMeterBiasSteps = (1.0 / evStep).roundToInt().coerceIn(0, evRange.upper)
+        } else {
+            autoMeterBiasSteps = 0
+        }
+        lastAutoMeterAdjustMs = 0L
+    }
+
+    private fun resolveEffectiveEvSteps(): Int {
+        val raw = evSteps + autoMeterBiasSteps
+        val evRange = activeChars?.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_RANGE)
+        return if (evRange != null) raw.coerceIn(evRange.lower, evRange.upper) else raw
+    }
+
+    private fun chooseAutoPreviewFpsRange(chars: CameraCharacteristics?): android.util.Range<Int>? {
+        val fpsRanges = chars?.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES)
+            ?: return null
+        if (fpsRanges.isEmpty()) return null
+        // Prefer wide variable FPS ranges (e.g. [5, 30], [7, 30], [10, 30], [15, 30]) so bright
+        // scenes stay smooth at 30fps while dark scenes allow AE shutter to drop below 1/33s.
+        val variable = fpsRanges.filter { it.lower < it.upper && it.upper >= 24 }
+        if (variable.isNotEmpty()) {
+            return variable.sortedWith(
+                compareByDescending<android.util.Range<Int>> { it.lower <= 10 && it.upper in 24..30 }
+                    .thenByDescending { it.upper in 24..30 }
+                    .thenBy { it.lower }
+                    .thenByDescending { it.upper }
+            ).firstOrNull()
+        }
+        return fpsRanges.sortedWith(
+            compareByDescending<android.util.Range<Int>> { it.upper >= 24 }
+                .thenBy { it.lower }
+                .thenByDescending { it.upper }
+        ).firstOrNull()
+    }
+
+    private fun applyExposureAndAfToBuilder(
+        builder: CaptureRequest.Builder,
+        lockForStillCapture: Boolean = false,
+    ) {
+        builder.set(CaptureRequest.CONTROL_MODE, CameraMetadata.CONTROL_MODE_AUTO)
+        builder.set(CaptureRequest.CONTROL_AWB_MODE, CameraMetadata.CONTROL_AWB_MODE_AUTO)
+        builder.set(CaptureRequest.CONTROL_AWB_LOCK, lockForStillCapture || (lockMode != AfAeLockMode.AUTO))
+        builder.set(CaptureRequest.CONTROL_EFFECT_MODE, CameraMetadata.CONTROL_EFFECT_MODE_OFF)
+        builder.set(CaptureRequest.CONTROL_SCENE_MODE, CameraMetadata.CONTROL_SCENE_MODE_DISABLED)
+        try {
+            builder.set(
+                CaptureRequest.CONTROL_AE_ANTIBANDING_MODE,
+                resolveAntibandingCaptureMode(activeChars),
+            )
+        } catch (_: Exception) {}
+        val manualNs = manualShutterNs
+        val manualIsoVal = manualIso
+        val sensorChars = activeStillChars ?: activeChars
+        val (effExpMinNs, effExpMaxNs) = resolveEffectiveExposureRange()
+        val (effIsoMin, effIsoMaxTotal) = resolveEffectiveIsoRange()
+        val isoRange = sensorChars?.get(CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE)
+            ?: activeChars?.get(CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE)
+        val boostRange = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+            sensorChars?.get(CameraCharacteristics.CONTROL_POST_RAW_SENSITIVITY_BOOST_RANGE)
+                ?: activeChars?.get(CameraCharacteristics.CONTROL_POST_RAW_SENSITIVITY_BOOST_RANGE)
+        } else null
+        fun applyTotalIso(targetIsoRaw: Int) {
+            val totalClamped = targetIsoRaw.coerceIn(effIsoMin, effIsoMaxTotal)
+            val clampedIso = if (isoRange != null) totalClamped.coerceIn(isoRange.lower, isoRange.upper) else totalClamped.coerceIn(50, 6400)
+            val overflowBoost = if (totalClamped > clampedIso && clampedIso > 0) {
+                ((totalClamped.toDouble() / clampedIso.toDouble()) * 100.0).roundToInt()
+            } else 100
+            val clampedBoost = if (boostRange != null) overflowBoost.coerceIn(boostRange.lower, boostRange.upper) else overflowBoost.coerceIn(100, 1600)
+            builder.set(CaptureRequest.SENSOR_SENSITIVITY, clampedIso)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                try { builder.set(CaptureRequest.CONTROL_POST_RAW_SENSITIVITY_BOOST, clampedBoost) } catch (_: Exception) {}
+            }
+        }
+
+        if ((flashCaptureActive || (lockForStillCapture && flashPrepState == FlashPrepState.READY)) &&
+            flashMeasuredExposureNs > 0L &&
+            flashMeasuredIso > 0
+        ) {
+            val appliedExp = flashMeasuredExposureNs.coerceIn(effExpMinNs, effExpMaxNs)
+            val totalFlashIso = ((flashMeasuredIso.toDouble() * flashMeasuredPostRawBoost.coerceIn(100, 1600)) / 100.0)
+                .roundToInt()
+                .coerceIn(effIsoMin, effIsoMaxTotal)
+            builder.set(CaptureRequest.CONTROL_AE_MODE, CameraMetadata.CONTROL_AE_MODE_OFF)
+            builder.set(CaptureRequest.SENSOR_EXPOSURE_TIME, appliedExp)
+            applyTotalIso(totalFlashIso)
+        } else if (flashPrepState == FlashPrepState.PREPARING) {
+            builder.set(CaptureRequest.CONTROL_AE_MODE, CameraMetadata.CONTROL_AE_MODE_ON)
+            builder.set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION, resolveEffectiveEvSteps())
+            builder.set(CaptureRequest.CONTROL_AE_LOCK, false)
+        } else if (manualNs != null && manualNs > 0L && manualIsoVal != null && manualIsoVal > 0) {
+            // Mode M: Both Shutter & ISO manual
+            val clampedExp = manualNs.coerceIn(effExpMinNs, effExpMaxNs)
+            val appliedExp = if (!lockForStillCapture && clampedExp > 100_000_000L) {
+                100_000_000L.coerceIn(effExpMinNs, effExpMaxNs)
+            } else {
+                clampedExp
+            }
+            builder.set(CaptureRequest.CONTROL_AE_MODE, CameraMetadata.CONTROL_AE_MODE_OFF)
+            builder.set(CaptureRequest.SENSOR_EXPOSURE_TIME, appliedExp)
+            applyTotalIso(manualIsoVal)
+        } else if (manualNs != null && manualNs > 0L) {
+            // Shutter Priority (Tv): Pure mathematical ISO linkage from entry anchor (zero re-metering lag)
+            val targetProduct = currentTargetManualProduct()
+            val clampedExp = manualNs.coerceIn(effExpMinNs, effExpMaxNs)
+            val appliedExp = if (lockForStillCapture) {
+                clampedExp
+            } else {
+                min(clampedExp, 100_000_000L).coerceIn(effExpMinNs, effExpMaxNs)
+            }
+            val targetIsoRaw = (targetProduct / appliedExp.toDouble()).roundToInt().coerceIn(effIsoMin, effIsoMaxTotal)
+            builder.set(CaptureRequest.CONTROL_AE_MODE, CameraMetadata.CONTROL_AE_MODE_OFF)
+            builder.set(CaptureRequest.SENSOR_EXPOSURE_TIME, appliedExp)
+            applyTotalIso(targetIsoRaw)
+        } else if (manualIsoVal != null && manualIsoVal > 0) {
+            // ISO Priority (Sv): Pure mathematical Shutter linkage from entry anchor (zero re-metering lag)
+            val targetProduct = currentTargetManualProduct()
+            val clampedIso = manualIsoVal.coerceIn(effIsoMin, effIsoMaxTotal)
+            val exactExpNs = (targetProduct / clampedIso.toDouble()).roundToLong().coerceIn(effExpMinNs, effExpMaxNs)
+            val appliedExp = if (!lockForStillCapture && exactExpNs > 100_000_000L) {
+                100_000_000L.coerceIn(effExpMinNs, effExpMaxNs)
+            } else {
+                exactExpNs
+            }
+            val appliedIso = if (!lockForStillCapture && exactExpNs > appliedExp && appliedExp > 0L) {
+                (targetProduct / appliedExp.toDouble()).roundToInt().coerceIn(effIsoMin, effIsoMaxTotal)
+            } else {
+                clampedIso
+            }
+            builder.set(CaptureRequest.CONTROL_AE_MODE, CameraMetadata.CONTROL_AE_MODE_OFF)
+            builder.set(CaptureRequest.SENSOR_EXPOSURE_TIME, appliedExp)
+            applyTotalIso(appliedIso)
+        } else if (lockMode != AfAeLockMode.AUTO && lockedAeHoldActive && lockedAeUseManualHold && lockedAeExposureNs > 0L && lockedAeIso > 0) {
+            // Explicitly hold the exact locked AE exposure (with any post-lock EV delta) via AE_MODE_OFF
+            // so Camera2 HAL cannot latch an HDR +EV bracket frame onto AE_LOCK after captureBurst.
+            val baseExp = lockedAeExposureNs.coerceIn(effExpMinNs, effExpMaxNs)
+            val baseTotalIso = (lockedAeIso.toDouble() * (lockedAePostRawBoost.coerceIn(100, 1600) / 100.0)).coerceAtLeast(1.0)
+            val evStep = activeChars?.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_STEP)?.toDouble() ?: (1.0 / 3.0)
+            val evDeltaStops = (evSteps - lockedAeEvSteps) * evStep
+            val appliedExp: Long
+            val appliedIso: Int
+            if (abs(evDeltaStops) < 1e-4) {
+                appliedExp = baseExp
+                appliedIso = baseTotalIso.roundToInt().coerceIn(effIsoMin, effIsoMaxTotal)
+            } else {
+                val targetProduct = (baseExp.toDouble() * baseTotalIso * 2.0.pow(evDeltaStops)).coerceAtLeast(1.0)
+                val maxExpCap = if (lockForStillCapture) {
+                    effExpMaxNs
+                } else {
+                    max(baseExp, 100_000_000L).coerceIn(effExpMinNs, effExpMaxNs)
+                }
+                var scaledExp = baseExp
+                var scaledIso = (targetProduct / scaledExp.toDouble()).roundToInt()
+                if (scaledIso > effIsoMaxTotal) {
+                    scaledIso = effIsoMaxTotal
+                    scaledExp = (targetProduct / scaledIso.toDouble()).roundToLong().coerceIn(effExpMinNs, maxExpCap)
+                } else if (scaledIso < effIsoMin) {
+                    scaledIso = effIsoMin
+                    scaledExp = (targetProduct / scaledIso.toDouble()).roundToLong().coerceIn(effExpMinNs, maxExpCap)
+                }
+                appliedExp = scaledExp
+                appliedIso = scaledIso.coerceIn(effIsoMin, effIsoMaxTotal)
+            }
+            builder.set(CaptureRequest.CONTROL_AE_MODE, CameraMetadata.CONTROL_AE_MODE_OFF)
+            builder.set(CaptureRequest.SENSOR_EXPOSURE_TIME, appliedExp)
+            applyTotalIso(appliedIso)
+        } else if (lockForStillCapture && activeSupportsRaw && lastAeHasTelemetry && lastAeExposureNs > 0L && lastAeIso > 0) {
+            // Lock still RAW capture to the exact converged preview exposure time & total ISO (analog + boost);
+            // if preview ISO exceeds manual sensor upper bound and post-RAW boost cannot cover it (e.g. 1x dark ISO 5821 > 3200),
+            // keep AE_MODE_ON + AE_LOCK so HAL preserves full extended ISO instead of underexposing.
+            val clampedExp = lastAeExposureNs.coerceIn(effExpMinNs, effExpMaxNs)
+            val effIsoRaw = (lastAeIso.toDouble() * (lastAePostRawBoost.coerceIn(100, 1600) / 100.0)).roundToInt().coerceAtLeast(1)
+            val clampedIso = if (isoRange != null) effIsoRaw.coerceIn(isoRange.lower, isoRange.upper) else effIsoRaw.coerceIn(50, 6400)
+            val overflowBoost = if (effIsoRaw > clampedIso && clampedIso > 0) {
+                ((effIsoRaw.toDouble() / clampedIso.toDouble()) * 100.0).roundToInt()
+            } else 100
+            val maxBoostAvail = boostRange?.upper ?: 100
+            val isoClampedUnrecoverable = (isoRange != null && effIsoRaw > (isoRange.upper * 1.15).roundToInt() && maxBoostAvail <= 100)
+            if (isoClampedUnrecoverable) {
+                builder.set(CaptureRequest.CONTROL_AE_MODE, CameraMetadata.CONTROL_AE_MODE_ON)
+                builder.set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION, resolveEffectiveEvSteps())
+                builder.set(CaptureRequest.CONTROL_AE_LOCK, true)
+            } else {
+                val clampedBoost = if (boostRange != null) overflowBoost.coerceIn(boostRange.lower, boostRange.upper) else overflowBoost.coerceIn(100, 1600)
+                builder.set(CaptureRequest.CONTROL_AE_MODE, CameraMetadata.CONTROL_AE_MODE_OFF)
+                builder.set(CaptureRequest.SENSOR_EXPOSURE_TIME, clampedExp)
+                builder.set(CaptureRequest.SENSOR_SENSITIVITY, clampedIso)
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                    try { builder.set(CaptureRequest.CONTROL_POST_RAW_SENSITIVITY_BOOST, clampedBoost) } catch (_: Exception) {}
+                }
+            }
+        } else if (autoDarkSlowShutterActive &&
+            autoDarkShutterNs > 0L &&
+            autoDarkIso > 0 &&
+            lockMode == AfAeLockMode.AUTO
+        ) {
+            val darkCapNs = min(effExpMaxNs, 100_000_000L).coerceAtLeast(effExpMinNs)
+            val appliedExp = autoDarkShutterNs.coerceIn(effExpMinNs, darkCapNs)
+            val hwIsoMin = (isoRange?.lower ?: effIsoMin).coerceAtLeast(10)
+            val hwIsoMax = (isoRange?.upper ?: effIsoMaxTotal).coerceAtLeast(hwIsoMin)
+            val appliedIso = autoDarkIso.coerceIn(hwIsoMin, hwIsoMax)
+            builder.set(CaptureRequest.CONTROL_AE_MODE, CameraMetadata.CONTROL_AE_MODE_OFF)
+            builder.set(CaptureRequest.SENSOR_EXPOSURE_TIME, appliedExp)
+            builder.set(CaptureRequest.SENSOR_SENSITIVITY, appliedIso)
+            try {
+                builder.set(CaptureRequest.SENSOR_FRAME_DURATION, max(appliedExp, 33_333_333L))
+            } catch (_: Exception) {}
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                val bMin = boostRange?.lower ?: 100
+                val bMax = boostRange?.upper ?: 100
+                val appliedBoost = autoDarkBoost.coerceIn(bMin, bMax)
+                try { builder.set(CaptureRequest.CONTROL_POST_RAW_SENSITIVITY_BOOST, appliedBoost) } catch (_: Exception) {}
+            }
+        } else {
+            builder.set(CaptureRequest.CONTROL_AE_MODE, CameraMetadata.CONTROL_AE_MODE_ON)
+            builder.set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION, resolveEffectiveEvSteps())
+            val holdAeLock = lockForStillCapture || (lockMode != AfAeLockMode.AUTO && flashPrepState != FlashPrepState.READY)
+            builder.set(CaptureRequest.CONTROL_AE_LOCK, holdAeLock)
+            // Allow variable FPS (e.g. [5, 30] / [7, 30] / [10, 30]) in Auto mode so AE is NOT locked to
+            // 30fps (1/33s with 50Hz antibanding) in dark scenes.
+            val autoRange = chooseAutoPreviewFpsRange(activeChars)
+            if (autoRange != null) {
+                try { builder.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, autoRange) } catch (_: Exception) {}
+            }
+        }
+
+        // Disable HAL preview beautification (dynamic LTM shadow-boost & artificial sharpening)
+        // so Auto preview, Manual preview, and actual RAW capture align 1:1.
+        val tmModes = activeChars?.get(CameraCharacteristics.TONEMAP_AVAILABLE_TONE_MAP_MODES)
+        if (tmModes != null && tmModes.contains(CameraMetadata.TONEMAP_MODE_CONTRAST_CURVE)) {
+            try {
+                builder.set(CaptureRequest.TONEMAP_MODE, CameraMetadata.TONEMAP_MODE_CONTRAST_CURVE)
+                builder.set(CaptureRequest.TONEMAP_CURVE, standardSrgbTonemapCurve)
+            } catch (_: Exception) {}
+        }
+        val edgeModes = activeChars?.get(CameraCharacteristics.EDGE_AVAILABLE_EDGE_MODES)
+        if (edgeModes != null && edgeModes.contains(CameraMetadata.EDGE_MODE_OFF)) {
+            try {
+                builder.set(CaptureRequest.EDGE_MODE, CameraMetadata.EDGE_MODE_OFF)
+            } catch (_: Exception) {}
+        }
+
+        if (lockForStillCapture && manualNs != null && manualNs > 33_333_333L) {
+            // Apply extended frame duration ONLY on single STILL_CAPTURE frames so repeating preview never latches low FPS
+            val fpsRanges = activeChars?.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES)
+            val slowRange = fpsRanges?.sortedWith(
+                compareByDescending<android.util.Range<Int>> { it.upper >= 24 }
+                    .thenBy { it.lower }
+                    .thenByDescending { it.upper }
+            )?.firstOrNull()
+            if (slowRange != null) {
+                try { builder.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, slowRange) } catch (_: Exception) {}
+            }
+            try {
+                builder.set(CaptureRequest.SENSOR_FRAME_DURATION, max(manualNs.coerceIn(effExpMinNs, effExpMaxNs), 33_333_333L))
+            } catch (_: Exception) {}
+        }
+
+        // Enable hardware geometric distortion correction on YUV preview & non-RAW JPEG streams when supported.
+        // For RAW STILL_CAPTURE, keep DISTORTION_CORRECTION_MODE OFF so HAL does not zero out
+        // CaptureResult.LENS_DISTORTION on RAW frames (RAW Bayer pixels are uncorrected).
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            val distModes = activeChars?.get(CameraCharacteristics.DISTORTION_CORRECTION_AVAILABLE_MODES)
+            if (distModes != null) {
+                val chosenDist = if (lockForStillCapture && activeSupportsRaw) {
+                    if (distModes.contains(CameraMetadata.DISTORTION_CORRECTION_MODE_OFF)) {
+                        CameraMetadata.DISTORTION_CORRECTION_MODE_OFF
+                    } else null
+                } else {
+                    when {
+                        distModes.contains(CameraMetadata.DISTORTION_CORRECTION_MODE_HIGH_QUALITY) ->
+                            CameraMetadata.DISTORTION_CORRECTION_MODE_HIGH_QUALITY
+                        distModes.contains(CameraMetadata.DISTORTION_CORRECTION_MODE_FAST) ->
+                            CameraMetadata.DISTORTION_CORRECTION_MODE_FAST
+                        else -> null
+                    }
+                }
+                if (chosenDist != null) {
+                    try { builder.set(CaptureRequest.DISTORTION_CORRECTION_MODE, chosenDist) } catch (_: Exception) {}
+                }
+            }
+        }
+
+        val afSupported = isAfSupported(activeChars)
+        if (!afSupported) {
+            builder.set(CaptureRequest.CONTROL_AF_MODE, CameraMetadata.CONTROL_AF_MODE_OFF)
+        } else if (flashPrepState == FlashPrepState.PREPARING || flashPrepState == FlashPrepState.READY) {
+            // Active single-shot AF during flash preparation, and hold locked focus in flash-ready standby.
+            builder.set(CaptureRequest.CONTROL_AF_MODE, CameraMetadata.CONTROL_AF_MODE_AUTO)
+        } else if (lockMode == AfAeLockMode.AUTO && !lockForStillCapture) {
+            builder.set(CaptureRequest.CONTROL_AF_MODE, CameraMetadata.CONTROL_AF_MODE_CONTINUOUS_PICTURE)
+        } else {
+            // Avoid CAF re-scan stall on STILL_CAPTURE when already converged
+            builder.set(CaptureRequest.CONTROL_AF_MODE, CameraMetadata.CONTROL_AF_MODE_AUTO)
+        }
+
+        if (afSupported) {
+            afRegion?.let { builder.set(CaptureRequest.CONTROL_AF_REGIONS, arrayOf(it)) }
+        }
+        aeRegion?.let { builder.set(CaptureRequest.CONTROL_AE_REGIONS, arrayOf(it)) }
+
+        // Ensure native sensor hardware pixel binning (default pixel mode, never unbinned remosaic)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            try {
+                builder.set(CaptureRequest.SENSOR_PIXEL_MODE, CameraMetadata.SENSOR_PIXEL_MODE_DEFAULT)
+            } catch (_: Exception) {
+            }
+        }
+
+        // Control torch/flash illumination for flash-ready metering and flash capture
+        val hasFlashHw = activeChars?.get(CameraCharacteristics.FLASH_INFO_AVAILABLE) == true
+        if (hasFlashHw) {
+            val wantTorch = flashTorchActive || flashCaptureActive ||
+                (lockForStillCapture && flashPrepState != FlashPrepState.OFF)
+            try {
+                builder.set(
+                    CaptureRequest.FLASH_MODE,
+                    if (wantTorch) CameraMetadata.FLASH_MODE_TORCH else CameraMetadata.FLASH_MODE_OFF,
+                )
+            } catch (_: Exception) {}
+        }
+
+        // Apply logical multi-camera optical zoom routing ONLY when preview is not already
+        // bound directly to the physical telephoto/ultrawide sensor (avoids double-zoom!).
+        val zoom = if (previewBoundToPhysical) null else activeZoomRatio
+        if (zoom != null) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                val range = activeChars?.get(CameraCharacteristics.CONTROL_ZOOM_RATIO_RANGE)
+                val clamped = if (range != null) zoom.coerceIn(range.lower, range.upper) else zoom.coerceAtLeast(1.0f)
+                builder.set(CaptureRequest.CONTROL_ZOOM_RATIO, clamped)
+            } else if (zoom > 1.02f) {
+                val activeRect = activeChars?.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE)
+                val maxDigital = activeChars?.get(CameraCharacteristics.SCALER_AVAILABLE_MAX_DIGITAL_ZOOM) ?: 1.0f
+                if (activeRect != null) {
+                    val clamped = zoom.coerceIn(1.0f, maxDigital.coerceAtLeast(1.0f))
+                    val cropW = (activeRect.width() / clamped).roundToInt().coerceAtLeast(1)
+                    val cropH = (activeRect.height() / clamped).roundToInt().coerceAtLeast(1)
+                    val left = (activeRect.width() - cropW) / 2
+                    val top = (activeRect.height() - cropH) / 2
+                    builder.set(CaptureRequest.SCALER_CROP_REGION, Rect(left, top, left + cropW, top + cropH))
+                }
+            }
+        }
+    }
+
+    private fun updateRepeatingPreview(triggerAf: Boolean, cancelAf: Boolean = false) {
+        val device = cameraDevice ?: return
+        val session = captureSession ?: return
+        val pSurf = previewSurface ?: return
+        val subSurf = subPreviewReader?.surface
+        val attachZslRaw = isZslRingActive() && stillReader?.surface?.isValid == true
+        fun buildAndSubmit(includeRawZsl: Boolean) {
+            val req = device.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW)
+            req.addTarget(pSurf)
+            if (subSurf != null) {
+                req.addTarget(subSurf)
+            }
+            if (includeRawZsl) {
+                stillReader?.surface?.let { sSurf ->
+                    if (sSurf.isValid) {
+                        req.addTarget(sSurf)
+                        try {
+                            req.set(
+                                CaptureRequest.STATISTICS_LENS_SHADING_MAP_MODE,
+                                CameraMetadata.STATISTICS_LENS_SHADING_MAP_MODE_ON,
+                            )
+                        } catch (_: Exception) {}
+                    }
+                }
+            }
+            applyExposureAndAfToBuilder(req)
+            if (flashCaptureActive) {
+                activeFlashCaptureTag?.let { req.setTag(it) }
+            }
+            if (cancelAf && isAfSupported(activeChars)) {
+                req.set(CaptureRequest.CONTROL_AF_TRIGGER, CameraMetadata.CONTROL_AF_TRIGGER_CANCEL)
+                session.capture(req.build(), previewCaptureCallback, cameraHandler)
+                req.set(CaptureRequest.CONTROL_AF_TRIGGER, CameraMetadata.CONTROL_AF_TRIGGER_IDLE)
+            }
+            if (triggerAf && isAfSupported(activeChars)) {
+                req.set(CaptureRequest.CONTROL_AF_TRIGGER, CameraMetadata.CONTROL_AF_TRIGGER_START)
+                session.capture(req.build(), previewCaptureCallback, cameraHandler)
+                req.set(CaptureRequest.CONTROL_AF_TRIGGER, CameraMetadata.CONTROL_AF_TRIGGER_IDLE)
+            }
+            session.setRepeatingRequest(req.build(), previewCaptureCallback, cameraHandler)
+        }
+        try {
+            buildAndSubmit(attachZslRaw)
+        } catch (_: Exception) {
+            if (attachZslRaw) {
+                // Graceful fallback if HAL rejects RAW_SENSOR in repeating preview
+                zslFallbackDisabled = true
+                clearZslRing()
+                try { buildAndSubmit(false) } catch (_: Exception) {}
+            }
+        }
+    }
+
+    private fun pauseZslRawForBurst() {
+        val device = cameraDevice ?: return
+        val session = captureSession ?: return
+        val pSurf = previewSurface ?: return
+        val subSurf = subPreviewReader?.surface
+        try {
+            val req = device.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW)
+            req.addTarget(pSurf)
+            if (subSurf != null) req.addTarget(subSurf)
+            applyExposureAndAfToBuilder(req)
+            session.setRepeatingRequest(req.build(), previewCaptureCallback, cameraHandler)
+        } catch (_: Exception) {}
+    }
+
+    private val previewCaptureCallback = object : CameraCaptureSession.CaptureCallback() {
+        override fun onCaptureCompleted(
+            session: CameraCaptureSession,
+            request: CaptureRequest,
+            result: TotalCaptureResult,
+        ) {
+            lastPreviewCaptureResult = result
+            val nowNano = System.nanoTime()
+            val prevNano = lastPreviewFrameNano
+            lastPreviewFrameNano = nowNano
+            if (prevNano > 0L) {
+                val deltaMs = (nowNano - prevNano) / 1_000_000.0
+                if (deltaMs in 1.0..2000.0) {
+                    emaPreviewFrameDeltaMs = if (emaPreviewFrameDeltaMs <= 0.0) deltaMs else (emaPreviewFrameDeltaMs * 0.8 + deltaMs * 0.2)
+                }
+            }
+            previewFrameCount += 1L
+            val flashLitNow = if (flashCaptureActive) isFlashLitResult(request, result) else false
+            val allowZslForFlash = !flashCaptureActive || (flashLitNow && flashWarmupSkipLitFrames <= 0)
+            if (isZslRingActive() && allowZslForFlash) {
+                val sensorTs = result.get(CaptureResult.SENSOR_TIMESTAMP)
+                if (sensorTs != null && (!flashCaptureActive || flashCaptureMinSensorTs <= 0L || sensorTs >= flashCaptureMinSensorTs)) {
+                    synchronized(zslLock) {
+                        zslResults.addLast(Pair(sensorTs, result))
+                        while (zslResults.size > 18) {
+                            zslResults.removeFirst()
+                        }
+                    }
+                }
+            }
+            val physId = activePhysicalCameraId
+            val physRes: CaptureResult? = if (physId != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                result.physicalCameraTotalResults[physId]
+            } else if (physId != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                @Suppress("DEPRECATION")
+                result.physicalCameraResults[physId]
+            } else {
+                null
+            }
+            val expNs = physRes?.get(CaptureResult.SENSOR_EXPOSURE_TIME)
+                ?: result.get(CaptureResult.SENSOR_EXPOSURE_TIME)
+            val iso = physRes?.get(CaptureResult.SENSOR_SENSITIVITY)
+                ?: result.get(CaptureResult.SENSOR_SENSITIVITY)
+            val postRawBoost = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                physRes?.get(CaptureResult.CONTROL_POST_RAW_SENSITIVITY_BOOST)
+                    ?: result.get(CaptureResult.CONTROL_POST_RAW_SENSITIVITY_BOOST)
+                    ?: 100
+            } else {
+                100
+            }
+            val physNeutral = extractValidNeutral(physRes)
+            val logNeutral = extractValidNeutral(result)
+            val prevNeutral = physNeutral ?: logNeutral
+            if (prevNeutral != null) {
+                lastPreviewNeutral = prevNeutral
+                lastPreviewNeutralIsPhysical = (physNeutral != null) || previewBoundToPhysical
+            }
+            val prevGains = extractValidAwbGains(physRes ?: result) ?: extractValidAwbGains(result)
+            if (prevGains != null) {
+                lastPreviewAwbGains = prevGains
+            }
+            val dynBlArr = (physRes ?: result).get(CaptureResult.SENSOR_DYNAMIC_BLACK_LEVEL)
+                ?: result.get(CaptureResult.SENSOR_DYNAMIC_BLACK_LEVEL)
+            if (dynBlArr != null && dynBlArr.isNotEmpty()) {
+                lastPreviewDynBl = dynBlArr[0].toDouble()
+            }
+            val tmCurve = (physRes ?: result).get(CaptureResult.TONEMAP_CURVE)
+                ?: result.get(CaptureResult.TONEMAP_CURVE)
+            updatePreviewTonemapInverseLut(tmCurve)
+            if (flashPrepState == FlashPrepState.PREPARING) {
+                val nowMs = System.currentTimeMillis()
+                val elapsedMs = nowMs - flashPrepStartedMs
+                if (expNs != null && expNs > 0L) lastAeExposureNs = expNs
+                if (iso != null && iso > 0) lastAeIso = iso
+                lastAePostRawBoost = postRawBoost.coerceIn(100, 1600)
+
+                val needAf = flashPrepWaitAf && isAfSupported(activeChars)
+                val afState = result.get(CaptureResult.CONTROL_AF_STATE)
+                if (needAf && flashPrepAfTriggered && afState == CaptureResult.CONTROL_AF_STATE_ACTIVE_SCAN) {
+                    flashPrepSawActiveScan = true
+                }
+
+                if (elapsedMs >= 320L && expNs != null && expNs > 0L && iso != null && iso > 0) {
+                    val aeState = result.get(CaptureResult.CONTROL_AE_STATE)
+                    val aeSettled = (aeState == CaptureResult.CONTROL_AE_STATE_CONVERGED ||
+                        aeState == CaptureResult.CONTROL_AE_STATE_LOCKED ||
+                        aeState == CaptureResult.CONTROL_AE_STATE_FLASH_REQUIRED ||
+                        aeState == null)
+                    val afElapsedMs = if (flashPrepAfTriggered) (nowMs - flashPrepAfTriggerMs) else 0L
+                    val afLockedResult = afState == CaptureResult.CONTROL_AF_STATE_FOCUSED_LOCKED ||
+                        afState == CaptureResult.CONTROL_AF_STATE_NOT_FOCUSED_LOCKED
+                    val afSettled = !needAf ||
+                        (flashPrepAfTriggered &&
+                            ((afLockedResult && (flashPrepSawActiveScan || afElapsedMs >= 260L)) ||
+                                afElapsedMs >= 2600L))
+                    val expStable = flashPrepPrevExpNs > 0L &&
+                        abs(expNs - flashPrepPrevExpNs).toDouble() / max(flashPrepPrevExpNs, 1L) <= 0.08
+                    val isoStable = flashPrepPrevIso > 0 &&
+                        abs(iso - flashPrepPrevIso).toDouble() / max(flashPrepPrevIso, 1) <= 0.08
+                    flashPrepPrevExpNs = expNs
+                    flashPrepPrevIso = iso
+                    if (expStable && isoStable) {
+                        flashPrepStableFrames += 1
+                    } else {
+                        flashPrepStableFrames = 0
+                    }
+                    if ((aeSettled && afSettled && flashPrepStableFrames >= 2) ||
+                        (aeSettled && afSettled && elapsedMs >= 1200L)
+                    ) {
+                        completeFlashPrepareLocked(expNs, iso, postRawBoost)
+                    }
+                }
+            } else if (flashCaptureActive && (flashWarmupSkipLitFrames > 0 || flashWarmupWaitFrames > 0)) {
+                if (flashLitNow) {
+                    if (flashWarmupSkipLitFrames > 0) {
+                        flashWarmupSkipLitFrames -= 1
+                        if (flashWarmupSkipLitFrames <= 0) {
+                            clearZslRing()
+                            val curTs = result.get(CaptureResult.SENSOR_TIMESTAMP) ?: 0L
+                            if (curTs > 0L) {
+                                flashCaptureMinSensorTs = curTs + 1L
+                            }
+                        }
+                    } else if (flashWarmupWaitFrames > 0) {
+                        flashWarmupWaitFrames -= 1
+                        if (flashWarmupWaitFrames <= 0) {
+                            flashWarmupTimeoutRunnable?.let { cameraHandler?.removeCallbacks(it) }
+                            flashWarmupTimeoutRunnable = null
+                            val cb = flashWarmupCallback
+                            flashWarmupCallback = null
+                            cb?.invoke()
+                        }
+                    }
+                }
+            }
+            if (manualShutterNs == null && manualIso == null && !capturingNow.get() && !hdrBurstWaiting.get()) {
+                if (expNs != null && expNs > 0L) lastAeExposureNs = expNs
+                if (iso != null && iso > 0) lastAeIso = iso
+                lastAePostRawBoost = postRawBoost.coerceIn(100, 1600)
+                if (expNs != null && expNs > 0L && iso != null && iso > 0) {
+                    lastAeHasTelemetry = true
+                }
+            }
+            val effectiveExp = if (expNs != null && expNs > 0L) expNs else lastAeExposureNs
+            val effectiveIso = if (iso != null && iso > 0) {
+                ((iso.toDouble() * postRawBoost.coerceIn(100, 1600)) / 100.0).roundToInt().coerceAtLeast(1)
+            } else {
+                ((lastAeIso.toDouble() * lastAePostRawBoost.coerceIn(100, 1600)) / 100.0).roundToInt().coerceAtLeast(1)
+            }
+            val now = System.currentTimeMillis()
+            val expChanged = lastPushedExposureNs == 0L ||
+                abs(effectiveExp - lastPushedExposureNs).toDouble() / max(lastPushedExposureNs, 1L) > 0.03
+            val isoChanged = lastPushedIso == 0 ||
+                abs(effectiveIso - lastPushedIso).toDouble() / max(lastPushedIso, 1) > 0.04
+            if (effectiveExp > 0L &&
+                (now - lastTelemetryPushMs >= 200L) &&
+                (expChanged || isoChanged)
+            ) {
+                lastTelemetryPushMs = now
+                lastPushedExposureNs = effectiveExp
+                lastPushedIso = effectiveIso
+                activity.runOnUiThread {
+                    try {
+                        channel.invokeMethod(
+                            "onExposureTelemetry",
+                            mapOf("exposureNs" to effectiveExp, "iso" to effectiveIso),
+                        )
+                    } catch (_: Exception) {
+                    }
+                }
+            }
+        }
+    }
+
+    private fun normalizedToSensorRect(nx: Double, ny: Double): MeteringRectangle? {
+        val activeRect: Rect = activeChars?.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE) ?: return null
+        // Map portrait-displayed normalized (nx, ny) to sensor active array coords based on sensorOrientation
+        val (sx, sy) = when (sensorOrientation) {
+            90 -> Pair(ny, 1.0 - nx)
+            270 -> Pair(1.0 - ny, nx)
+            180 -> Pair(1.0 - nx, 1.0 - ny)
+            else -> Pair(nx, ny)
+        }
+        val cx = (sx.coerceIn(0.0, 1.0) * activeRect.width()).roundToInt()
+        val cy = (sy.coerceIn(0.0, 1.0) * activeRect.height()).roundToInt()
+        val halfW = (activeRect.width() * 0.08).roundToInt().coerceAtLeast(64)
+        val halfH = (activeRect.height() * 0.08).roundToInt().coerceAtLeast(64)
+        val left = (cx - halfW).coerceIn(0, max(0, activeRect.width() - halfW * 2))
+        val top = (cy - halfH).coerceIn(0, max(0, activeRect.height() - halfH * 2))
+        val right = (left + halfW * 2).coerceAtMost(activeRect.width())
+        val bottom = (top + halfH * 2).coerceAtMost(activeRect.height())
+        return MeteringRectangle(Rect(left, top, right, bottom), MeteringRectangle.METERING_WEIGHT_MAX - 1)
+    }
+
+    fun setExposureCompensation(steps: Int) {
+        cameraHandler?.post {
+            val prevSteps = evSteps
+            evSteps = steps
+            if ((manualShutterNs != null) xor (manualIso != null)) {
+                recomputeLinkedManualValues()
+                if (!isZslRingActive()) {
+                    clearZslRing()
+                }
+            } else if (autoDarkSlowShutterActive && steps != prevSteps && manualShutterNs == null && manualIso == null) {
+                val chars = activeStillChars ?: activeChars
+                val evStep = activeChars?.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_STEP)?.toDouble() ?: (1.0 / 3.0)
+                val deltaFactor = 2.0.pow((steps - prevSteps).toDouble() * evStep)
+                val curTotalIso = autoDarkIso.toDouble() * (autoDarkBoost.coerceIn(100, 1600) / 100.0)
+                val newProd = (autoDarkShutterNs.toDouble() * curTotalIso * deltaFactor).coerceAtLeast(1.0)
+                val exitProdThreshold = 33_333_333.0 * 340.0
+                if (newProd <= exitProdThreshold) {
+                    clearAutoDarkSlowShutter()
+                } else {
+                    val (effMinNs, effMaxNs) = resolveEffectiveExposureRange()
+                    val darkMaxNs = min(effMaxNs, 100_000_000L).coerceAtLeast(effMinNs)
+                    val isoRange = chars?.get(CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE)
+                    val hwIsoMin = (isoRange?.lower ?: 50).coerceAtLeast(10)
+                    val hwIsoMax = (isoRange?.upper ?: 3200).coerceAtLeast(hwIsoMin)
+                    val boostRange = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                        chars?.get(CameraCharacteristics.CONTROL_POST_RAW_SENSITIVITY_BOOST_RANGE)
+                    } else null
+                    val minBoost = (boostRange?.lower ?: 100).coerceAtLeast(100)
+                    val maxBoost = (boostRange?.upper ?: 100).coerceAtLeast(minBoost)
+                    val targetExpRaw = (newProd / hwIsoMin.toDouble()).roundToLong().coerceIn(effMinNs, darkMaxNs)
+                    val snappedExp = snapShutterForAntibanding(targetExpRaw, effMinNs, darkMaxNs).coerceIn(effMinNs, darkMaxNs)
+                    val neededTotalIso = (newProd / snappedExp.toDouble()).coerceAtLeast(hwIsoMin.toDouble())
+                    val nextIso = neededTotalIso.roundToInt().coerceIn(hwIsoMin, hwIsoMax)
+                    val nextBoost = if (nextIso > 0 && neededTotalIso > nextIso.toDouble() * 1.02) {
+                        ((neededTotalIso / nextIso.toDouble()) * 100.0).roundToInt().coerceIn(minBoost, maxBoost)
+                    } else {
+                        minBoost
+                    }
+                    autoDarkShutterNs = snappedExp
+                    autoDarkIso = nextIso
+                    autoDarkBoost = nextBoost
+                    lastAutoDarkAdjustMs = System.currentTimeMillis()
+                    autoDarkLastDir = 0
+                    autoDarkLastDirMs = 0L
+                    autoDarkHoldUntilMs = 0L
+                    autoDarkHoldRefY = 0.0
+                }
+            }
+            updateRepeatingPreview(triggerAf = false)
+        }
+    }
+
+    fun setManualShutter(exposureNs: Long?) {
+        pendingManualShutterNs = if (exposureNs != null && exposureNs > 0L) exposureNs else null
+        hasPendingManualShutter = true
+        val h = cameraHandler ?: return
+        h.removeCallbacks(applyManualShutterRunnable)
+        h.post(applyManualShutterRunnable)
+    }
+
+    fun setManualIso(iso: Int?) {
+        pendingManualIso = if (iso != null && iso > 0) iso else null
+        hasPendingManualIso = true
+        val h = cameraHandler ?: return
+        h.removeCallbacks(applyManualIsoRunnable)
+        h.post(applyManualIsoRunnable)
+    }
+
+    fun tapFocusMeter(nx: Double, ny: Double) {
+        cameraHandler?.post {
+            cancelSplitAeRelock()
+            clearLockedAeSnapshot()
+            tapLockChangeStreak = 0
+            val rect = normalizedToSensorRect(nx, ny)
+            afRegion = rect
+            if (manualShutterNs != null || manualIso != null) {
+                // In manual parameter mode, tap only refocuses without altering exposure.
+                lockMode = AfAeLockMode.TAP_TEMPORARY
+                tapLockTimestampMs = System.currentTimeMillis()
+                lockedLumaGrid = null
+                updateRepeatingPreview(triggerAf = true)
+            } else {
+                aeRegion = rect
+                lockMode = AfAeLockMode.TAP_TEMPORARY
+                tapLockTimestampMs = System.currentTimeMillis()
+                lockedLumaGrid = null
+                // Brief unlock AE so it meters at the tapped spot, then lock AE + AF
+                remeterAndLock(permanent = false)
+            }
+        }
+    }
+
+    fun longPressLockAfAe(nx: Double, ny: Double) {
+        cameraHandler?.post {
+            cancelSplitAeRelock()
+            clearLockedAeSnapshot()
+            tapLockChangeStreak = 0
+            val rect = normalizedToSensorRect(nx, ny)
+            afRegion = rect
+            lockMode = AfAeLockMode.PERMANENT
+            lockedLumaGrid = null
+            if (manualShutterNs != null || manualIso != null) {
+                // In manual parameter mode, long-press locks AF only without altering exposure.
+                updateRepeatingPreview(triggerAf = true)
+            } else {
+                aeRegion = rect
+                remeterAndLock(permanent = true)
+            }
+        }
+    }
+
+    fun setSplitAeRegion(nx: Double, ny: Double) {
+        cameraHandler?.post {
+            if (manualShutterNs != null || manualIso != null) return@post
+            cancelSplitAeRelock()
+            clearLockedAeSnapshot()
+            tapLockChangeStreak = 0
+            val rect = normalizedToSensorRect(nx, ny)
+            aeRegion = rect
+            lockMode = AfAeLockMode.PERMANENT
+            remeterAndLock(permanent = true, triggerAf = false)
+        }
+    }
+
+    private fun cancelSplitAeRelock() {
+        splitAeRelockRunnable?.let { cameraHandler?.removeCallbacks(it) }
+        splitAeRelockRunnable = null
+    }
+
+    private fun remeterAndLock(permanent: Boolean, triggerAf: Boolean = true) {
+        val device = cameraDevice ?: return
+        val session = captureSession ?: return
+        val pSurf = previewSurface ?: return
+        val subSurf = subPreviewReader?.surface
+        clearLockedAeSnapshot()
+        try {
+            // Step 1: unlock AE briefly so Camera2 meters the new AE region
+            val req = device.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW)
+            req.addTarget(pSurf)
+            if (subSurf != null) req.addTarget(subSurf)
+            if (isZslRingActive()) {
+                stillReader?.surface?.let { sSurf ->
+                    if (sSurf.isValid) {
+                        req.addTarget(sSurf)
+                        try {
+                            req.set(
+                                CaptureRequest.STATISTICS_LENS_SHADING_MAP_MODE,
+                                CameraMetadata.STATISTICS_LENS_SHADING_MAP_MODE_ON,
+                            )
+                        } catch (_: Exception) {}
+                    }
+                }
+            }
+            applyExposureAndAfToBuilder(req)
+            if (manualShutterNs == null && manualIso == null) {
+                req.set(CaptureRequest.CONTROL_AE_LOCK, false)
+            }
+            if (triggerAf) {
+                req.set(CaptureRequest.CONTROL_AF_TRIGGER, CameraMetadata.CONTROL_AF_TRIGGER_START)
+                session.capture(req.build(), previewCaptureCallback, cameraHandler)
+                req.set(CaptureRequest.CONTROL_AF_TRIGGER, CameraMetadata.CONTROL_AF_TRIGGER_IDLE)
+            }
+            session.setRepeatingRequest(req.build(), previewCaptureCallback, cameraHandler)
+
+            // Step 2: after 380ms metering settle, snapshot converged AE exposure and lock
+            val relock = Runnable {
+                if ((permanent && lockMode == AfAeLockMode.PERMANENT) ||
+                    (!permanent && lockMode == AfAeLockMode.TAP_TEMPORARY)
+                ) {
+                    if (manualShutterNs == null && manualIso == null && lastAeHasTelemetry) {
+                        latchLockedAeSnapshot()
+                    }
+                    updateRepeatingPreview(triggerAf = false)
+                }
+            }
+            splitAeRelockRunnable = relock
+            cameraHandler?.postDelayed(relock, 380L)
+        } catch (_: Exception) {
+        }
+    }
+
+    fun startFlashPrepare(
+        afNx: Double?,
+        afNy: Double?,
+        aeNx: Double?,
+        aeNy: Double?,
+        triggerAf: Boolean = true,
+        result: MethodChannel.Result? = null,
+    ) {
+        cameraHandler?.post {
+            val hasFlashHw = activeChars?.get(CameraCharacteristics.FLASH_INFO_AVAILABLE) == true
+            val isFront = availableLenses.firstOrNull { it.id == activeLensId }?.facing == "front"
+            if (!hasFlashHw || isFront || cameraDevice == null || captureSession == null) {
+                resetFlashStateLocked(notify = true)
+                activity.runOnUiThread { result?.success(false) }
+                return@post
+            }
+            cancelSplitAeRelock()
+            clearLockedAeSnapshot()
+            flashPrepAfStartRunnable?.let { cameraHandler?.removeCallbacks(it) }
+            flashPrepAfStartRunnable = null
+            flashPrepTimeoutRunnable?.let { cameraHandler?.removeCallbacks(it) }
+            flashPrepTimeoutRunnable = null
+            tapLockChangeStreak = 0
+            if (afNx != null && afNy != null) {
+                afRegion = normalizedToSensorRect(afNx, afNy)
+            }
+            if (aeNx != null && aeNy != null) {
+                aeRegion = normalizedToSensorRect(aeNx, aeNy)
+            }
+            lockMode = AfAeLockMode.AUTO
+            flashPrepState = FlashPrepState.PREPARING
+            flashTorchActive = true
+            flashCaptureActive = false
+            flashPrepStartedMs = System.currentTimeMillis()
+            flashPrepStableFrames = 0
+            flashPrepPrevExpNs = 0L
+            flashPrepPrevIso = 0
+            flashPrepWaitAf = triggerAf
+            flashPrepAfTriggered = false
+            flashPrepAfTriggerMs = 0L
+            flashPrepSawActiveScan = false
+            notifyFlashState(FlashPrepState.PREPARING)
+
+            val needAf = triggerAf && isAfSupported(activeChars)
+            if (needAf) {
+                // Stage 1: Turn on torch in CONTROL_AF_MODE_AUTO and cancel any stale AF lock so
+                // the scene is illuminated before triggering active single-shot AF.
+                updateRepeatingPreview(triggerAf = false, cancelAf = true)
+                val afStart = Runnable {
+                    if (flashPrepState == FlashPrepState.PREPARING && flashPrepWaitAf && !flashPrepAfTriggered) {
+                        flashPrepAfTriggered = true
+                        flashPrepAfTriggerMs = System.currentTimeMillis()
+                        flashPrepSawActiveScan = false
+                        updateRepeatingPreview(triggerAf = true)
+                    }
+                }
+                flashPrepAfStartRunnable = afStart
+                cameraHandler?.postDelayed(afStart, 160L)
+            } else {
+                // Split AE-only re-meter: keep existing locked focus untouched while torch illuminates.
+                updateRepeatingPreview(triggerAf = false)
+            }
+
+            val timeout = Runnable {
+                if (flashPrepState == FlashPrepState.PREPARING) {
+                    completeFlashPrepareLocked(lastAeExposureNs, lastAeIso, lastAePostRawBoost)
+                }
+            }
+            flashPrepTimeoutRunnable = timeout
+            cameraHandler?.postDelayed(timeout, 3400L)
+            activity.runOnUiThread { result?.success(true) }
+        } ?: run {
+            activity.runOnUiThread { result?.success(false) }
+        }
+    }
+
+    fun cancelFlashMode() {
+        cameraHandler?.post {
+            cancelSplitAeRelock()
+            clearLockedAeSnapshot()
+            resetFlashStateLocked(notify = true)
+            lockMode = AfAeLockMode.AUTO
+            afRegion = null
+            aeRegion = null
+            lockedLumaGrid = null
+            tapLockChangeStreak = 0
+            updateRepeatingPreview(triggerAf = false, cancelAf = true)
+        }
+    }
+
+    fun unlockAfAe() {
+        cameraHandler?.post {
+            cancelSplitAeRelock()
+            clearLockedAeSnapshot()
+            lockMode = AfAeLockMode.AUTO
+            afRegion = null
+            aeRegion = null
+            lockedLumaGrid = null
+            tapLockChangeStreak = 0
+            updateRepeatingPreview(triggerAf = false)
+        }
+    }
+
+    private fun handleSubPreviewImage(image: Image) {
+        if (capturingNow.get()) {
+            // Safety guard: never let a stalled capture permanently freeze sub-preview
+            if (System.currentTimeMillis() - captureStartedMs < 8000L) return
+            capturingNow.set(false)
+        }
+        val now = System.currentTimeMillis()
+        if (now - lastSubFrameMs < subPreviewIntervalMs) return
+        lastSubFrameMs = now
+
+        val w = image.width
+        val h = image.height
+        val yPlane = image.planes[0]
+        val uPlane = image.planes[1]
+        val vPlane = image.planes[2]
+        val yBuf = yPlane.buffer
+        val uBuf = uPlane.buffer
+        val vBuf = vPlane.buffer
+        val yRowStride = yPlane.rowStride
+        val yPixelStride = yPlane.pixelStride
+        val uRowStride = uPlane.rowStride
+        val uPixelStride = uPlane.pixelStride
+        val vRowStride = vPlane.rowStride
+        val vPixelStride = vPlane.pixelStride
+        val yLimit = yBuf.limit()
+        val uLimit = uBuf.limit()
+        val vLimit = vBuf.limit()
+        val yuvLayoutInfo = "${w}x${h} Y(rs=$yRowStride,ps=$yPixelStride,lim=$yLimit) U(rs=$uRowStride,ps=$uPixelStride,lim=$uLimit) V(rs=$vRowStride,ps=$vPixelStride,lim=$vLimit)"
+
+        // 1. Scene-change detection when in single-tap temporary AF/AE lock
+        if (lockMode == AfAeLockMode.TAP_TEMPORARY && !capturingNow.get()) {
+            val grid = FloatArray(16)
+            val cellW = (w / 4.0).coerceAtLeast(1.0)
+            val cellH = (h / 4.0).coerceAtLeast(1.0)
+            val patchStepX = max(1, (cellW / 8.0).toInt())
+            val patchStepY = max(1, (cellH / 8.0).toInt())
+            for (gy in 0 until 4) {
+                val cy = ((gy + 0.5) * cellH).toInt().coerceIn(0, h - 1)
+                for (gx in 0 until 4) {
+                    val cx = ((gx + 0.5) * cellW).toInt().coerceIn(0, w - 1)
+                    var sumY = 0f
+                    var countY = 0
+                    for (dy in -2..2) {
+                        val py = (cy + dy * patchStepY).coerceIn(0, h - 1)
+                        val rowBase = py * yRowStride
+                        for (dx in -2..2) {
+                            val px = (cx + dx * patchStepX).coerceIn(0, w - 1)
+                            val idx = rowBase + px * yPixelStride
+                            if (idx in 0 until yLimit) {
+                                sumY += (yBuf.get(idx).toInt() and 0xFF).toFloat()
+                                countY += 1
+                            }
+                        }
+                    }
+                    grid[gy * 4 + gx] = if (countY > 0) sumY / countY else 0f
+                }
+            }
+            val elapsed = now - tapLockTimestampMs
+            if (elapsed > 900L) {
+                val base = lockedLumaGrid
+                if (base == null) {
+                    lockedLumaGrid = grid
+                    tapLockChangeStreak = 0
+                } else if (elapsed > 2000L) {
+                    var sumDiff = 0f
+                    var changedCells = 0
+                    for (i in 0 until 16) {
+                        val diff = abs(grid[i] - base[i])
+                        sumDiff += diff
+                        if (diff > 30.0f) {
+                            changedCells += 1
+                        }
+                    }
+                    val meanDiff = sumDiff / 16f
+                    if (meanDiff > 34.0f && changedCells >= 6) {
+                        tapLockChangeStreak += 1
+                        if (tapLockChangeStreak >= 4) {
+                            tapLockChangeStreak = 0
+                            unlockAfAe()
+                            activity.runOnUiThread {
+                                channel.invokeMethod("onAfAeUnlocked", null)
+                            }
+                        }
+                    } else {
+                        tapLockChangeStreak = 0
+                    }
+                }
+            }
+        }
+
+        // 2. Downscale + rotate to upright portrait RGBA8 (short side <= 240px)
+        val step = max(1, min(w, h) / 240)
+        val sw = w / step
+        val sh = h / step
+        val rotate90 = (sensorOrientation == 90)
+        val rotate270 = (sensorOrientation == 270)
+        val outW = if (rotate90 || rotate270) sh else sw
+        val outH = if (rotate90 || rotate270) sw else sh
+        val rgba = ByteArray(outW * outH * 4)
+        val tmRemap = lastPreviewTonemapRemapU8
+        val tmLin = lastPreviewTonemapLinLut
+        val usedTmInv = tmRemap != null && tmLin != null
+        var sumLinY = 0.0
+        var clippedPx = 0
+        val totalPx = max(1, sw * sh)
+
+        for (sy in 0 until sh) {
+            val iy = sy * step
+            val uvY = iy shr 1
+            for (sx in 0 until sw) {
+                val ix = sx * step
+                val yIdx = iy * yRowStride + ix * yPixelStride
+                val uIdx = uvY * uRowStride + (ix shr 1) * uPixelStride
+                val vIdx = uvY * vRowStride + (ix shr 1) * vPixelStride
+                val yVal = if (yIdx in 0 until yLimit) (yBuf.get(yIdx).toInt() and 0xFF) else 0
+                val uVal = if (uIdx in 0 until uLimit) (uBuf.get(uIdx).toInt() and 0xFF) - 128 else 0
+                val vVal = if (vIdx in 0 until vLimit) (vBuf.get(vIdx).toInt() and 0xFF) - 128 else 0
+
+                // Exact Android JFIF Full-Range BT.601 YUV -> sRGB conversion
+                var r = (yVal + 1.402f * vVal).roundToInt()
+                var g = (yVal - 0.344136f * uVal - 0.714136f * vVal).roundToInt()
+                var b = (yVal + 1.772f * uVal).roundToInt()
+                if (r < 0) r = 0 else if (r > 255) r = 255
+                if (g < 0) g = 0 else if (g > 255) g = 255
+                if (b < 0) b = 0 else if (b > 255) b = 255
+
+                val linR = if (usedTmInv) tmLin!![r] else fallbackInvIspLinLut[r]
+                val linG = if (usedTmInv) tmLin!![g] else fallbackInvIspLinLut[g]
+                val linB = if (usedTmInv) tmLin!![b] else fallbackInvIspLinLut[b]
+                val linY = 0.2126 * linR + 0.7152 * linG + 0.0722 * linB
+                sumLinY += linY
+                if (max(linR, max(linG, linB)) >= 0.96) {
+                    clippedPx += 1
+                }
+
+                val outR = if (usedTmInv) tmRemap!![r] else fallbackInvIspRemapU8[r]
+                val outG = if (usedTmInv) tmRemap!![g] else fallbackInvIspRemapU8[g]
+                val outB = if (usedTmInv) tmRemap!![b] else fallbackInvIspRemapU8[b]
+
+                val (dx, dy) = when {
+                    rotate90 -> Pair(sh - 1 - sy, sx)
+                    rotate270 -> Pair(sy, sw - 1 - sx)
+                    sensorOrientation == 180 -> Pair(sw - 1 - sx, sh - 1 - sy)
+                    else -> Pair(sx, sy)
+                }
+                val outIdx = (dy * outW + dx) * 4
+                rgba[outIdx] = outR
+                rgba[outIdx + 1] = outG
+                rgba[outIdx + 2] = outB
+                rgba[outIdx + 3] = 255.toByte()
+            }
+        }
+        val avgLinY = (sumLinY / totalPx.toDouble()).coerceIn(0.005, 0.95)
+        lastPreviewAvgLinY = avgLinY
+
+        // Closed-loop Auto-AE zero-point calibration (when HAL AE is driving exposure)
+        // and aggressive dark slow-shutter assist (ISO > 400 -> trade ISO for 1/10s shutter).
+        val autoModeFree = manualShutterNs == null &&
+            manualIso == null &&
+            lockMode == AfAeLockMode.AUTO &&
+            !capturingNow.get()
+        if (autoModeFree &&
+            !autoDarkSlowShutterActive &&
+            evSteps == 0 &&
+            (now - lastAutoMeterAdjustMs >= 650L)
+        ) {
+            val chars = activeChars
+            val evRange = chars?.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_RANGE)
+            val evStep = chars?.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_STEP)?.toDouble() ?: (1.0 / 3.0)
+            if (evRange != null && evStep > 1e-4 && evRange.upper > 0) {
+                val maxBiasSteps = (1.5 / evStep).roundToInt().coerceIn(0, evRange.upper)
+                val clippedFrac = clippedPx.toDouble() / totalPx.toDouble()
+                val curBias = autoMeterBiasSteps
+                val nextBias = when {
+                    clippedFrac < 0.025 && avgLinY < 0.135 && curBias < maxBiasSteps -> curBias + 1
+                    (clippedFrac > 0.08 || avgLinY > 0.265) && curBias > 0 -> curBias - 1
+                    else -> curBias
+                }
+                if (nextBias != curBias) {
+                    autoMeterBiasSteps = nextBias
+                    lastAutoMeterAdjustMs = now
+                    cameraHandler?.post { updateRepeatingPreview(triggerAf = false) }
+                }
+            }
+        }
+
+        if (autoModeFree && (now - lastAutoDarkAdjustMs >= 350L)) {
+            val charsDark = activeStillChars ?: activeChars
+            val clippedFracDark = clippedPx.toDouble() / totalPx.toDouble()
+            val (effMinNs, effMaxNs) = resolveEffectiveExposureRange()
+            val darkMaxNs = min(effMaxNs, 100_000_000L).coerceAtLeast(effMinNs)
+            val isoRangeDark = charsDark?.get(CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE)
+            val hwMinIsoDark = (isoRangeDark?.lower ?: 50).coerceAtLeast(10)
+            val hwMaxIsoDark = (isoRangeDark?.upper ?: 3200).coerceAtLeast(hwMinIsoDark)
+            val boostRangeDark = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                charsDark?.get(CameraCharacteristics.CONTROL_POST_RAW_SENSITIVITY_BOOST_RANGE)
+            } else null
+            val minBoostDark = (boostRangeDark?.lower ?: 100).coerceAtLeast(100)
+            val maxBoostDark = (boostRangeDark?.upper ?: 100).coerceAtLeast(minBoostDark)
+
+            fun solveDarkSlowSpec(targetProd: Double): Triple<Long, Int, Int> {
+                val maxExpForMinIso = (targetProd / hwMinIsoDark.toDouble())
+                    .roundToLong()
+                    .coerceIn(effMinNs, darkMaxNs)
+                val snappedExp = snapShutterForAntibanding(maxExpForMinIso, effMinNs, darkMaxNs)
+                    .coerceIn(effMinNs, darkMaxNs)
+                val neededTotalIso = (targetProd / snappedExp.toDouble()).coerceAtLeast(hwMinIsoDark.toDouble())
+                val nextIso = neededTotalIso.roundToInt().coerceIn(hwMinIsoDark, hwMaxIsoDark)
+                val nextBoost = if (nextIso > 0 && neededTotalIso > nextIso.toDouble() * 1.02) {
+                    ((neededTotalIso / nextIso.toDouble()) * 100.0).roundToInt().coerceIn(minBoostDark, maxBoostDark)
+                } else {
+                    minBoostDark
+                }
+                return Triple(snappedExp, nextIso, nextBoost)
+            }
+
+            if (!autoDarkSlowShutterActive) {
+                val effTotalIso = lastAeIso.toDouble() * (lastAePostRawBoost.coerceIn(100, 1600) / 100.0)
+                val canExtendShutter = darkMaxNs >= 80_000_000L && lastAeExposureNs < darkMaxNs - 5_000_000L
+                if (lastAeHasTelemetry && canExtendShutter && effTotalIso > 400.0) {
+                    autoDarkLowCount += 1
+                    if (autoDarkLowCount >= 2) {
+                        var targetProd = (lastAeExposureNs.toDouble() * effTotalIso).coerceAtLeast(1.0)
+                        // If HAL AE was also severely underexposed despite high ISO, apply a gentle lift
+                        if (avgLinY < 0.06 && clippedFracDark < 0.015) {
+                            val lift = (0.11 / avgLinY.coerceAtLeast(0.012)).coerceIn(1.2, 2.5)
+                            targetProd *= lift
+                        }
+                        val (snappedExp, nextIso, nextBoost) = solveDarkSlowSpec(targetProd)
+                        if (snappedExp > lastAeExposureNs + 5_000_000L) {
+                            autoDarkShutterNs = snappedExp
+                            autoDarkIso = nextIso
+                            autoDarkBoost = nextBoost
+                            autoDarkSlowShutterActive = true
+                            lastAutoDarkAdjustMs = now
+                            autoDarkLastDir = 0
+                            autoDarkLastDirMs = 0L
+                            autoDarkHoldUntilMs = 0L
+                            autoDarkHoldRefY = 0.0
+                            cameraHandler?.post { updateRepeatingPreview(triggerAf = false) }
+                        }
+                    }
+                } else {
+                    autoDarkLowCount = 0
+                }
+            } else {
+                // Closed-loop exposure tracking while holding slow shutter (up to 1/10s):
+                // 1) Settling guard + >=500ms cooldown so Camera2 2-3 frame pipeline latency
+                //    cannot stack duplicate ISO adjustments before telemetry converges.
+                // 2) Underdamped power-law step within [0.84, 1.19] (~±0.25 EV) and wider
+                //    [0.70, 1.40] deadband (~±0.5 EV) to prevent overshoot.
+                // 3) Asymmetric highlight guard + reversal damping with 2s stabilization hold
+                //    (broken early if scene luminance shifts > ±45% or severe clipping > 12%)
+                //    to eliminate high-contrast ISO hunting.
+                val elapsedSinceAdjust = now - lastAutoDarkAdjustMs
+                val curTotalIso = autoDarkIso.toDouble() * (autoDarkBoost.coerceIn(100, 1600) / 100.0)
+                val actualTotalIso = lastAeIso.toDouble() * (lastAePostRawBoost.coerceIn(100, 1600) / 100.0)
+                val expSettled = autoDarkShutterNs <= 0L ||
+                    abs(lastAeExposureNs - autoDarkShutterNs).toDouble() / autoDarkShutterNs.toDouble() <= 0.15
+                val isoSettled = curTotalIso <= 0.0 ||
+                    abs(actualTotalIso - curTotalIso) / curTotalIso <= 0.15
+                val settled = (lastAeHasTelemetry && expSettled && isoSettled) || elapsedSinceAdjust >= 900L
+
+                val holdActive = if (now < autoDarkHoldUntilMs) {
+                    val holdRef = autoDarkHoldRefY.coerceAtLeast(1e-4)
+                    val relChange = abs(avgLinY - holdRef) / holdRef
+                    if (relChange > 0.45 || clippedFracDark > 0.12) {
+                        autoDarkHoldUntilMs = 0L
+                        false
+                    } else {
+                        true
+                    }
+                } else {
+                    false
+                }
+
+                if (elapsedSinceAdjust >= 500L && settled && !holdActive) {
+                    val evStep = activeChars?.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_STEP)?.toDouble() ?: (1.0 / 3.0)
+                    val targetY = (0.165 * 2.0.pow(evSteps.toDouble() * evStep)).coerceIn(0.035, 0.42)
+                    val lowThresh = targetY * 0.70
+                    val highThresh = (targetY * 1.40).coerceAtMost(0.56)
+                    val curProd = (autoDarkShutterNs.toDouble() * curTotalIso).coerceAtLeast(1.0)
+                    val exitProdThreshold = 33_333_333.0 * 340.0
+
+                    var ratio = when {
+                        clippedFracDark > 0.075 -> 0.86
+                        avgLinY > highThresh -> (targetY / avgLinY.coerceAtLeast(0.01)).pow(0.45).coerceIn(0.84, 0.96)
+                        avgLinY < lowThresh && clippedFracDark <= 0.015 -> (targetY / avgLinY.coerceAtLeast(0.008)).pow(0.45).coerceIn(1.04, 1.19)
+                        else -> 1.0
+                    }
+                    if (abs(ratio - 1.0) > 0.02) {
+                        val dir = if (ratio > 1.0) 1 else -1
+                        val isReversal = autoDarkLastDir != 0 && dir != autoDarkLastDir && (now - autoDarkLastDirMs) <= 3000L
+                        if (isReversal) {
+                            ratio = 1.0 + (ratio - 1.0) * 0.5
+                            autoDarkHoldUntilMs = now + 2000L
+                            autoDarkHoldRefY = avgLinY
+                        }
+                        val newProd = (curProd * ratio).coerceAtLeast(1.0)
+                        if (newProd <= exitProdThreshold) {
+                            clearAutoDarkSlowShutter()
+                            lastAutoDarkAdjustMs = now
+                            cameraHandler?.post { updateRepeatingPreview(triggerAf = false) }
+                        } else {
+                            val (snappedExp, nextIso, nextBoost) = solveDarkSlowSpec(newProd)
+                            if (snappedExp != autoDarkShutterNs || nextIso != autoDarkIso || nextBoost != autoDarkBoost) {
+                                autoDarkShutterNs = snappedExp
+                                autoDarkIso = nextIso
+                                autoDarkBoost = nextBoost
+                                lastAutoDarkAdjustMs = now
+                                autoDarkLastDir = dir
+                                autoDarkLastDirMs = now
+                                cameraHandler?.post { updateRepeatingPreview(triggerAf = false) }
+                            }
+                        }
+                    }
+                }
+            }
+        } else if (autoDarkSlowShutterActive && (manualShutterNs != null || manualIso != null || lockMode != AfAeLockMode.AUTO)) {
+            clearAutoDarkSlowShutter()
+        }
+        val frame = SubPreviewFrame(
+            width = outW,
+            height = outH,
+            rgba = rgba,
+            previewAvgLinY = avgLinY,
+            exposureNs = lastAeExposureNs,
+            capturedMs = now,
+            usedTonemapInverse = usedTmInv,
+            yuvLayoutInfo = yuvLayoutInfo,
+        )
+        latestSubFrame.set(frame)
+        lastPreviewSnapshot.set(frame)
+    }
+
+    fun grabSubpreviewFrame(): Map<String, Any>? {
+        val frame = latestSubFrame.getAndSet(null) ?: return null
+        return mapOf(
+            "width" to frame.width,
+            "height" to frame.height,
+            "rgba" to frame.rgba,
+            "previewAvgLinY" to frame.previewAvgLinY,
+            "exposureNs" to frame.exposureNs,
+        )
+    }
+
+    private fun computeBracketExposureSpec(
+        baseExpNs: Long,
+        baseIso: Int,
+        deltaStops: Int,
+        chars: CameraCharacteristics,
+        basePostRawBoost: Int = 100,
+        manualSlowShutterNs: Long? = null,
+    ): Triple<Long, Int, Int> {
+        val expRange = chars.get(CameraCharacteristics.SENSOR_INFO_EXPOSURE_TIME_RANGE)
+        val isoRange = chars.get(CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE)
+        val boostRange = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+            chars.get(CameraCharacteristics.CONTROL_POST_RAW_SENSITIVITY_BOOST_RANGE)
+        } else null
+        val minExp = (expRange?.lower ?: 100_000L).coerceAtLeast(10_000L)
+        val maxExp = (expRange?.upper ?: 1_000_000_000L).coerceAtLeast(minExp)
+        val minIso = (isoRange?.lower ?: 50).coerceAtLeast(10)
+        val maxIso = (isoRange?.upper ?: 6400).coerceAtLeast(minIso)
+        val minBoost = (boostRange?.lower ?: 100).coerceAtLeast(100)
+        val maxBoost = (boostRange?.upper ?: 100).coerceAtLeast(minBoost)
+
+        val boostScale = basePostRawBoost.coerceIn(100, 1600).toDouble() / 100.0
+        val effBaseIso = baseIso.toDouble() * boostScale
+        val factor = 2.0.pow(deltaStops.toDouble())
+        val targetProd = (baseExpNs.toDouble() * effBaseIso * factor).coerceAtLeast(1.0)
+        return if (deltaStops < 0) {
+            // Underexposure: lower ISO first (boost=100) for cleaner highlights, then shorten shutter
+            val rawIso = (effBaseIso * factor).roundToInt().coerceIn(minIso, maxIso)
+            val rawExp = (targetProd / rawIso.toDouble()).roundToLong().coerceIn(minExp, maxExp)
+            val snappedExp = snapShutterForAntibanding(rawExp, minExp, maxExp)
+            val finalIso = (targetProd / snappedExp.toDouble()).roundToInt().coerceIn(minIso, maxIso)
+            Triple(snappedExp, finalIso, minBoost)
+        } else {
+            // Overexposure (+EV):
+            // - If base shutter is not slower than 1/10s (and user did not manually set a slower shutter),
+            //   cap +EV shutter strictly at 1/10s (100ms), then raise ISO and post-RAW boost.
+            // - If user manually set a slower shutter (> 1/10s), use that exact user-selected manual
+            //   shutter as the +EV frame shutter (without shortening to 1/10s or lengthening further)
+            //   and cover the +EV gain via ISO + post-RAW boost.
+            val userSlowNs = manualSlowShutterNs?.takeIf { it > 100_000_000L }?.coerceIn(minExp, maxExp)
+            val snappedExp = if (userSlowNs != null) {
+                userSlowNs
+            } else {
+                val handheldMaxExp = min(maxExp, 100_000_000L).coerceAtLeast(minExp)
+                val rawExp = (baseExpNs.toDouble() * factor).roundToLong().coerceIn(minExp, handheldMaxExp)
+                snapShutterForAntibanding(rawExp, minExp, handheldMaxExp)
+            }
+            val finalIso = (targetProd / snappedExp.toDouble()).roundToInt().coerceIn(minIso, maxIso)
+            val achievedProd = snappedExp.toDouble() * finalIso.toDouble()
+            val neededBoost = if (achievedProd > 1.0 && targetProd > achievedProd * 1.02) {
+                ((targetProd / achievedProd) * 100.0).roundToInt().coerceIn(minBoost, maxBoost)
+            } else {
+                minBoost
+            }
+            Triple(snappedExp, finalIso, neededBoost)
+        }
+    }
+
+    private fun matchEarlyImagesForTimestampLocked(ts: Long) {
+        if (hdrBurstImagesByTs.containsKey(ts)) return
+        val it = hdrBurstEarlyImages.iterator()
+        while (it.hasNext()) {
+            val cand = it.next()
+            if (abs(cand.timestamp - ts) <= 5_000_000L) {
+                hdrBurstImagesByTs[ts] = cand
+                it.remove()
+                break
+            }
+        }
+    }
+
+    private fun tryFinishHdrBurstLocked(forceTimeout: Boolean = false) {
+        if (!hdrBurstWaiting.get()) return
+        val matchedCount = hdrBurstTargetTimestamps.count { ts ->
+            hdrBurstImagesByTs.containsKey(ts) && hdrBurstResultsByTs.containsKey(ts)
+        }
+        val ready = forceTimeout || (hdrBurstExpected <= 0) || (matchedCount >= hdrBurstExpected)
+        if (!ready) return
+
+        val customHook = hdrBurstCustomFinishHook
+        if (customHook != null) {
+            hdrBurstCustomFinishHook = null
+            customHook.invoke(forceTimeout)
+            return
+        }
+
+        hdrBurstWaiting.set(false)
+        hdrBurstTimeoutRunnable?.let { cameraHandler?.removeCallbacks(it) }
+        hdrBurstTimeoutRunnable = null
+
+        val baseFrames = hdrBurstBaseFrames.toList()
+        val orderedTs = hdrBurstTargetTimestamps.sorted()
+        val imgsByTs = hdrBurstImagesByTs.toMap()
+        val resByTs = hdrBurstResultsByTs.toMap()
+        val cb = hdrBurstCallback
+        val includeGps = hdrBurstIncludeGps
+        val extendStops = hdrBurstExtendStops
+        val captureMs = hdrBurstCaptureMs.takeIf { it > 0L } ?: System.currentTimeMillis()
+        val chars = activeStillChars ?: activeChars
+
+        hdrBurstBaseFrames = mutableListOf()
+        hdrBurstTargetTimestamps = mutableSetOf()
+        hdrBurstImagesByTs = mutableMapOf()
+        hdrBurstResultsByTs = mutableMapOf()
+        hdrBurstEarlyImages.clear()
+        hdrBurstCallback = null
+
+        flashCaptureActive = false
+        flashTorchActive = false
+        flashWarmupSkipLitFrames = 0
+        flashWarmupWaitFrames = 0
+        flashCaptureMinSensorTs = 0L
+        activeFlashCaptureTag = null
+        if (flashPrepState == FlashPrepState.READY) {
+            clearLockedAeSnapshot()
+        }
+        capturingNow.set(false)
+        tapLockChangeStreak = 0
+        activity.runOnUiThread {
+            try { channel.invokeMethod("onCaptureExposed", null) } catch (_: Exception) {}
+        }
+        cameraHandler?.post {
+            if (flashPrepState == FlashPrepState.READY) {
+                clearLockedAeSnapshot()
+                updateRepeatingPreview(triggerAf = false)
+            } else if (manualShutterNs == null &&
+                manualIso == null &&
+                lockMode != AfAeLockMode.AUTO &&
+                lockedAeHoldActive &&
+                !lockedAeUseManualHold
+            ) {
+                // Fallback for extreme-dark extended ISO where manual AE_MODE_OFF cannot reach HAL ISO:
+                // briefly unlock & re-lock AE so HAL does not latch the HDR bracket exposure.
+                remeterAndLock(permanent = (lockMode == AfAeLockMode.PERMANENT), triggerAf = false)
+            } else {
+                updateRepeatingPreview(triggerAf = false)
+            }
+        }
+
+        if (cb == null || chars == null) return
+
+        // Strictly pair ONLY exact timestamp-matched bracket images with their own TotalCaptureResult
+        val allFrames = mutableListOf<Pair<ZslRawFrame, TotalCaptureResult>>()
+        allFrames.addAll(baseFrames)
+        for (ts in orderedTs) {
+            val imgF = imgsByTs[ts]
+            val resF = resByTs[ts]
+            if (imgF != null && resF != null) {
+                allFrames.add(Pair(imgF, resF))
+            }
+        }
+        android.util.Log.i(
+            "PhotonHDR",
+            "HDR burst finished (timeout=$forceTimeout): baseZsl=${baseFrames.size}, matchedBrackets=${allFrames.size - baseFrames.size}/${orderedTs.size}, total=${allFrames.size}",
+        )
+
+        if (allFrames.isEmpty()) {
+            cb.invoke(null, "HDR burst produced no RAW frames")
+            return
+        }
+        dispatchMultiFrameRawWriteAsync(
+            frames = allFrames.take(8),
+            cb = cb,
+            chars = chars,
+            includeGps = includeGps,
+            hdrExtendStops = extendStops,
+            captureTimestampMs = captureMs,
+        )
+    }
+
+    fun capturePhoto(
+        includeGps: Boolean,
+        hdrEnabled: Boolean = true,
+        hdrExtendStops: Int = 6,
+        result: MethodChannel.Result,
+    ) {
+        val handler = cameraHandler
+        if (handler == null || cameraDevice == null || captureSession == null || stillReader == null) {
+            result.error("NOT_READY", "Camera is not open", null)
+            return
+        }
+        if (!capturingNow.compareAndSet(false, true)) {
+            if (System.currentTimeMillis() - captureStartedMs > 8000L) {
+                capturingNow.set(true)
+            } else {
+                result.error("BUSY", "Capture already in progress", null)
+                return
+            }
+        }
+        val shotTimestampMs = System.currentTimeMillis()
+        captureStartedMs = shotTimestampMs
+        handler.post {
+            try {
+                val cbWrapper: (Map<String, Any?>?, String?) -> Unit = { payload, err ->
+                    activity.runOnUiThread {
+                        if (payload != null) {
+                            result.success(payload)
+                        } else {
+                            result.error("CAPTURE_ERROR", err ?: "Capture failed", null)
+                        }
+                    }
+                }
+
+                fun executeCaptureBody() {
+                // Multi-frame HDR + Denoise path (Scheme A Target: 6 RAW frames = 4x 0-EV + 2 smart HDR brackets)
+                if (hdrEnabled && activeSupportsRaw) {
+                    val chars = activeStillChars ?: activeChars
+                    val device = cameraDevice
+                    val session = captureSession
+                    if (chars != null && device != null && session != null) {
+                        val zslFrames = if (!isZslRingActive()) {
+                            emptyList()
+                        } else if (flashCaptureActive) {
+                            if (flashCaptureMinSensorTs > 0L) {
+                                popMatchedZslFrames(4, minSensorTs = flashCaptureMinSensorTs)
+                            } else {
+                                emptyList()
+                            }
+                        } else {
+                            popMatchedZslFrames(4)
+                        }
+                        val baseRes = zslFrames.firstOrNull()?.second ?: lastPreviewCaptureResult
+                        val (effExpMinHdr, effExpMaxHdr) = resolveEffectiveExposureRange()
+                        val (effIsoMinHdr, effIsoMaxTotalHdr) = resolveEffectiveIsoRange()
+                        val manualSlowShutterNs = manualShutterNs
+                            ?.takeIf { it > 100_000_000L }
+                            ?.coerceIn(effExpMinHdr, effExpMaxHdr)
+                        var baseExpNs = baseRes?.get(CaptureResult.SENSOR_EXPOSURE_TIME)
+                            ?: lastAeExposureNs.coerceAtLeast(1_000_000L)
+                        var baseIso = baseRes?.get(CaptureResult.SENSOR_SENSITIVITY)
+                            ?: lastAeIso.coerceAtLeast(50)
+                        var baseBoost = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                            (baseRes?.get(CaptureResult.CONTROL_POST_RAW_SENSITIVITY_BOOST) ?: lastAePostRawBoost)
+                                .coerceIn(100, 1600)
+                        } else 100
+                        if (flashCaptureActive && flashMeasuredExposureNs > 0L && flashMeasuredIso > 0) {
+                            baseExpNs = flashMeasuredExposureNs.coerceIn(effExpMinHdr, effExpMaxHdr)
+                            baseIso = flashMeasuredIso.coerceIn(effIsoMinHdr, effIsoMaxTotalHdr)
+                            baseBoost = flashMeasuredPostRawBoost.coerceIn(100, 1600)
+                        }
+                        // When user manually set a slow shutter (> 1/10s), preview caps exposure at 1/10s
+                        // and ZSL is disabled; resolve the true manual still-capture base exposure instead
+                        // of inheriting the preview-capped 100ms frame.
+                        if (manualSlowShutterNs != null) {
+                            baseExpNs = manualSlowShutterNs
+                            val isoRangeHdr = chars.get(CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE)
+                            val boostRangeHdr = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                                chars.get(CameraCharacteristics.CONTROL_POST_RAW_SENSITIVITY_BOOST_RANGE)
+                            } else null
+                            val desiredTotalIso = if (manualIso != null && manualIso!! > 0) {
+                                manualIso!!.coerceIn(effIsoMinHdr, effIsoMaxTotalHdr)
+                            } else {
+                                (currentTargetManualProduct() / baseExpNs.toDouble())
+                                    .roundToInt()
+                                    .coerceIn(effIsoMinHdr, effIsoMaxTotalHdr)
+                            }
+                            val hwIsoMin = isoRangeHdr?.lower ?: effIsoMinHdr
+                            val hwIsoMax = isoRangeHdr?.upper ?: effIsoMaxTotalHdr
+                            baseIso = desiredTotalIso.coerceIn(hwIsoMin, hwIsoMax)
+                            val overflowBoost = if (desiredTotalIso > baseIso && baseIso > 0) {
+                                ((desiredTotalIso.toDouble() / baseIso.toDouble()) * 100.0).roundToInt()
+                            } else 100
+                            baseBoost = if (boostRangeHdr != null) {
+                                overflowBoost.coerceIn(boostRangeHdr.lower, boostRangeHdr.upper)
+                            } else {
+                                overflowBoost.coerceIn(100, 1600)
+                            }
+                        }
+                        val clampedStops = hdrExtendStops.coerceIn(1, 10)
+
+                        // If shutter fired while AE is locked before 380ms remeterAndLock settled,
+                        // latch the exact pre-burst locked exposure now so post-burst preview restores it cleanly.
+                        if (manualShutterNs == null &&
+                            manualIso == null &&
+                            lockMode != AfAeLockMode.AUTO &&
+                            flashPrepState != FlashPrepState.READY &&
+                            !flashCaptureActive
+                        ) {
+                            cancelSplitAeRelock()
+                            if (!lockedAeHoldActive) {
+                                latchLockedAeSnapshot(baseExpNs, baseIso, baseBoost)
+                            }
+                        }
+
+                        // Balanced HDR bracket strategy (always includes a +EV shadow boost frame):
+                        // - 1..6 EV: 2 bracket frames — +min(N, 2) EV shadow boost first, -N EV highlight recovery last.
+                        // - 7..10 EV: 3 bracket frames — +2 EV shadow boost first, then two stepped underexposure frames
+                        //   (-max(N/2, 3) EV and -N EV) so both deep shadows and extreme highlights stay clean.
+                        val bracketSpecs = mutableListOf<Triple<Long, Int, Int>>()
+                        val plusStops = min(clampedStops, 2)
+                        if (clampedStops >= 7) {
+                            val midUnderStops = (clampedStops / 2).coerceAtLeast(3)
+                            bracketSpecs.add(computeBracketExposureSpec(baseExpNs, baseIso, plusStops, chars, baseBoost, manualSlowShutterNs))
+                            bracketSpecs.add(computeBracketExposureSpec(baseExpNs, baseIso, -midUnderStops, chars, baseBoost, manualSlowShutterNs))
+                            bracketSpecs.add(computeBracketExposureSpec(baseExpNs, baseIso, -clampedStops, chars, baseBoost, manualSlowShutterNs))
+                        } else {
+                            bracketSpecs.add(computeBracketExposureSpec(baseExpNs, baseIso, plusStops, chars, baseBoost, manualSlowShutterNs))
+                            bracketSpecs.add(computeBracketExposureSpec(baseExpNs, baseIso, -clampedStops, chars, baseBoost, manualSlowShutterNs))
+                        }
+
+                        fun buildRawBracketReq(expNs: Long, iso: Int, postRawBoost: Int = 100): CaptureRequest {
+                            val req = device.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE)
+                            req.addTarget(stillReader!!.surface)
+                            applyExposureAndAfToBuilder(req, lockForStillCapture = true)
+                            req.set(CaptureRequest.CONTROL_AE_MODE, CameraMetadata.CONTROL_AE_MODE_OFF)
+                            req.set(CaptureRequest.SENSOR_EXPOSURE_TIME, expNs)
+                            req.set(CaptureRequest.SENSOR_SENSITIVITY, iso)
+                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                                val boostRange = chars.get(CameraCharacteristics.CONTROL_POST_RAW_SENSITIVITY_BOOST_RANGE)
+                                val clampedBoost = if (boostRange != null) {
+                                    postRawBoost.coerceIn(boostRange.lower, boostRange.upper)
+                                } else {
+                                    postRawBoost.coerceIn(100, 1600)
+                                }
+                                try { req.set(CaptureRequest.CONTROL_POST_RAW_SENSITIVITY_BOOST, clampedBoost) } catch (_: Exception) {}
+                            }
+                            req.set(CaptureRequest.STATISTICS_LENS_SHADING_MAP_MODE, CameraMetadata.STATISTICS_LENS_SHADING_MAP_MODE_ON)
+                            try { req.set(CaptureRequest.NOISE_REDUCTION_MODE, CameraMetadata.NOISE_REDUCTION_MODE_OFF) } catch (_: Exception) {}
+                            try { req.set(CaptureRequest.COLOR_CORRECTION_ABERRATION_MODE, CameraMetadata.COLOR_CORRECTION_ABERRATION_MODE_OFF) } catch (_: Exception) {}
+                            try { req.set(CaptureRequest.HOT_PIXEL_MODE, CameraMetadata.HOT_PIXEL_MODE_FAST) } catch (_: Exception) {}
+                            return req.build()
+                        }
+
+                        val burstReqs = mutableListOf<CaptureRequest>()
+                        val targetBaseCount = if (baseExpNs > 60_000_000L) 3 else 4
+                        val missingBaseCount = (targetBaseCount - zslFrames.size).coerceAtLeast(0)
+                        for (i in 0 until missingBaseCount) {
+                            burstReqs.add(buildRawBracketReq(baseExpNs, baseIso, baseBoost))
+                        }
+                        for ((bExp, bIso, bBoost) in bracketSpecs) {
+                            burstReqs.add(buildRawBracketReq(bExp, bIso, bBoost))
+                        }
+
+                        synchronized(hdrBurstLock) {
+                            hdrBurstBaseFrames = zslFrames.map { Pair(it.first, it.second) }.toMutableList()
+                            hdrBurstTargetTimestamps = mutableSetOf()
+                            hdrBurstImagesByTs = mutableMapOf()
+                            hdrBurstResultsByTs = mutableMapOf()
+                            hdrBurstEarlyImages.clear()
+                            hdrBurstExpected = burstReqs.size
+                            hdrBurstIncludeGps = includeGps
+                            hdrBurstExtendStops = clampedStops
+                            hdrBurstCaptureMs = shotTimestampMs
+                            hdrBurstCallback = cbWrapper
+                            hdrBurstWaiting.set(true)
+                        }
+
+                        val timeoutRun = Runnable {
+                            synchronized(hdrBurstLock) {
+                                tryFinishHdrBurstLocked(forceTimeout = true)
+                            }
+                        }
+                        hdrBurstTimeoutRunnable = timeoutRun
+                        // Pause repeating RAW_SENSOR ZSL frames during burst so preview frames
+                        // cannot starve the RAW ImageReader or evict night long-exposure brackets.
+                        pauseZslRawForBurst()
+                        val totalBurstExpMs = (missingBaseCount.toLong() * (baseExpNs / 1_000_000L)) +
+                            bracketSpecs.sumOf { it.first / 1_000_000L }
+                        val dynamicTimeoutMs = max(6000L, totalBurstExpMs * 2L + 5000L)
+                        handler.postDelayed(timeoutRun, dynamicTimeoutMs)
+
+                        session.captureBurst(burstReqs, object : CameraCaptureSession.CaptureCallback() {
+                            override fun onCaptureStarted(
+                                session: CameraCaptureSession,
+                                request: CaptureRequest,
+                                timestamp: Long,
+                                frameNumber: Long,
+                            ) {
+                                synchronized(hdrBurstLock) {
+                                    if (hdrBurstWaiting.get()) {
+                                        hdrBurstTargetTimestamps.add(timestamp)
+                                        matchEarlyImagesForTimestampLocked(timestamp)
+                                        tryFinishHdrBurstLocked()
+                                    }
+                                }
+                            }
+
+                            override fun onCaptureCompleted(
+                                session: CameraCaptureSession,
+                                request: CaptureRequest,
+                                captureResult: TotalCaptureResult,
+                            ) {
+                                synchronized(hdrBurstLock) {
+                                    if (hdrBurstWaiting.get()) {
+                                        val ts = captureResult.get(CaptureResult.SENSOR_TIMESTAMP)
+                                        if (ts != null) {
+                                            hdrBurstTargetTimestamps.add(ts)
+                                            hdrBurstResultsByTs[ts] = captureResult
+                                            matchEarlyImagesForTimestampLocked(ts)
+                                        }
+                                        tryFinishHdrBurstLocked()
+                                    }
+                                }
+                            }
+
+                            override fun onCaptureFailed(
+                                session: CameraCaptureSession,
+                                request: CaptureRequest,
+                                failure: android.hardware.camera2.CaptureFailure,
+                            ) {
+                                synchronized(hdrBurstLock) {
+                                    if (hdrBurstWaiting.get()) {
+                                        hdrBurstExpected = (hdrBurstExpected - 1).coerceAtLeast(0)
+                                        tryFinishHdrBurstLocked()
+                                    }
+                                }
+                            }
+                        }, handler)
+                        return
+                    }
+                }
+
+                // Scheme B Fast Path: Zero-Shutter-Lag RAW Ring Buffer (~0ms shutter lag!)
+                if (isZslRingActive() && (!flashCaptureActive || flashCaptureMinSensorTs > 0L)) {
+                    val matched = popMatchedZslFrame(
+                        minSensorTs = if (flashCaptureActive) flashCaptureMinSensorTs else 0L,
+                    )
+                    if (matched != null) {
+                        val (zslFrame, zslRes, ageMs) = matched
+                        lastZslCaptureHit = true
+                        lastZslCaptureAgeMs = ageMs
+                        if (flashCaptureActive) {
+                            restorePreviewAfterCapture()
+                        }
+                        capturingNow.set(false)
+                        activity.runOnUiThread {
+                            try { channel.invokeMethod("onCaptureExposed", null) } catch (_: Exception) {}
+                        }
+                        val chars = activeStillChars ?: activeChars
+                        if (chars != null) {
+                            dispatchMultiFrameRawWriteAsync(
+                                frames = listOf(Pair(zslFrame, zslRes)),
+                                cb = cbWrapper,
+                                chars = chars,
+                                includeGps = includeGps,
+                                hdrExtendStops = 0,
+                                captureTimestampMs = shotTimestampMs,
+                            )
+                            return
+                        }
+                    }
+                }
+
+                lastZslCaptureHit = false
+                lastZslCaptureAgeMs = -1L
+                onDemandCaptureWaiting.set(true)
+                synchronized(captureLock) {
+                    pendingStillImage?.close()
+                    pendingStillImage = null
+                    pendingStillResult = null
+                    pendingIncludeGps = includeGps
+                    pendingCaptureTimestampMs = shotTimestampMs
+                    pendingStillCallback = cbWrapper
+                }
+
+                val device = cameraDevice!!
+                val session = captureSession!!
+                val req = device.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE)
+                req.addTarget(stillReader!!.surface)
+                applyExposureAndAfToBuilder(req, lockForStillCapture = true)
+                val captureOrient = computeCaptureOrientationDeg()
+                req.set(CaptureRequest.JPEG_ORIENTATION, captureOrient)
+                if (includeGps) {
+                    cachedLocation?.let { loc ->
+                        try { req.set(CaptureRequest.JPEG_GPS_LOCATION, loc) } catch (_: Exception) {}
+                    }
+                }
+                if (activeSupportsRaw) {
+                    req.set(CaptureRequest.STATISTICS_LENS_SHADING_MAP_MODE, CameraMetadata.STATISTICS_LENS_SHADING_MAP_MODE_ON)
+                    try { req.set(CaptureRequest.NOISE_REDUCTION_MODE, CameraMetadata.NOISE_REDUCTION_MODE_OFF) } catch (_: Exception) {}
+                    try { req.set(CaptureRequest.COLOR_CORRECTION_ABERRATION_MODE, CameraMetadata.COLOR_CORRECTION_ABERRATION_MODE_OFF) } catch (_: Exception) {}
+                    try { req.set(CaptureRequest.HOT_PIXEL_MODE, CameraMetadata.HOT_PIXEL_MODE_FAST) } catch (_: Exception) {}
+                }
+                session.capture(req.build(), object : CameraCaptureSession.CaptureCallback() {
+                    override fun onCaptureCompleted(
+                        session: CameraCaptureSession,
+                        request: CaptureRequest,
+                        captureResult: TotalCaptureResult,
+                    ) {
+                        synchronized(captureLock) {
+                            pendingStillResult = captureResult
+                            tryFinishStillCaptureLocked()
+                        }
+                        // Explicitly re-assert repeating preview + YUV sub-preview stream so HALs
+                        // that pause repeating requests on RAW_SENSOR still capture never freeze sub-preview.
+                        cameraHandler?.post {
+                            restorePreviewAfterCapture()
+                        }
+                    }
+
+                    override fun onCaptureFailed(
+                        session: CameraCaptureSession,
+                        request: CaptureRequest,
+                        failure: android.hardware.camera2.CaptureFailure,
+                    ) {
+                        val cb = synchronized(captureLock) {
+                            pendingStillImage?.close()
+                            pendingStillImage = null
+                            pendingStillResult = null
+                            val c = pendingStillCallback
+                            pendingStillCallback = null
+                            c
+                        }
+                        onDemandCaptureWaiting.set(false)
+                        capturingNow.set(false)
+                        flashCaptureActive = false
+                        flashTorchActive = false
+                        cb?.invoke(null, "Capture failed: reason=${failure.reason}")
+                        cameraHandler?.post { updateRepeatingPreview(triggerAf = false) }
+                    }
+
+                    override fun onCaptureSequenceAborted(session: CameraCaptureSession, sequenceId: Int) {
+                        flashCaptureActive = false
+                        flashTorchActive = false
+                        onDemandCaptureWaiting.set(false)
+                        capturingNow.set(false)
+                        cameraHandler?.post { updateRepeatingPreview(triggerAf = false) }
+                    }
+                }, handler)
+                }
+
+                if (flashPrepState != FlashPrepState.OFF) {
+                    if (flashPrepState == FlashPrepState.PREPARING) {
+                        flashPrepTimeoutRunnable?.let { handler.removeCallbacks(it) }
+                        flashPrepTimeoutRunnable = null
+                        flashMeasuredExposureNs = lastAeExposureNs.coerceAtLeast(1_000_000L)
+                        flashMeasuredIso = lastAeIso.coerceAtLeast(50)
+                        flashMeasuredPostRawBoost = lastAePostRawBoost.coerceIn(100, 1600)
+                        flashPrepState = FlashPrepState.READY
+                        notifyFlashState(FlashPrepState.READY)
+                    }
+                    flashCaptureSeq += 1L
+                    activeFlashCaptureTag = "flash_cap_$flashCaptureSeq"
+                    flashCaptureStartedMs = System.currentTimeMillis()
+                    flashCaptureActive = true
+                    flashTorchActive = true
+                    flashCaptureMinSensorTs = 0L
+                    flashWarmupSkipLitFrames = 2
+                    flashWarmupWaitFrames = 4
+                    clearZslRing()
+                    updateRepeatingPreview(triggerAf = false)
+                    var fired = false
+                    fun fireAfterWarmup(timedOut: Boolean) {
+                        if (fired) return
+                        fired = true
+                        val warmupElapsedMs = System.currentTimeMillis() - flashCaptureStartedMs
+                        val lastRes = lastPreviewCaptureResult
+                        android.util.Log.i(
+                            "PhotonFlash",
+                            "Flash warmup done (timedOut=$timedOut, elapsedMs=$warmupElapsedMs, " +
+                                "minTs=$flashCaptureMinSensorTs, " +
+                                "flashMode=${lastRes?.get(CaptureResult.FLASH_MODE)}, " +
+                                "flashState=${lastRes?.get(CaptureResult.FLASH_STATE)})",
+                        )
+                        flashWarmupSkipLitFrames = 0
+                        flashWarmupWaitFrames = 0
+                        flashWarmupCallback = null
+                        flashWarmupTimeoutRunnable?.let { handler.removeCallbacks(it) }
+                        flashWarmupTimeoutRunnable = null
+                        try {
+                            executeCaptureBody()
+                        } catch (e: Exception) {
+                            restorePreviewAfterCapture()
+                            capturingNow.set(false)
+                            cbWrapper(null, e.message ?: e.toString())
+                        }
+                    }
+                    flashWarmupCallback = { fireAfterWarmup(false) }
+                    val warmupTimeout = Runnable { fireAfterWarmup(true) }
+                    flashWarmupTimeoutRunnable = warmupTimeout
+                    handler.postDelayed(warmupTimeout, 700L)
+                } else {
+                    executeCaptureBody()
+                }
+            } catch (e: Exception) {
+                flashCaptureActive = false
+                flashTorchActive = false
+                onDemandCaptureWaiting.set(false)
+                capturingNow.set(false)
+                activity.runOnUiThread {
+                    result.error("CAPTURE_ERROR", e.message ?: e.toString(), null)
+                }
+            }
+        }
+    }
+
+    private fun onStillImageAvailable(img: Image) {
+        synchronized(captureLock) {
+            pendingStillImage?.close()
+            pendingStillImage = img
+            tryFinishStillCaptureLocked()
+        }
+    }
+
+    private fun tryFinishStillCaptureLocked() {
+        val img = pendingStillImage ?: return
+        val res = pendingStillResult ?: return
+        val cb = pendingStillCallback ?: return
+        val chars = activeStillChars ?: activeChars ?: return
+        val includeGps = pendingIncludeGps
+        val captureMs = pendingCaptureTimestampMs.takeIf { it > 0L } ?: System.currentTimeMillis()
+        pendingStillImage = null
+        pendingStillResult = null
+        pendingStillCallback = null
+        onDemandCaptureWaiting.set(false)
+        // Release hardware capture guard before 20MB+ DNG disk encoding so sub-preview never freezes
+        capturingNow.set(false)
+        activity.runOnUiThread {
+            try { channel.invokeMethod("onCaptureExposed", null) } catch (_: Exception) {}
+        }
+        dispatchStillWriteAsync(img, res, cb, chars, includeGps, captureMs)
+    }
+
+    private fun writeSingleZslRawDng(
+        frame: ZslRawFrame,
+        res: TotalCaptureResult,
+        outFile: File,
+        chars: CameraCharacteristics,
+        physId: String?,
+        orient: Int,
+        includeGps: Boolean,
+        previewSnap: SubPreviewFrame?,
+        captureTimestampMs: Long = System.currentTimeMillis(),
+    ) {
+        val rawPhysRes: CaptureResult? = if (physId != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            res.physicalCameraTotalResults[physId]
+        } else if (physId != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            @Suppress("DEPRECATION")
+            res.physicalCameraResults[physId]
+        } else {
+            null
+        }
+        val physNeutral = rawPhysRes?.get(CaptureResult.SENSOR_NEUTRAL_COLOR_POINT)
+        val physNeutralValid = physNeutral != null && physNeutral.size == 3 &&
+            physNeutral.all { it.denominator != 0 && it.toDouble() > 1e-4 && it.toDouble().isFinite() }
+        val physHasCoreExif = rawPhysRes != null &&
+            rawPhysRes.get(CaptureResult.SENSOR_EXPOSURE_TIME) != null &&
+            rawPhysRes.get(CaptureResult.SENSOR_SENSITIVITY) != null &&
+            rawPhysRes.get(CaptureResult.LENS_FOCAL_LENGTH) != null &&
+            rawPhysRes.get(CaptureResult.LENS_APERTURE) != null
+        val dngResult: CaptureResult = if (rawPhysRes != null && physNeutralValid && physHasCoreExif) {
+            rawPhysRes
+        } else {
+            res
+        }
+        val wbSourceResult: CaptureResult = if (rawPhysRes != null && physNeutralValid) rawPhysRes else res
+
+        val dng = DngCreator(chars, dngResult)
+        dng.setOrientation(sensorOrientToExif(orient))
+        dng.setDescription("Photon Meteor RAW")
+        if (includeGps) {
+            getLastKnownLocationSafe()?.let { dng.setLocation(it) }
+        }
+        previewSnap?.let { snap ->
+            try {
+                buildDngThumbnailBitmap(snap)?.let { bmp ->
+                    dng.setThumbnail(bmp)
+                    bmp.recycle()
+                }
+            } catch (_: Exception) {}
+        }
+        FileOutputStream(outFile).use { fos ->
+            dng.writeByteBuffer(fos, Size(frame.width, frame.height), ByteBuffer.wrap(frame.bytes).order(ByteOrder.nativeOrder()), 0L)
+        }
+        dng.close()
+        try {
+            ensureDngExifMetadataInPlace(
+                dngFile = outFile,
+                chars = chars,
+                primaryResult = dngResult,
+                fallbackResult = res,
+                captureTimestampMs = captureTimestampMs,
+            )
+        } catch (_: Exception) {}
+        try {
+            val alignedNeutral = resolvePreviewAlignedAsShotNeutral(
+                stillResult = wbSourceResult,
+                previewNeutral = lastPreviewNeutral,
+                previewGains = lastPreviewAwbGains,
+            )
+            val wbR = activeWbGainR
+            val wbB = activeWbGainB
+            val hasUserWb = abs(wbR - 1.0) > 0.005 || abs(wbB - 1.0) > 0.005
+            var finalNeutral = alignedNeutral ?: if (wbSourceResult !== dngResult) {
+                extractValidNeutral(wbSourceResult)
+            } else {
+                null
+            }
+            if (hasUserWb) {
+                val baseNeutral = finalNeutral ?: extractValidNeutral(wbSourceResult)
+                if (baseNeutral != null) {
+                    val adjR = baseNeutral[0] / wbR
+                    val adjG = baseNeutral[1]
+                    val adjB = baseNeutral[2] / wbB
+                    val mx = max(adjR, max(adjG, adjB)).coerceAtLeast(1e-6)
+                    finalNeutral = doubleArrayOf(adjR / mx, adjG / mx, adjB / mx)
+                }
+            }
+            if (finalNeutral != null) {
+                patchDngAsShotNeutralInPlace(outFile, finalNeutral)
+            }
+        } catch (_: Exception) {}
+    }
+
+    private fun dispatchMultiFrameRawWriteAsync(
+        frames: List<Pair<ZslRawFrame, TotalCaptureResult>>,
+        cb: (Map<String, Any?>?, String?) -> Unit,
+        chars: CameraCharacteristics,
+        includeGps: Boolean,
+        hdrExtendStops: Int,
+        captureTimestampMs: Long = System.currentTimeMillis(),
+    ) {
+        val physId = activePhysicalCameraId
+        val devRot = deviceRotationDeg
+        val orient = computeCaptureOrientationDeg(devRot)
+        val capturedAvgLinY = lastPreviewAvgLinY
+        val previewSnap = lastPreviewSnapshot.get()
+
+        ioExecutor.execute {
+            try {
+                val stamp = SimpleDateFormat("yyyyMMdd_HHmmss_SSS", Locale.US).format(Date(captureTimestampMs))
+                val fileName = "PM_$stamp.dng"
+                val cacheDir = File(activity.cacheDir, "camera_captures").apply { mkdirs() }
+                val localFile = File(cacheDir, fileName)
+
+                val (baseFrame, baseRes) = frames[0]
+                writeSingleZslRawDng(
+                    frame = baseFrame,
+                    res = baseRes,
+                    outFile = localFile,
+                    chars = chars,
+                    physId = physId,
+                    orient = orient,
+                    includeGps = includeGps,
+                    previewSnap = previewSnap,
+                    captureTimestampMs = captureTimestampMs,
+                )
+
+                fun extractExpProd(r: TotalCaptureResult): Double {
+                    val expNs = (r.get(CaptureResult.SENSOR_EXPOSURE_TIME) ?: 10_000_000L).coerceAtLeast(1_000L)
+                    val iso = (r.get(CaptureResult.SENSOR_SENSITIVITY) ?: 100).coerceAtLeast(10)
+                    val boost = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                        (r.get(CaptureResult.CONTROL_POST_RAW_SENSITIVITY_BOOST) ?: 100).coerceIn(100, 1600)
+                    } else 100
+                    return (expNs.toDouble() / 1_000_000_000.0) * iso.toDouble() * (boost.toDouble() / 100.0)
+                }
+                val hdrPaths = mutableListOf(localFile.absolutePath)
+                val hdrExpProducts = mutableListOf(extractExpProd(baseRes))
+                if (frames.size > 1) {
+                    for (i in 1 until frames.size) {
+                        val (extraFrame, extraRes) = frames[i]
+                        val extraFile = File(cacheDir, "PM_${stamp}_hdr$i.dng")
+                        try {
+                            writeSingleZslRawDng(
+                                frame = extraFrame,
+                                res = extraRes,
+                                outFile = extraFile,
+                                chars = chars,
+                                physId = physId,
+                                orient = orient,
+                                includeGps = false,
+                                previewSnap = null,
+                                captureTimestampMs = captureTimestampMs,
+                            )
+                            if (extraFile.exists() && extraFile.length() > 1024) {
+                                hdrPaths.add(extraFile.absolutePath)
+                                hdrExpProducts.add(extractExpProd(extraRes))
+                            }
+                        } catch (_: Exception) {
+                            try { extraFile.delete() } catch (_: Exception) {}
+                        }
+                    }
+                }
+                if (hdrPaths.size > 1) {
+                    android.util.Log.i("PhotonHDR", "Writing ${hdrPaths.size} HDR frames (stops=$hdrExtendStops, evProds=$hdrExpProducts)")
+                }
+
+                val mediaUri = try {
+                    saveCaptureToPicturesPhotonMeteor(localFile, fileName, "image/x-adobe-dng", orient, captureTimestampMs)
+                } catch (e: Exception) {
+                    android.util.Log.e("PhotonCameraController", "saveCaptureToPicturesPhotonMeteor failed for $fileName: ${e.message}")
+                    ""
+                }
+
+                cb.invoke(
+                    mapOf(
+                        "uri" to mediaUri,
+                        "readablePath" to localFile.absolutePath,
+                        "displayName" to fileName,
+                        "isRaw" to true,
+                        "width" to baseFrame.width,
+                        "height" to baseFrame.height,
+                        "deviceOrientation" to orient,
+                        "previewAvgLinY" to capturedAvgLinY,
+                        "previewRgba" to previewSnap?.rgba,
+                        "previewFrameWidth" to (previewSnap?.width ?: 0),
+                        "previewFrameHeight" to (previewSnap?.height ?: 0),
+                        "hdrFramePaths" to if (hdrPaths.size > 1) hdrPaths else emptyList<String>(),
+                        "hdrFrameExposureProducts" to if (hdrPaths.size > 1) hdrExpProducts else emptyList<Double>(),
+                        "hdrExtendStops" to hdrExtendStops,
+                        "capturedAtMs" to captureTimestampMs,
+                    ),
+                    null,
+                )
+            } catch (e: Exception) {
+                cb.invoke(null, e.message ?: e.toString())
+            }
+        }
+    }
+
+    fun probeHdrBurstCapture(hdrExtendStops: Int, result: MethodChannel.Result) {
+        val handler = cameraHandler
+        if (handler == null || cameraDevice == null || captureSession == null || stillReader == null) {
+            activity.runOnUiThread {
+                result.success(mapOf("ok" to false, "error" to "Camera not open"))
+            }
+            return
+        }
+        if (!activeSupportsRaw) {
+            activity.runOnUiThread {
+                result.success(mapOf("ok" to false, "activeSupportsRaw" to false, "error" to "Active lens does not support RAW"))
+            }
+            return
+        }
+        handler.post {
+            val chars = activeStillChars ?: activeChars
+            val device = cameraDevice
+            val session = captureSession
+            val physId = activePhysicalCameraId
+            val orient = computeCaptureOrientationDeg()
+            if (chars == null || device == null || session == null) {
+                activity.runOnUiThread {
+                    result.success(mapOf("ok" to false, "error" to "Camera state unavailable"))
+                }
+                return@post
+            }
+            try {
+                val zslFrames = if (isZslRingActive()) popMatchedZslFrames(2) else emptyList()
+                val baseRes = zslFrames.firstOrNull()?.second ?: lastPreviewCaptureResult
+                val baseExpNs = baseRes?.get(CaptureResult.SENSOR_EXPOSURE_TIME)
+                    ?: lastAeExposureNs.coerceAtLeast(1_000_000L)
+                val baseIso = baseRes?.get(CaptureResult.SENSOR_SENSITIVITY)
+                    ?: lastAeIso.coerceAtLeast(50)
+                val baseBoost = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                    (baseRes?.get(CaptureResult.CONTROL_POST_RAW_SENSITIVITY_BOOST) ?: lastAePostRawBoost)
+                        .coerceIn(100, 1600)
+                } else 100
+                val clampedStops = hdrExtendStops.coerceIn(1, 10)
+                val probeManualSlowNs = manualShutterNs?.takeIf { it > 100_000_000L }
+                val (underExp, underIso, _) = computeBracketExposureSpec(baseExpNs, baseIso, -clampedStops, chars, baseBoost, probeManualSlowNs)
+                val (overExp, overIso, _) = computeBracketExposureSpec(baseExpNs, baseIso, clampedStops, chars, baseBoost, probeManualSlowNs)
+                val hwExpRange = chars.get(CameraCharacteristics.SENSOR_INFO_EXPOSURE_TIME_RANGE)
+                val hwIsoRange = chars.get(CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE)
+                val hwMaxExpNs = hwExpRange?.upper ?: 0L
+                val hwMaxIso = hwIsoRange?.upper ?: 0
+                val hwMaxBoost = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                    chars.get(CameraCharacteristics.CONTROL_POST_RAW_SENSITIVITY_BOOST_RANGE)?.upper ?: 100
+                } else 100
+                val baseProd = (baseExpNs.toDouble() / 1_000_000_000.0) * baseIso.toDouble() * (baseBoost.toDouble() / 100.0)
+                val overIdealProd = baseProd * 2.0.pow(clampedStops.toDouble())
+                val overReqProd = (overExp.toDouble() / 1_000_000_000.0) * overIso.toDouble()
+                val overHitHwCeiling = (hwMaxExpNs > 0L && hwMaxIso > 0) &&
+                    ((overExp >= (hwMaxExpNs * 98L) / 100L && overIso >= (hwMaxIso * 98) / 100) ||
+                        (overIdealProd > 1e-9 && overReqProd < overIdealProd * 0.85))
+
+                fun buildProbeReq(expNs: Long, iso: Int): CaptureRequest {
+                    val req = device.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE)
+                    req.addTarget(stillReader!!.surface)
+                    applyExposureAndAfToBuilder(req, lockForStillCapture = true)
+                    req.set(CaptureRequest.CONTROL_AE_MODE, CameraMetadata.CONTROL_AE_MODE_OFF)
+                    req.set(CaptureRequest.SENSOR_EXPOSURE_TIME, expNs)
+                    req.set(CaptureRequest.SENSOR_SENSITIVITY, iso)
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                        try { req.set(CaptureRequest.CONTROL_POST_RAW_SENSITIVITY_BOOST, 100) } catch (_: Exception) {}
+                    }
+                    req.set(CaptureRequest.STATISTICS_LENS_SHADING_MAP_MODE, CameraMetadata.STATISTICS_LENS_SHADING_MAP_MODE_ON)
+                    try { req.set(CaptureRequest.NOISE_REDUCTION_MODE, CameraMetadata.NOISE_REDUCTION_MODE_OFF) } catch (_: Exception) {}
+                    return req.build()
+                }
+
+                val burstReqs = mutableListOf<CaptureRequest>()
+                if (zslFrames.isEmpty()) {
+                    burstReqs.add(buildProbeReq(baseExpNs, baseIso))
+                    burstReqs.add(buildProbeReq(baseExpNs, baseIso))
+                }
+                burstReqs.add(buildProbeReq(underExp, underIso))
+                burstReqs.add(buildProbeReq(overExp, overIso))
+
+                val probeDone = AtomicBoolean(false)
+                val targetTs = mutableSetOf<Long>()
+                val imgsByTs = mutableMapOf<Long, ZslRawFrame>()
+                val resByTs = mutableMapOf<Long, TotalCaptureResult>()
+                val baseList = zslFrames.map { Pair(it.first, it.second) }.toMutableList()
+
+                fun finishProbe(timedOut: Boolean) {
+                    if (!probeDone.compareAndSet(false, true)) return
+                    hdrBurstWaiting.set(false)
+                    hdrBurstTimeoutRunnable?.let { handler.removeCallbacks(it) }
+                    hdrBurstTimeoutRunnable = null
+                    cameraHandler?.post { updateRepeatingPreview(triggerAf = false) }
+
+                    val ordered = synchronized(hdrBurstLock) {
+                        val all = mutableListOf<Triple<String, ZslRawFrame, TotalCaptureResult>>()
+                        baseList.forEach { all.add(Triple("zsl", it.first, it.second)) }
+                        for (ts in hdrBurstTargetTimestamps.sorted()) {
+                            val im = hdrBurstImagesByTs[ts]
+                            val re = hdrBurstResultsByTs[ts]
+                            if (im != null && re != null) {
+                                all.add(Triple("burst", im, re))
+                            }
+                        }
+                        val bMatch = all.count { it.first == "burst" }
+                        val bExpect = hdrBurstExpected
+                        hdrBurstBaseFrames = mutableListOf()
+                        hdrBurstTargetTimestamps = mutableSetOf()
+                        hdrBurstImagesByTs = mutableMapOf()
+                        hdrBurstResultsByTs = mutableMapOf()
+                        hdrBurstEarlyImages.clear()
+                        hdrBurstCallback = null
+                        hdrBurstCustomFinishHook = null
+                        Triple(all.take(4), bMatch, bExpect)
+                    }
+
+                    val frames = ordered.first
+                    val burstMatched = ordered.second
+                    val burstExpected = ordered.third
+
+                    ioExecutor.execute {
+                        try {
+                            val stamp = SimpleDateFormat("yyyyMMdd_HHmmss_SSS", Locale.US).format(Date())
+                            val cacheDir = File(activity.cacheDir, "camera_captures").apply { mkdirs() }
+                            val paths = mutableListOf<String>()
+                            val expProds = mutableListOf<Double>()
+                            val details = mutableListOf<Map<String, Any?>>()
+
+                            for ((idx, entry) in frames.withIndex()) {
+                                val (srcTag, rf, tr) = entry
+                                val fOut = File(cacheDir, "pm_hdr_probe_${stamp}_$idx.dng")
+                                writeSingleZslRawDng(
+                                    frame = rf,
+                                    res = tr,
+                                    outFile = fOut,
+                                    chars = chars,
+                                    physId = physId,
+                                    orient = orient,
+                                    includeGps = false,
+                                    previewSnap = null,
+                                )
+                                val expNs = (tr.get(CaptureResult.SENSOR_EXPOSURE_TIME) ?: 10_000_000L).coerceAtLeast(1_000L)
+                                val iso = (tr.get(CaptureResult.SENSOR_SENSITIVITY) ?: 100).coerceAtLeast(10)
+                                val boost = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                                    (tr.get(CaptureResult.CONTROL_POST_RAW_SENSITIVITY_BOOST) ?: 100).coerceIn(100, 1600)
+                                } else 100
+                                val prod = (expNs.toDouble() / 1_000_000_000.0) * iso.toDouble() * (boost.toDouble() / 100.0)
+                                val evFromBase = if (baseProd > 1e-9 && prod > 1e-9) log2(prod / baseProd) else 0.0
+
+                                // Sample little-endian 16-bit raw mean/max for quick byte-order & exposure sanity check
+                                val bb = ByteBuffer.wrap(rf.bytes).order(ByteOrder.LITTLE_ENDIAN)
+                                val totalPx = rf.width * rf.height
+                                val step = max(1, totalPx / 4096)
+                                var sumPx = 0.0
+                                var maxPx = 0
+                                var cntPx = 0
+                                var pi = 0
+                                while (pi < totalPx) {
+                                    val v = bb.getShort(pi * 2).toInt() and 0xFFFF
+                                    sumPx += v.toDouble()
+                                    if (v > maxPx) maxPx = v
+                                    cntPx++
+                                    pi += step
+                                }
+                                val meanPx = if (cntPx > 0) sumPx / cntPx else 0.0
+
+                                if (fOut.exists() && fOut.length() > 1024) {
+                                    paths.add(fOut.absolutePath)
+                                    expProds.add(prod)
+                                }
+                                details.add(
+                                    mapOf(
+                                        "index" to idx,
+                                        "source" to srcTag,
+                                        "expNs" to expNs,
+                                        "iso" to iso,
+                                        "postRawBoost" to boost,
+                                        "expProd" to prod,
+                                        "evFromBase" to evFromBase,
+                                        "fileBytes" to fOut.length(),
+                                        "rawMean" to meanPx,
+                                        "rawMax" to maxPx,
+                                    ),
+                                )
+                            }
+
+                            val maxBurstExpNs = details
+                                .filter { it["source"] == "burst" }
+                                .mapNotNull { (it["expNs"] as? Number)?.toLong() }
+                                .maxOrNull() ?: 0L
+                            val overHalClamped = overExp > baseExpNs && maxBurstExpNs > 0L &&
+                                maxBurstExpNs < (overExp * 85L) / 100L
+
+                            activity.runOnUiThread {
+                                result.success(
+                                    mapOf(
+                                        "ok" to (paths.size >= 2),
+                                        "activeSupportsRaw" to true,
+                                        "zslBaseCount" to baseList.size,
+                                        "burstExpected" to burstExpected,
+                                        "burstMatched" to burstMatched,
+                                        "timedOut" to timedOut,
+                                        "antibandingMode" to antibandingMode,
+                                        "baseExpNs" to baseExpNs,
+                                        "baseIso" to baseIso,
+                                        "baseBoost" to baseBoost,
+                                        "underReqExpNs" to underExp,
+                                        "underReqIso" to underIso,
+                                        "overReqExpNs" to overExp,
+                                        "overReqIso" to overIso,
+                                        "hwMaxExpNs" to hwMaxExpNs,
+                                        "hwMaxIso" to hwMaxIso,
+                                        "hwMaxBoost" to hwMaxBoost,
+                                        "overHitHwCeiling" to overHitHwCeiling,
+                                        "overHalClamped" to overHalClamped,
+                                        "framePaths" to paths,
+                                        "exposureProducts" to expProds,
+                                        "frameDetails" to details,
+                                    ),
+                                )
+                            }
+                        } catch (e: Exception) {
+                            activity.runOnUiThread {
+                                result.success(mapOf("ok" to false, "error" to (e.message ?: e.toString())))
+                            }
+                        }
+                    }
+                }
+
+                synchronized(hdrBurstLock) {
+                    hdrBurstBaseFrames = baseList
+                    hdrBurstTargetTimestamps = targetTs
+                    hdrBurstImagesByTs = imgsByTs
+                    hdrBurstResultsByTs = resByTs
+                    hdrBurstEarlyImages.clear()
+                    hdrBurstExpected = burstReqs.size
+                    hdrBurstIncludeGps = false
+                    hdrBurstExtendStops = clampedStops
+                    hdrBurstCallback = null
+                    hdrBurstCustomFinishHook = { timedOut -> finishProbe(timedOut) }
+                    hdrBurstWaiting.set(true)
+                }
+
+                pauseZslRawForBurst()
+                val baseCnt = if (zslFrames.isEmpty()) 2L else 0L
+                val totalExpMs = (baseCnt * (baseExpNs / 1_000_000L)) + (underExp / 1_000_000L) + (overExp / 1_000_000L)
+                val probeTimeout = Runnable { finishProbe(true) }
+                hdrBurstTimeoutRunnable = probeTimeout
+                handler.postDelayed(probeTimeout, max(5500L, totalExpMs * 2L + 5000L))
+
+                fun checkProbeReadyLocked() {
+                    val matched = hdrBurstTargetTimestamps.count { ts ->
+                        hdrBurstImagesByTs.containsKey(ts) && hdrBurstResultsByTs.containsKey(ts)
+                    }
+                    if (matched >= hdrBurstExpected) {
+                        finishProbe(false)
+                    }
+                }
+
+                session.captureBurst(burstReqs, object : CameraCaptureSession.CaptureCallback() {
+                    override fun onCaptureStarted(s: CameraCaptureSession, r: CaptureRequest, timestamp: Long, frameNumber: Long) {
+                        synchronized(hdrBurstLock) {
+                            if (hdrBurstWaiting.get()) {
+                                hdrBurstTargetTimestamps.add(timestamp)
+                                matchEarlyImagesForTimestampLocked(timestamp)
+                                checkProbeReadyLocked()
+                            }
+                        }
+                    }
+                    override fun onCaptureCompleted(s: CameraCaptureSession, r: CaptureRequest, cr: TotalCaptureResult) {
+                        synchronized(hdrBurstLock) {
+                            if (hdrBurstWaiting.get()) {
+                                val ts = cr.get(CaptureResult.SENSOR_TIMESTAMP)
+                                if (ts != null) {
+                                    hdrBurstTargetTimestamps.add(ts)
+                                    hdrBurstResultsByTs[ts] = cr
+                                    matchEarlyImagesForTimestampLocked(ts)
+                                }
+                                checkProbeReadyLocked()
+                            }
+                        }
+                    }
+                    override fun onCaptureFailed(s: CameraCaptureSession, r: CaptureRequest, f: android.hardware.camera2.CaptureFailure) {
+                        synchronized(hdrBurstLock) {
+                            if (hdrBurstWaiting.get()) {
+                                hdrBurstExpected = (hdrBurstExpected - 1).coerceAtLeast(0)
+                                checkProbeReadyLocked()
+                            }
+                        }
+                    }
+                }, handler)
+            } catch (e: Exception) {
+                hdrBurstCustomFinishHook = null
+                hdrBurstWaiting.set(false)
+                cameraHandler?.post { updateRepeatingPreview(triggerAf = false) }
+                activity.runOnUiThread {
+                    result.success(mapOf("ok" to false, "error" to (e.message ?: e.toString())))
+                }
+            }
+        }
+    }
+
+    fun syncMergedDngToMediaStore(
+        uriString: String,
+        localPath: String,
+        result: MethodChannel.Result,
+        captureTimestampMs: Long? = null,
+    ) {
+        if (uriString.isBlank() || localPath.isBlank()) {
+            result.success(false)
+            return
+        }
+        ioExecutor.execute {
+            val ok = try {
+                val src = File(localPath)
+                if (!src.exists() || src.length() < 1024) {
+                    false
+                } else {
+                    val uri = Uri.parse(uriString)
+                    val outStream = try {
+                        activity.contentResolver.openOutputStream(uri, "wt")
+                    } catch (_: Exception) {
+                        null
+                    } ?: activity.contentResolver.openOutputStream(uri, "w")
+                    val wrote = outStream?.use { out ->
+                        src.inputStream().use { input -> input.copyTo(out) }
+                        out.flush()
+                        true
+                    } == true
+                    if (wrote && captureTimestampMs != null && captureTimestampMs > 0L) {
+                        try {
+                            val cv = ContentValues().apply {
+                                put(MediaStore.Images.Media.DATE_TAKEN, captureTimestampMs)
+                            }
+                            activity.contentResolver.update(uri, cv, null, null)
+                        } catch (_: Exception) {}
+                    }
+                    wrote
+                }
+            } catch (_: Exception) {
+                false
+            }
+            activity.runOnUiThread { result.success(ok) }
+        }
+    }
+
+    private fun dispatchStillWriteAsync(
+        img: Image,
+        res: TotalCaptureResult,
+        cb: (Map<String, Any?>?, String?) -> Unit,
+        chars: CameraCharacteristics,
+        includeGps: Boolean,
+        captureTimestampMs: Long = System.currentTimeMillis(),
+    ) {
+        val physId = activePhysicalCameraId
+        val isRaw = activeSupportsRaw
+        val devRot = deviceRotationDeg
+        val orient = computeCaptureOrientationDeg(devRot)
+        val capturedAvgLinY = lastPreviewAvgLinY
+        val previewSnap = lastPreviewSnapshot.get()
+        val ownerReader = stillReader
+        retainStillReaderForImage(ownerReader)
+
+        ioExecutor.execute {
+            try {
+                val stamp = SimpleDateFormat("yyyyMMdd_HHmmss_SSS", Locale.US).format(Date(captureTimestampMs))
+                val ext = if (isRaw) "dng" else "jpg"
+                val mime = if (isRaw) "image/x-adobe-dng" else "image/jpeg"
+                val fileName = "PM_$stamp.$ext"
+                val cacheDir = File(activity.cacheDir, "camera_captures").apply { mkdirs() }
+                val localFile = File(cacheDir, fileName)
+
+                val w = img.width
+                val h = img.height
+
+                if (isRaw) {
+                    val rawPhysRes: CaptureResult? = if (physId != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                        res.physicalCameraTotalResults[physId]
+                    } else if (physId != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                        @Suppress("DEPRECATION")
+                        res.physicalCameraResults[physId]
+                    } else {
+                        null
+                    }
+                    val physNeutral = rawPhysRes?.get(CaptureResult.SENSOR_NEUTRAL_COLOR_POINT)
+                    val physNeutralValid = physNeutral != null && physNeutral.size == 3 &&
+                        physNeutral.all { it.denominator != 0 && it.toDouble() > 1e-4 && it.toDouble().isFinite() }
+                    val physHasCoreExif = rawPhysRes != null &&
+                        rawPhysRes.get(CaptureResult.SENSOR_EXPOSURE_TIME) != null &&
+                        rawPhysRes.get(CaptureResult.SENSOR_SENSITIVITY) != null &&
+                        rawPhysRes.get(CaptureResult.LENS_FOCAL_LENGTH) != null &&
+                        rawPhysRes.get(CaptureResult.LENS_APERTURE) != null
+                    // Prefer logical TotalCaptureResult when physical sub-result omits EXIF metadata
+                    // so DngCreator writes complete ExposureTime/ISO/FNumber/FocalLength/DateTime tags;
+                    // physical AsShotNeutral is still preserved via patchDngAsShotNeutralInPlace below.
+                    val dngResult: CaptureResult = if (rawPhysRes != null && physNeutralValid && physHasCoreExif) {
+                        rawPhysRes
+                    } else {
+                        res
+                    }
+                    val wbSourceResult: CaptureResult = if (rawPhysRes != null && physNeutralValid) rawPhysRes else res
+
+                    val dng = DngCreator(chars, dngResult)
+                    dng.setOrientation(sensorOrientToExif(orient))
+                    dng.setDescription("Photon Meteor RAW")
+                    if (includeGps) {
+                        getLastKnownLocationSafe()?.let { dng.setLocation(it) }
+                    }
+                    previewSnap?.let { snap ->
+                        try {
+                            buildDngThumbnailBitmap(snap)?.let { bmp ->
+                                dng.setThumbnail(bmp)
+                                bmp.recycle()
+                            }
+                        } catch (_: Exception) {}
+                    }
+                    FileOutputStream(localFile).use { fos ->
+                        dng.writeImage(fos, img)
+                    }
+                    dng.close()
+                    try {
+                        ensureDngExifMetadataInPlace(
+                            dngFile = localFile,
+                            chars = chars,
+                            primaryResult = dngResult,
+                            fallbackResult = res,
+                            captureTimestampMs = captureTimestampMs,
+                        )
+                    } catch (_: Exception) {}
+
+                    // Pure metadata AWB alignment: if HAL's STILL_CAPTURE SENSOR_NEUTRAL_COLOR_POINT
+                    // is missing, degenerate, or jumped away from the live preview's converged AWB,
+                    // patch DNG Tag 0xC628 (AsShotNeutral) with the live preview's AWB neutral.
+                    try {
+                        val alignedNeutral = resolvePreviewAlignedAsShotNeutral(
+                            stillResult = wbSourceResult,
+                            previewNeutral = lastPreviewNeutral,
+                            previewGains = lastPreviewAwbGains,
+                        )
+                        val wbR = activeWbGainR
+                        val wbB = activeWbGainB
+                        val hasUserWb = abs(wbR - 1.0) > 0.005 || abs(wbB - 1.0) > 0.005
+                        // If DngCreator used logical `res` for full EXIF while physical neutral differed,
+                        // make sure physical neutral is patched into the DNG.
+                        var finalNeutral = alignedNeutral ?: if (wbSourceResult !== dngResult) {
+                            extractValidNeutral(wbSourceResult)
+                        } else {
+                            null
+                        }
+                        if (hasUserWb) {
+                            val baseNeutral = finalNeutral ?: extractValidNeutral(wbSourceResult)
+                            if (baseNeutral != null) {
+                                val adjR = baseNeutral[0] / wbR
+                                val adjG = baseNeutral[1]
+                                val adjB = baseNeutral[2] / wbB
+                                val mx = max(adjR, max(adjG, adjB)).coerceAtLeast(1e-6)
+                                finalNeutral = doubleArrayOf(adjR / mx, adjG / mx, adjB / mx)
+                            }
+                        }
+                        if (finalNeutral != null) {
+                            patchDngAsShotNeutralInPlace(localFile, finalNeutral)
+                        }
+                    } catch (_: Exception) {
+                    }
+                } else {
+                    val buf = img.planes[0].buffer
+                    val bytes = ByteArray(buf.remaining())
+                    buf.get(bytes)
+                    FileOutputStream(localFile).use { fos ->
+                        fos.write(bytes)
+                    }
+                    // Guard against OEM HALs that ignore JPEG_ORIENTATION or write inconsistent UTC/missing EXIF timestamps
+                    try {
+                        val jExif = ExifInterface(localFile.absolutePath)
+                        val curOri = jExif.getAttributeInt(
+                            ExifInterface.TAG_ORIENTATION,
+                            ExifInterface.ORIENTATION_UNDEFINED,
+                        )
+                        if (curOri == ExifInterface.ORIENTATION_UNDEFINED) {
+                            jExif.setAttribute(
+                                ExifInterface.TAG_ORIENTATION,
+                                sensorOrientToExif(orient).toString(),
+                            )
+                        }
+                        val localDtStr = SimpleDateFormat("yyyy:MM:dd HH:mm:ss", Locale.US).format(Date(captureTimestampMs))
+                        val tzOffMin = java.util.TimeZone.getDefault().getOffset(captureTimestampMs) / 60000
+                        val tzSign = if (tzOffMin >= 0) "+" else "-"
+                        val tzAbs = abs(tzOffMin)
+                        val tzOffsetStr = String.format(Locale.US, "%s%02d:%02d", tzSign, tzAbs / 60, tzAbs % 60)
+                        jExif.setAttribute(ExifInterface.TAG_DATETIME, localDtStr)
+                        jExif.setAttribute(ExifInterface.TAG_DATETIME_ORIGINAL, localDtStr)
+                        jExif.setAttribute(ExifInterface.TAG_DATETIME_DIGITIZED, localDtStr)
+                        jExif.setAttribute(ExifInterface.TAG_OFFSET_TIME, tzOffsetStr)
+                        jExif.setAttribute(ExifInterface.TAG_OFFSET_TIME_ORIGINAL, tzOffsetStr)
+                        jExif.setAttribute(ExifInterface.TAG_OFFSET_TIME_DIGITIZED, tzOffsetStr)
+                        jExif.saveAttributes()
+                    } catch (_: Exception) {}
+                }
+                img.close()
+
+                // Persist to Pictures/Photon Meteor/PMCamera on ioExecutor first so Flutter
+                // binds the real MediaStore content:// URI (onCaptureExposed has already unlocked
+                // the shutter button immediately, so this adds 0ms to shutter lag).
+                val mediaUri = try {
+                    saveCaptureToPicturesPhotonMeteor(localFile, fileName, mime, orient, captureTimestampMs)
+                } catch (e: Exception) {
+                    android.util.Log.e("PhotonCameraController", "saveCaptureToPicturesPhotonMeteor failed for $fileName: ${e.message}")
+                    ""
+                }
+                cb.invoke(
+                    mapOf(
+                        "uri" to mediaUri,
+                        "readablePath" to localFile.absolutePath,
+                        "displayName" to fileName,
+                        "isRaw" to isRaw,
+                        "width" to w,
+                        "height" to h,
+                        "deviceOrientation" to devRot,
+                        "previewAvgLinY" to capturedAvgLinY,
+                        "previewRgba" to previewSnap?.rgba,
+                        "previewFrameWidth" to (previewSnap?.width ?: 0),
+                        "previewFrameHeight" to (previewSnap?.height ?: 0),
+                        "capturedAtMs" to captureTimestampMs,
+                    ),
+                    null,
+                )
+            } catch (e: Exception) {
+                try { img.close() } catch (_: Exception) {}
+                cb.invoke(null, e.message ?: e.toString())
+            } finally {
+                releaseStillReaderForImage(ownerReader)
+            }
+        }
+    }
+
+
+    private fun extractValidNeutral(res: CaptureResult?): DoubleArray? {
+        val raw = res?.get(CaptureResult.SENSOR_NEUTRAL_COLOR_POINT) ?: return null
+        if (raw.size != 3) return null
+        val vals = DoubleArray(3)
+        for (i in 0 until 3) {
+            if (raw[i].denominator == 0) return null
+            val v = raw[i].toDouble()
+            if (!v.isFinite() || v <= 1e-4 || v > 16.0) return null
+            vals[i] = v
+        }
+        val g = vals[1]
+        return doubleArrayOf(vals[0] / g, 1.0, vals[2] / g)
+    }
+
+    private fun extractValidAwbGains(res: CaptureResult?): DoubleArray? {
+        val gains = res?.get(CaptureResult.COLOR_CORRECTION_GAINS) ?: return null
+        val r = gains.red.toDouble()
+        val g = 0.5 * (gains.greenEven.toDouble() + gains.greenOdd.toDouble())
+        val b = gains.blue.toDouble()
+        if (!r.isFinite() || !g.isFinite() || !b.isFinite() || r <= 1e-4 || g <= 1e-4 || b <= 1e-4) {
+            return null
+        }
+        return doubleArrayOf(r / g, 1.0, b / g)
+    }
+
+    private fun isDegenerateUnitRgb(v: DoubleArray): Boolean =
+        abs(v[0] - 1.0) < 0.025 && abs(v[1] - 1.0) < 0.025 && abs(v[2] - 1.0) < 0.025
+
+    /**
+     * Pure metadata-only AWB alignment between live preview and STILL_CAPTURE DNG.
+     * Avoids any gray-world or scene-color bias by comparing only HAL AWB metadata
+     * (SENSOR_NEUTRAL_COLOR_POINT and COLOR_CORRECTION_GAINS).
+     * Returns a DNG-scaled AsShotNeutral [nR, nG, nB] (max <= 1.0) only when patching is warranted.
+     */
+    private fun resolvePreviewAlignedAsShotNeutral(
+        stillResult: CaptureResult,
+        previewNeutral: DoubleArray?,
+        previewGains: DoubleArray?,
+    ): DoubleArray? {
+        val stillNeutral = extractValidNeutral(stillResult)
+        val previewGainsNeutral = previewGains?.takeIf { !isDegenerateUnitRgb(it) }?.let { g ->
+            doubleArrayOf(1.0 / g[0], 1.0, 1.0 / g[2])
+        }
+
+        // Cross-sensor protection: on logical multi-cam fallback where preview ran on Main (e.g.
+        // 12-bit DynBL ~256) while STILL RAW came from a different physical sensor (e.g. 10-bit
+        // telephoto DynBL ~64), NEVER overwrite the physical sensor's valid AsShotNeutral with
+        // the Main sensor's neutral!
+        val stillDynBl = stillResult.get(CaptureResult.SENSOR_DYNAMIC_BLACK_LEVEL)?.firstOrNull()?.toDouble()
+        val prevDynBl = lastPreviewDynBl
+        val dynBlMismatch = stillDynBl != null && prevDynBl != null &&
+            stillDynBl > 1.0 && prevDynBl > 1.0 &&
+            (max(stillDynBl, prevDynBl) / min(stillDynBl, prevDynBl) > 1.35)
+        val crossSensorMismatch = (activePhysicalCameraId != null && !lastPreviewNeutralIsPhysical) || dynBlMismatch
+
+        // Case 1: Live preview reported a valid, non-degenerate SENSOR_NEUTRAL_COLOR_POINT.
+        if (previewNeutral != null && !isDegenerateUnitRgb(previewNeutral)) {
+            if (crossSensorMismatch && stillNeutral != null && !isDegenerateUnitRgb(stillNeutral)) {
+                return null
+            }
+            val needPatch = stillNeutral == null ||
+                isDegenerateUnitRgb(stillNeutral) ||
+                abs(stillNeutral[0] - previewNeutral[0]) / max(previewNeutral[0], 1e-4) > 0.04 ||
+                abs(stillNeutral[2] - previewNeutral[2]) / max(previewNeutral[2], 1e-4) > 0.04
+            if (needPatch) {
+                val m = max(previewNeutral[0], max(previewNeutral[1], previewNeutral[2])).coerceAtLeast(1e-6)
+                return doubleArrayOf(previewNeutral[0] / m, previewNeutral[1] / m, previewNeutral[2] / m)
+            }
+            return null
+        }
+
+        // Case 2: Preview neutral was absent/unit, but preview COLOR_CORRECTION_GAINS are non-unit
+        // and stillNeutral is missing or stuck at unit [1,1,1].
+        if (previewGainsNeutral != null && (stillNeutral == null || isDegenerateUnitRgb(stillNeutral))) {
+            val m = max(previewGainsNeutral[0], max(previewGainsNeutral[1], previewGainsNeutral[2])).coerceAtLeast(1e-6)
+            return doubleArrayOf(
+                previewGainsNeutral[0] / m,
+                previewGainsNeutral[1] / m,
+                previewGainsNeutral[2] / m,
+            )
+        }
+        return null
+    }
+
+    /**
+     * Updates TIFF IFD0 Tag 0xC628 (AsShotNeutral, 3x RATIONAL) in-place inside a DNG file
+     * without disturbing any image data or other metadata tags.
+     */
+    /**
+     * Supplements standard TIFF IFD0 (Make/Model/Software/DateTime) and ExifIFD (0x8769)
+     * tags in-place inside a DNG file written by DngCreator, preserving all existing
+     * RAW image data, SubIFDs, color matrices, AsShotNeutral, and GPSIFD.
+     */
+    private fun ensureDngExifMetadataInPlace(
+        dngFile: File,
+        chars: CameraCharacteristics,
+        primaryResult: CaptureResult,
+        fallbackResult: CaptureResult?,
+        captureTimestampMs: Long = System.currentTimeMillis(),
+    ): Boolean {
+        if (!dngFile.exists() || dngFile.length() < 16L) return false
+
+        data class TiffEntry(
+            val tag: Int,
+            val type: Int,
+            val count: Int,
+            val rawValueOrOffset: ByteArray, // 4 bytes in file order
+        )
+
+        fun makeAscii(s: String): ByteArray {
+            val b = s.toByteArray(Charsets.US_ASCII)
+            return b + byteArrayOf(0)
+        }
+
+        fun makeShort(v: Int, order: ByteOrder): ByteArray =
+            ByteBuffer.allocate(2).order(order).putShort((v and 0xFFFF).toShort()).array()
+
+        fun makeRational(num: Long, den: Long, order: ByteOrder): ByteArray =
+            ByteBuffer.allocate(8).order(order)
+                .putInt(num.coerceIn(0L, 0xFFFFFFFFL).toInt())
+                .putInt(den.coerceIn(1L, 0xFFFFFFFFL).toInt())
+                .array()
+
+        fun makeSRational(num: Int, den: Int, order: ByteOrder): ByteArray =
+            ByteBuffer.allocate(8).order(order)
+                .putInt(num)
+                .putInt(if (den == 0) 1 else den)
+                .array()
+
+        fun readIfd(raf: RandomAccessFile, off: Long, order: ByteOrder): Pair<MutableList<TiffEntry>, Int> {
+            val entries = mutableListOf<TiffEntry>()
+            if (off <= 0L || off + 2L > raf.length()) return Pair(entries, 0)
+            raf.seek(off)
+            val cntBytes = ByteArray(2)
+            raf.readFully(cntBytes)
+            val count = ByteBuffer.wrap(cntBytes).order(order).short.toInt() and 0xFFFF
+            val eBuf = ByteArray(12)
+            for (i in 0 until count.coerceAtMost(512)) {
+                val pos = off + 2L + i * 12L
+                if (pos + 12L > raf.length()) break
+                raf.seek(pos)
+                raf.readFully(eBuf)
+                val bb = ByteBuffer.wrap(eBuf).order(order)
+                val tag = bb.getShort(0).toInt() and 0xFFFF
+                val type = bb.getShort(2).toInt() and 0xFFFF
+                val cnt = bb.getInt(4)
+                val raw4 = eBuf.copyOfRange(8, 12)
+                entries.add(TiffEntry(tag, type, cnt, raw4))
+            }
+            var nextIfd = 0
+            val nextPos = off + 2L + count * 12L
+            if (nextPos + 4L <= raf.length()) {
+                raf.seek(nextPos)
+                val nb = ByteArray(4)
+                raf.readFully(nb)
+                nextIfd = ByteBuffer.wrap(nb).order(order).getInt(0)
+            }
+            return Pair(entries, nextIfd)
+        }
+
+        RandomAccessFile(dngFile, "rw").use { raf ->
+            val hdr = ByteArray(8)
+            raf.seek(0L)
+            raf.readFully(hdr)
+            val order = when {
+                hdr[0] == 'I'.code.toByte() && hdr[1] == 'I'.code.toByte() -> ByteOrder.LITTLE_ENDIAN
+                hdr[0] == 'M'.code.toByte() && hdr[1] == 'M'.code.toByte() -> ByteOrder.BIG_ENDIAN
+                else -> return false
+            }
+            val hb = ByteBuffer.wrap(hdr).order(order)
+            if ((hb.getShort(2).toInt() and 0xFFFF) != 42) return false
+            val ifd0Off = hb.getInt(4).toLong() and 0xFFFFFFFFL
+            val (ifd0, ifd0Next) = readIfd(raf, ifd0Off, order)
+            if (ifd0.isEmpty()) return false
+
+            val existingExifEntry = ifd0.firstOrNull { it.tag == 0x8769 }
+            val existingExifOff = existingExifEntry?.let {
+                ByteBuffer.wrap(it.rawValueOrOffset).order(order).getInt(0).toLong() and 0xFFFFFFFFL
+            } ?: 0L
+            val (exifIfd, _) = if (existingExifOff > 0L) readIfd(raf, existingExifOff, order) else Pair(mutableListOf(), 0)
+
+            val appendedBlobs = mutableListOf<ByteArray>()
+            var appendCursor = raf.length()
+            if (appendCursor % 2L == 1L) {
+                appendedBlobs.add(byteArrayOf(0))
+                appendCursor += 1L
+            }
+
+            fun allocEntry(tag: Int, type: Int, count: Int, data: ByteArray): TiffEntry {
+                return if (data.size <= 4) {
+                    val inline = ByteArray(4)
+                    data.copyInto(inline, 0, 0, data.size)
+                    TiffEntry(tag, type, count, inline)
+                } else {
+                    val off = appendCursor
+                    appendedBlobs.add(data)
+                    appendCursor += data.size
+                    if (data.size % 2 == 1) {
+                        appendedBlobs.add(byteArrayOf(0))
+                        appendCursor += 1L
+                    }
+                    val offBytes = ByteBuffer.allocate(4).order(order).putInt(off.toInt()).array()
+                    TiffEntry(tag, type, count, offBytes)
+                }
+            }
+
+            val nowStr = SimpleDateFormat("yyyy:MM:dd HH:mm:ss", Locale.US).format(Date(captureTimestampMs))
+            val tzOffMin = java.util.TimeZone.getDefault().getOffset(captureTimestampMs) / 60000
+            val tzSign = if (tzOffMin >= 0) "+" else "-"
+            val tzAbs = abs(tzOffMin)
+            val tzOffsetStr = String.format(Locale.US, "%s%02d:%02d", tzSign, tzAbs / 60, tzAbs % 60)
+            val makeStr = Build.MANUFACTURER.ifBlank { "Android" }
+            val modelStr = Build.MODEL.ifBlank { "Camera" }
+
+            fun putIfMissing(list: MutableList<TiffEntry>, tag: Int, type: Int, count: Int, data: ByteArray) {
+                if (list.none { it.tag == tag }) {
+                    list.add(allocEntry(tag, type, count, data))
+                }
+            }
+
+            fun putOrReplace(list: MutableList<TiffEntry>, tag: Int, type: Int, count: Int, data: ByteArray) {
+                val entry = allocEntry(tag, type, count, data)
+                val idx = list.indexOfFirst { it.tag == tag }
+                if (idx >= 0) {
+                    list[idx] = entry
+                } else {
+                    list.add(entry)
+                }
+            }
+
+            val makeBytes = makeAscii(makeStr)
+            val modelBytes = makeAscii(modelStr)
+            val swBytes = makeAscii("Photon Meteor")
+            val dtBytes = makeAscii(nowStr)
+            val tzBytes = makeAscii(tzOffsetStr)
+            putIfMissing(ifd0, 0x010F, 2, makeBytes.size, makeBytes)
+            putIfMissing(ifd0, 0x0110, 2, modelBytes.size, modelBytes)
+            putIfMissing(ifd0, 0x0131, 2, swBytes.size, swBytes)
+            // Always overwrite DateTime with authoritative shutter local time (prevents DngCreator UTC drift)
+            putOrReplace(ifd0, 0x0132, 2, dtBytes.size, dtBytes)
+            val hasSubIfds = ifd0.any { it.tag == 0x014A }
+            val newSubfileType = ifd0.firstOrNull { it.tag == 0x00FE }?.let {
+                ByteBuffer.wrap(it.rawValueOrOffset).order(order).getInt(0)
+            } ?: 0
+            val ifd0IsRawImage = !hasSubIfds || newSubfileType == 0
+            if (ifd0IsRawImage) {
+                buildDngWarpRectilinearOpcodeList3(chars, primaryResult, fallbackResult)?.let { opBytes ->
+                    var wroteOpcode3 = false
+                    val existingIdx = ifd0.indexOfFirst { it.tag == 0xC74E }
+                    if (existingIdx < 0) {
+                        ifd0.add(allocEntry(0xC74E, 7, opBytes.size, opBytes))
+                        wroteOpcode3 = true
+                    } else {
+                        val existingEntry = ifd0[existingIdx]
+                        val existingLen = existingEntry.count
+                        val existingOff = ByteBuffer.wrap(existingEntry.rawValueOrOffset).order(order).getInt(0).toLong() and 0xFFFFFFFFL
+                        if (existingLen >= 4 && existingOff > 0L && existingOff + existingLen <= raf.length()) {
+                            val existingBytes = ByteArray(existingLen)
+                            raf.seek(existingOff)
+                            raf.readFully(existingBytes)
+                            if (!opcodeList3ContainsWarp(existingBytes)) {
+                                val merged = mergeOpcodeList3(existingBytes, opBytes)
+                                if (merged != null) {
+                                    ifd0[existingIdx] = allocEntry(0xC74E, 7, merged.size, merged)
+                                    wroteOpcode3 = true
+                                }
+                            }
+                        }
+                    }
+                    if (wroteOpcode3) {
+                        val verIdx = ifd0.indexOfFirst { it.tag == 0xC612 }
+                        if (verIdx >= 0) {
+                            val v = ifd0[verIdx].rawValueOrOffset
+                            val major = v[0].toInt() and 0xFF
+                            val minor = v[1].toInt() and 0xFF
+                            if (major < 1 || (major == 1 && minor < 3)) {
+                                ifd0[verIdx] = TiffEntry(0xC612, 1, 4, byteArrayOf(1, 4, 0, 0))
+                            }
+                        }
+                    }
+                }
+            }
+
+            val expNs = primaryResult.get(CaptureResult.SENSOR_EXPOSURE_TIME)
+                ?: fallbackResult?.get(CaptureResult.SENSOR_EXPOSURE_TIME)
+                ?: lastAeExposureNs.takeIf { it > 0L }
+            val rawIso = primaryResult.get(CaptureResult.SENSOR_SENSITIVITY)
+                ?: fallbackResult?.get(CaptureResult.SENSOR_SENSITIVITY)
+                ?: lastAeIso.takeIf { it > 0 }
+            val boost = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                primaryResult.get(CaptureResult.CONTROL_POST_RAW_SENSITIVITY_BOOST)
+                    ?: fallbackResult?.get(CaptureResult.CONTROL_POST_RAW_SENSITIVITY_BOOST)
+                    ?: 100
+            } else 100
+            val effIso = rawIso?.let { (it.toDouble() * (boost.coerceIn(100, 1600) / 100.0)).roundToInt().coerceIn(1, 65535) }
+            val fNum = primaryResult.get(CaptureResult.LENS_APERTURE)
+                ?: fallbackResult?.get(CaptureResult.LENS_APERTURE)
+                ?: chars.get(CameraCharacteristics.LENS_INFO_AVAILABLE_APERTURES)?.firstOrNull()
+            val focalMm = primaryResult.get(CaptureResult.LENS_FOCAL_LENGTH)
+                ?: fallbackResult?.get(CaptureResult.LENS_FOCAL_LENGTH)
+                ?: chars.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS)?.firstOrNull()
+
+            if (expNs != null && expNs > 0L) {
+                val expUs = (expNs / 1000L).coerceAtLeast(1L)
+                putIfMissing(exifIfd, 0x829A, 5, 1, makeRational(expUs, 1_000_000L, order))
+                val expSec = expNs / 1_000_000_000.0
+                val tv = (-log2(expSec.coerceAtLeast(1e-7)) * 1000.0).roundToInt()
+                putIfMissing(exifIfd, 0x9201, 10, 1, makeSRational(tv, 1000, order))
+            }
+            if (fNum != null && fNum > 0f) {
+                putIfMissing(exifIfd, 0x829D, 5, 1, makeRational((fNum * 100.0).roundToInt().toLong(), 100L, order))
+                val av = (2.0 * log2(fNum.toDouble()) * 1000.0).roundToInt().coerceAtLeast(0)
+                putIfMissing(exifIfd, 0x9202, 5, 1, makeRational(av.toLong(), 1000L, order))
+            }
+            putIfMissing(exifIfd, 0x8822, 3, 1, makeShort(if (manualShutterNs != null) 1 else 2, order))
+            if (effIso != null) {
+                putIfMissing(exifIfd, 0x8827, 3, 1, makeShort(effIso, order))
+            }
+            putOrReplace(exifIfd, 0x9003, 2, dtBytes.size, dtBytes)
+            putOrReplace(exifIfd, 0x9004, 2, dtBytes.size, dtBytes)
+            putOrReplace(exifIfd, 0x9010, 2, tzBytes.size, tzBytes)
+            putOrReplace(exifIfd, 0x9011, 2, tzBytes.size, tzBytes)
+            putOrReplace(exifIfd, 0x9012, 2, tzBytes.size, tzBytes)
+            val evStep = chars.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_STEP)?.toDouble() ?: (1.0 / 3.0)
+            val evBiasMilli = (evSteps * evStep * 1000.0).roundToInt()
+            putIfMissing(exifIfd, 0x9204, 10, 1, makeSRational(evBiasMilli, 1000, order))
+            if (focalMm != null && focalMm > 0f) {
+                putIfMissing(exifIfd, 0x920A, 5, 1, makeRational((focalMm * 100.0).roundToInt().toLong(), 100L, order))
+                val physSize = chars.get(CameraCharacteristics.SENSOR_INFO_PHYSICAL_SIZE)
+                if (physSize != null && physSize.width > 0f && physSize.height > 0f) {
+                    val diag35 = hypot(36.0, 24.0)
+                    val diagSensor = hypot(physSize.width.toDouble(), physSize.height.toDouble())
+                    val eq35 = (focalMm * (diag35 / diagSensor)).roundToInt().coerceIn(1, 2000)
+                    putIfMissing(exifIfd, 0xA405, 3, 1, makeShort(eq35, order))
+                }
+                val lensModel = "$modelStr ${String.format(Locale.US, "%.1f", focalMm)}mm" +
+                    (if (fNum != null && fNum > 0f) " f/${String.format(Locale.US, "%.1f", fNum)}" else "")
+                val lmBytes = makeAscii(makeStr)
+                val lmodBytes = makeAscii(lensModel)
+                putIfMissing(exifIfd, 0xA433, 2, lmBytes.size, lmBytes)
+                putIfMissing(exifIfd, 0xA434, 2, lmodBytes.size, lmodBytes)
+            }
+
+            // Write new ExifIFD block at appendCursor
+            exifIfd.sortBy { it.tag }
+            val newExifOff = appendCursor
+            val exifTableSize = 2 + exifIfd.size * 12 + 4
+            val exifBuf = ByteBuffer.allocate(exifTableSize).order(order)
+            exifBuf.putShort(exifIfd.size.toShort())
+            for (e in exifIfd) {
+                exifBuf.putShort(e.tag.toShort())
+                exifBuf.putShort(e.type.toShort())
+                exifBuf.putInt(e.count)
+                exifBuf.put(e.rawValueOrOffset)
+            }
+            exifBuf.putInt(0)
+            appendedBlobs.add(exifBuf.array())
+            appendCursor += exifTableSize
+
+            // Update or insert IFD0 tag 0x8769 (ExifIFD pointer)
+            ifd0.removeAll { it.tag == 0x8769 }
+            val exifPtrBytes = ByteBuffer.allocate(4).order(order).putInt(newExifOff.toInt()).array()
+            ifd0.add(TiffEntry(0x8769, 4, 1, exifPtrBytes))
+            ifd0.sortBy { it.tag }
+
+            // Write new IFD0 block at appendCursor
+            val newIfd0Off = appendCursor
+            val ifd0TableSize = 2 + ifd0.size * 12 + 4
+            val ifd0Buf = ByteBuffer.allocate(ifd0TableSize).order(order)
+            ifd0Buf.putShort(ifd0.size.toShort())
+            for (e in ifd0) {
+                ifd0Buf.putShort(e.tag.toShort())
+                ifd0Buf.putShort(e.type.toShort())
+                ifd0Buf.putInt(e.count)
+                ifd0Buf.put(e.rawValueOrOffset)
+            }
+            ifd0Buf.putInt(ifd0Next)
+            appendedBlobs.add(ifd0Buf.array())
+
+            // Flush appended blobs to end of file, then atomically update IFD0 offset at header[4..8]
+            raf.seek(raf.length())
+            for (b in appendedBlobs) {
+                raf.write(b)
+            }
+            val ptrBuf = ByteBuffer.allocate(4).order(order).putInt(newIfd0Off.toInt()).array()
+            raf.seek(4L)
+            raf.write(ptrBuf)
+            return true
+        }
+    }
+
+    private fun patchDngAsShotNeutralInPlace(dngFile: File, neutral: DoubleArray): Boolean {
+        if (!dngFile.exists() || neutral.size != 3) return false
+        RandomAccessFile(dngFile, "rw").use { raf ->
+            if (raf.length() < 16L) return false
+            val hdr = ByteArray(8)
+            raf.seek(0L)
+            raf.readFully(hdr)
+            val order = when {
+                hdr[0] == 'I'.code.toByte() && hdr[1] == 'I'.code.toByte() -> ByteOrder.LITTLE_ENDIAN
+                hdr[0] == 'M'.code.toByte() && hdr[1] == 'M'.code.toByte() -> ByteOrder.BIG_ENDIAN
+                else -> return false
+            }
+            val hb = ByteBuffer.wrap(hdr).order(order)
+            val magic = hb.getShort(2).toInt() and 0xFFFF
+            if (magic != 42) return false
+            val ifdOffset = hb.getInt(4).toLong() and 0xFFFFFFFFL
+            if (ifdOffset <= 0L || ifdOffset + 2L >= raf.length()) return false
+
+            val countBytes = ByteArray(2)
+            raf.seek(ifdOffset)
+            raf.readFully(countBytes)
+            val entryCount = ByteBuffer.wrap(countBytes).order(order).short.toInt() and 0xFFFF
+            val entryBuf = ByteArray(12)
+            for (i in 0 until entryCount) {
+                val pos = ifdOffset + 2L + i * 12L
+                if (pos + 12L > raf.length()) break
+                raf.seek(pos)
+                raf.readFully(entryBuf)
+                val eb = ByteBuffer.wrap(entryBuf).order(order)
+                val tag = eb.getShort(0).toInt() and 0xFFFF
+                if (tag == 0xC628) {
+                    val type = eb.getShort(2).toInt() and 0xFFFF
+                    val count = eb.getInt(4)
+                    val valueOffset = eb.getInt(8).toLong() and 0xFFFFFFFFL
+                    // Type 5 = RATIONAL (2x uint32), count = 3 => 24 bytes
+                    if (type == 5 && count == 3 && valueOffset + 24L <= raf.length()) {
+                        val out = ByteBuffer.allocate(24).order(order)
+                        val denom = 1_000_000
+                        for (c in 0 until 3) {
+                            val num = (neutral[c].coerceIn(0.01, 10.0) * denom).roundToInt().coerceAtLeast(1)
+                            out.putInt(num)
+                            out.putInt(denom)
+                        }
+                        raf.seek(valueOffset)
+                        raf.write(out.array())
+                        return true
+                    }
+                }
+            }
+        }
+        return false
+    }
+
+    private fun computeCaptureOrientationDeg(devRot: Int = deviceRotationDeg): Int {
+        return if (activeLensFacing == CameraCharacteristics.LENS_FACING_FRONT) {
+            (sensorOrientation - devRot + 360) % 360
+        } else {
+            (sensorOrientation + devRot) % 360
+        }
+    }
+
+    private fun isAfSupported(chars: CameraCharacteristics?): Boolean {
+        if (chars == null) return true
+        val minFocus = chars.get(CameraCharacteristics.LENS_INFO_MINIMUM_FOCUS_DISTANCE)
+        if (minFocus != null && minFocus <= 0f) return false
+        val modes = chars.get(CameraCharacteristics.CONTROL_AF_AVAILABLE_MODES) ?: return false
+        return modes.any { it != CameraMetadata.CONTROL_AF_MODE_OFF }
+    }
+
+    /**
+     * Converts Android Camera2 LENS_DISTORTION ([k1, k2, k3, p1, p2]) + LENS_INTRINSIC_CALIBRATION
+     * into an Adobe DNG 1.3 OpcodeList3 (Tag 0xC74E) containing WarpRectilinear (Opcode ID=1, optional, big-endian).
+     * Returns null if coefficients are missing, all-zero, or out of safe optical bounds.
+     */
+    private fun pickNonZeroDistortion(
+        chars: CameraCharacteristics,
+        primaryResult: CaptureResult?,
+        fallbackResult: CaptureResult?,
+    ): Pair<FloatArray, String>? {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.P) return null
+        val candidates = listOf(
+            "primaryResult" to primaryResult?.get(CaptureResult.LENS_DISTORTION),
+            "fallbackResult" to fallbackResult?.get(CaptureResult.LENS_DISTORTION),
+            "characteristics" to chars.get(CameraCharacteristics.LENS_DISTORTION),
+        )
+        for ((srcName, arr) in candidates) {
+            if (arr != null && arr.size >= 5 && arr.all { it.isFinite() }) {
+                val maxCoeff = max(
+                    max(abs(arr[0].toDouble()), abs(arr[1].toDouble())),
+                    max(abs(arr[2].toDouble()), max(abs(arr[3].toDouble()), abs(arr[4].toDouble())))
+                )
+                if (maxCoeff >= 1e-5) {
+                    return arr to srcName
+                }
+            }
+        }
+        return null
+    }
+
+    private fun pickValidIntrinsics(
+        chars: CameraCharacteristics,
+        primaryResult: CaptureResult?,
+        fallbackResult: CaptureResult?,
+        active: Rect,
+    ): Pair<DoubleArray, String>? {
+        val candidates = listOf(
+            "primaryResult" to primaryResult?.get(CaptureResult.LENS_INTRINSIC_CALIBRATION),
+            "fallbackResult" to fallbackResult?.get(CaptureResult.LENS_INTRINSIC_CALIBRATION),
+            "characteristics" to chars.get(CameraCharacteristics.LENS_INTRINSIC_CALIBRATION),
+        )
+        for ((srcName, arr) in candidates) {
+            if (arr != null && arr.size >= 4 && arr.all { it.isFinite() } && arr[0] > 10f && arr[1] > 10f) {
+                return doubleArrayOf(arr[0].toDouble(), arr[1].toDouble(), arr[2].toDouble(), arr[3].toDouble()) to srcName
+            }
+        }
+        // Fallback: derive equivalent pinhole fx/fy/cx/cy from focal length + physical sensor size
+        val focalMm = primaryResult?.get(CaptureResult.LENS_FOCAL_LENGTH)
+            ?: fallbackResult?.get(CaptureResult.LENS_FOCAL_LENGTH)
+            ?: chars.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS)?.firstOrNull()
+        val physSize = chars.get(CameraCharacteristics.SENSOR_INFO_PHYSICAL_SIZE)
+        if (focalMm != null && focalMm > 0.1f && physSize != null && physSize.width > 0.1f && physSize.height > 0.1f) {
+            val fx = (focalMm.toDouble() * active.width().toDouble()) / physSize.width.toDouble()
+            val fy = (focalMm.toDouble() * active.height().toDouble()) / physSize.height.toDouble()
+            val cx = active.left.toDouble() + active.width().toDouble() * 0.5
+            val cy = active.top.toDouble() + active.height().toDouble() * 0.5
+            if (fx > 10.0 && fy > 10.0 && fx.isFinite() && fy.isFinite()) {
+                return doubleArrayOf(fx, fy, cx, cy) to "focal_fallback"
+            }
+        }
+        return null
+    }
+
+    private fun opcodeList3ContainsWarp(bytes: ByteArray): Boolean {
+        if (bytes.size < 4) return false
+        val bb = ByteBuffer.wrap(bytes).order(ByteOrder.BIG_ENDIAN)
+        val numOpcodes = bb.getInt(0)
+        if (numOpcodes <= 0 || numOpcodes > 64) return false
+        var pos = 4
+        for (i in 0 until numOpcodes) {
+            if (pos + 16 > bytes.size) break
+            val opcodeId = bb.getInt(pos)
+            val paramSize = bb.getInt(pos + 12)
+            if (opcodeId == 1 || opcodeId == 2 || opcodeId == 14) return true
+            if (paramSize < 0 || pos + 16 + paramSize > bytes.size) break
+            pos += 16 + paramSize
+        }
+        return false
+    }
+
+    private fun mergeOpcodeList3(existing: ByteArray, singleNew: ByteArray): ByteArray? {
+        if (existing.size < 4 || singleNew.size <= 4) return null
+        val existingCount = ByteBuffer.wrap(existing, 0, 4).order(ByteOrder.BIG_ENDIAN).int
+        val newCount = ByteBuffer.wrap(singleNew, 0, 4).order(ByteOrder.BIG_ENDIAN).int
+        if (existingCount < 0 || existingCount > 60 || newCount <= 0) return null
+        val out = ByteArray(existing.size + (singleNew.size - 4))
+        ByteBuffer.wrap(out, 0, 4).order(ByteOrder.BIG_ENDIAN).putInt(existingCount + newCount)
+        existing.copyInto(out, 4, 4, existing.size)
+        singleNew.copyInto(out, existing.size, 4, singleNew.size)
+        return out
+    }
+
+    private fun buildDngWarpRectilinearOpcodeList3(
+        chars: CameraCharacteristics,
+        primaryResult: CaptureResult?,
+        fallbackResult: CaptureResult?,
+    ): ByteArray? {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.P) return null
+        val (dist, _) = pickNonZeroDistortion(chars, primaryResult, fallbackResult) ?: return null
+        val k1 = dist[0].toDouble()
+        val k2 = dist[1].toDouble()
+        val k3 = dist[2].toDouble()
+        val p1 = dist[3].toDouble()
+        val p2 = dist[4].toDouble()
+
+        val active = chars.get(CameraCharacteristics.SENSOR_INFO_PRE_CORRECTION_ACTIVE_ARRAY_SIZE)
+            ?: chars.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE)
+            ?: return null
+        if (active.width() <= 0 || active.height() <= 0) return null
+
+        val (intr, _) = pickValidIntrinsics(chars, primaryResult, fallbackResult, active) ?: return null
+        val fx = intr[0]
+        val fy = intr[1]
+        val cx = intr[2]
+        val cy = intr[3]
+
+        val cxNorm = ((cx - active.left.toDouble()) / active.width().toDouble()).coerceIn(0.2, 0.8)
+        val cyNorm = ((cy - active.top.toDouble()) / active.height().toDouble()).coerceIn(0.2, 0.8)
+        val mx = max(cx - active.left.toDouble(), active.right.toDouble() - cx)
+        val my = max(cy - active.top.toDouble(), active.bottom.toDouble() - cy)
+        val mPx = hypot(mx, my)
+        val fAvg = 0.5 * (fx + fy)
+        val s = (mPx / fAvg).coerceIn(0.1, 3.0)
+        val s2 = s * s
+        val s4 = s2 * s2
+        val s6 = s4 * s2
+
+        val kr0 = 1.0
+        val kr1 = k1 * s2
+        val kr2 = k2 * s4
+        val kr3 = k3 * s6
+        val kt0 = p1 * s
+        val kt1 = p2 * s
+
+        // Sanity guard: verify radial scale stays within [0.75, 1.35] across r in [0, 1]
+        for (i in 0..16) {
+            val r = i / 16.0
+            val r2 = r * r
+            val sc = kr0 + kr1 * r2 + kr2 * r2 * r2 + kr3 * r2 * r2 * r2
+            if (!sc.isFinite() || sc < 0.75 || sc > 1.35) return null
+        }
+
+        // Adobe DNG OpcodeList3 (always BIG_ENDIAN): 4 (count) + 16 (opcode header) + 68 (WarpRectilinear params) = 88 bytes
+        val buf = ByteBuffer.allocate(88).order(ByteOrder.BIG_ENDIAN)
+        buf.putInt(1) // numOpcodes
+        buf.putInt(1) // Opcode ID = 1 (Adobe DNG 1.3 WarpRectilinear)
+        buf.putInt(0x01030000) // DNG spec version 1.3.0.0
+        buf.putInt(1) // flags = 1 (Optional: external readers without WarpRectilinear safely skip it)
+        buf.putInt(68) // paramSize = 4 (planes) + 48 (6 doubles) + 16 (cx, cy)
+        buf.putInt(1) // planes = 1 (shared across R/G/B)
+        buf.putDouble(kr0)
+        buf.putDouble(kr1)
+        buf.putDouble(kr2)
+        buf.putDouble(kr3)
+        buf.putDouble(kt0)
+        buf.putDouble(kt1)
+        buf.putDouble(cxNorm)
+        buf.putDouble(cyNorm)
+        return buf.array()
+    }
+
+    private fun appendDistortionDiag(
+        sb: StringBuilder,
+        chars: CameraCharacteristics,
+        primaryRes: CaptureResult?,
+        fallbackRes: CaptureResult?,
+    ) {
+        sb.appendLine("--- Lens Distortion Capability & Metadata ---")
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.P) {
+            sb.appendLine("  API < 28 (LENS_DISTORTION unavailable)")
+            return
+        }
+        val modes = chars.get(CameraCharacteristics.DISTORTION_CORRECTION_AVAILABLE_MODES)
+        val modeNames = modes?.map {
+            when (it) {
+                CameraMetadata.DISTORTION_CORRECTION_MODE_OFF -> "OFF"
+                CameraMetadata.DISTORTION_CORRECTION_MODE_FAST -> "FAST"
+                CameraMetadata.DISTORTION_CORRECTION_MODE_HIGH_QUALITY -> "HIGH_QUALITY"
+                else -> it.toString()
+            }
+        }?.joinToString(",") ?: "none"
+        val pickedDist = pickNonZeroDistortion(chars, primaryRes, fallbackRes)
+        val activeArr = chars.get(CameraCharacteristics.SENSOR_INFO_PRE_CORRECTION_ACTIVE_ARRAY_SIZE)
+            ?: chars.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE)
+        val pickedIntr = if (activeArr != null && activeArr.width() > 0 && activeArr.height() > 0) {
+            pickValidIntrinsics(chars, primaryRes, fallbackRes, activeArr)
+        } else null
+        val preArr = chars.get(CameraCharacteristics.SENSOR_INFO_PRE_CORRECTION_ACTIVE_ARRAY_SIZE)
+        val opBytes = buildDngWarpRectilinearOpcodeList3(chars, primaryRes, fallbackRes)
+        val distStr = pickedDist?.first?.joinToString(", ") { String.format(Locale.US, "%.5f", it) } ?: "null/zero"
+        val intrStr = pickedIntr?.first?.joinToString(", ") { String.format(Locale.US, "%.1f", it) } ?: "null/zero"
+        val preStr = if (preArr != null) "${preArr.width()}x${preArr.height()}" else "null"
+        sb.appendLine("  DistortionModes=[$modeNames] | PreCorrectionArray=$preStr | OpcodeList3Ready=${opBytes != null} (${opBytes?.size ?: 0}B)")
+        sb.appendLine("  LENS_DISTORTION(${pickedDist?.second ?: "none"})=[$distStr]")
+        sb.appendLine("  LENS_INTRINSIC_CALIBRATION(${pickedIntr?.second ?: "none"})=[$intrStr]")
+    }
+
+    private fun sensorOrientToExif(deg: Int): Int = when (deg) {
+        90 -> ExifInterface.ORIENTATION_ROTATE_90
+        180 -> ExifInterface.ORIENTATION_ROTATE_180
+        270 -> ExifInterface.ORIENTATION_ROTATE_270
+        else -> ExifInterface.ORIENTATION_NORMAL
+    }
+
+    private fun buildDngThumbnailBitmap(snap: SubPreviewFrame): Bitmap? {
+        if (snap.width <= 0 || snap.height <= 0 || snap.rgba.size < snap.width * snap.height * 4) return null
+        val bmp = Bitmap.createBitmap(snap.width, snap.height, Bitmap.Config.ARGB_8888)
+        bmp.copyPixelsFromBuffer(ByteBuffer.wrap(snap.rgba))
+        return bmp
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun warmUpLocationAsync() {
+        val fine = ContextCompat.checkSelfPermission(activity, Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED
+        val coarse = ContextCompat.checkSelfPermission(activity, Manifest.permission.ACCESS_COARSE_LOCATION) == PackageManager.PERMISSION_GRANTED
+        if (!fine && !coarse) return
+        val lm = activity.getSystemService(Context.LOCATION_SERVICE) as? LocationManager ?: return
+        val existing = getLastKnownLocationSafe()
+        if (existing != null) {
+            cachedLocation = existing
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            try { locationCancelSignal?.cancel() } catch (_: Exception) {}
+            val signal = CancellationSignal()
+            locationCancelSignal = signal
+            val provider = when {
+                fine && lm.isProviderEnabled(LocationManager.GPS_PROVIDER) -> LocationManager.GPS_PROVIDER
+                lm.isProviderEnabled(LocationManager.NETWORK_PROVIDER) -> LocationManager.NETWORK_PROVIDER
+                else -> LocationManager.PASSIVE_PROVIDER
+            }
+            try {
+                lm.getCurrentLocation(provider, signal, ioExecutor) { loc ->
+                    if (loc != null) {
+                        val cur = cachedLocation
+                        if (cur == null || loc.time >= cur.time) {
+                            cachedLocation = loc
+                        }
+                    }
+                }
+            } catch (_: Exception) {}
+        }
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun getLastKnownLocationSafe(): Location? {
+        val fine = ContextCompat.checkSelfPermission(activity, Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED
+        val coarse = ContextCompat.checkSelfPermission(activity, Manifest.permission.ACCESS_COARSE_LOCATION) == PackageManager.PERMISSION_GRANTED
+        if (!fine && !coarse) return null
+        val lm = activity.getSystemService(Context.LOCATION_SERVICE) as? LocationManager ?: return null
+        val providers = listOf(LocationManager.GPS_PROVIDER, LocationManager.NETWORK_PROVIDER, LocationManager.PASSIVE_PROVIDER)
+        var best: Location? = cachedLocation
+        for (p in providers) {
+            try {
+                val loc = lm.getLastKnownLocation(p) ?: continue
+                if (best == null || loc.time > best.time) {
+                    best = loc
+                }
+            } catch (_: Exception) {
+            }
+        }
+        if (best != null) cachedLocation = best
+        return best
+    }
+
+    private fun saveCaptureToPicturesPhotonMeteor(
+        srcFile: File,
+        fileName: String,
+        mimeType: String,
+        orientationDeg: Int = 0,
+        captureTimestampMs: Long = System.currentTimeMillis(),
+    ): String {
+        val resolver = activity.contentResolver
+        val nowMs = captureTimestampMs.takeIf { it > 0L } ?: System.currentTimeMillis()
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val values = ContentValues().apply {
+                put(MediaStore.MediaColumns.DISPLAY_NAME, fileName)
+                put(MediaStore.MediaColumns.MIME_TYPE, mimeType)
+                put(MediaStore.MediaColumns.RELATIVE_PATH, "${Environment.DIRECTORY_PICTURES}/Photon Meteor/PMCamera")
+                put(MediaStore.Images.Media.DATE_TAKEN, nowMs)
+                put(MediaStore.Images.Media.ORIENTATION, orientationDeg)
+                put(MediaStore.MediaColumns.IS_PENDING, 1)
+            }
+            val collection = MediaStore.Images.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
+            val uri: Uri = resolver.insert(collection, values)
+                ?: throw IllegalStateException("MediaStore insert returned null for $fileName")
+            try {
+                resolver.openOutputStream(uri)?.use { out ->
+                    srcFile.inputStream().use { inp -> inp.copyTo(out) }
+                } ?: throw IllegalStateException("Cannot open output stream for $uri")
+                val done = ContentValues().apply {
+                    put(MediaStore.MediaColumns.IS_PENDING, 0)
+                }
+                resolver.update(uri, done, null, null)
+                try {
+                    val ts = ContentValues().apply {
+                        put(MediaStore.Images.Media.DATE_TAKEN, nowMs)
+                    }
+                    resolver.update(uri, ts, null, null)
+                } catch (_: Exception) {}
+            } catch (e: Exception) {
+                resolver.delete(uri, null, null)
+                throw e
+            }
+            return uri.toString()
+        } else {
+            @Suppress("DEPRECATION")
+            val dir = File(
+                Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_PICTURES),
+                "Photon Meteor/PMCamera",
+            )
+            if (!dir.exists()) dir.mkdirs()
+            val dst = File(dir, fileName)
+            srcFile.copyTo(dst, overwrite = true)
+            return dst.absolutePath
+        }
+    }
+
+    fun closeCamera(result: MethodChannel.Result? = null, expectedGeneration: Long? = null) {
+        if (expectedGeneration != null && expectedGeneration > 0L) {
+            // Atomic CAS guard: if a newer page/session has already opened the camera,
+            // ignore this stale close request from a departing route's dispose().
+            if (!openGeneration.compareAndSet(expectedGeneration, expectedGeneration + 1L)) {
+                activity.runOnUiThread { result?.success(false) }
+                return
+            }
+        } else {
+            openGeneration.incrementAndGet()
+        }
+        activity.runOnUiThread { stopOrientationListenerOnUi() }
+        val handler = cameraHandler
+        if (handler == null) {
+            resetExposureAndAfStateForNewSession()
+            activity.runOnUiThread { result?.success(true) }
+            return
+        }
+        handler.post {
+            // Reset all manual exposure, EV, and AF/AE lock state when exiting the camera so
+            // every subsequent entry starts fresh in Auto AE rather than inheriting a locked session.
+            resetExposureAndAfStateForNewSession()
+            // Keep textureEntry alive across normal close/reopen cycles to eliminate
+            // cross-thread SurfaceTexture release races ("Surface was abandoned").
+            // textureEntry is released only in dispose() when the Activity tears down.
+            closeCameraInternal(releaseTexture = false)
+            activity.runOnUiThread { result?.success(true) }
+        }
+    }
+
+    private fun resetExposureAndAfStateForNewSession() {
+        cancelSplitAeRelock()
+        cameraHandler?.removeCallbacks(applyManualShutterRunnable)
+        cameraHandler?.removeCallbacks(applyManualIsoRunnable)
+        clearAutoDarkSlowShutter()
+        manualShutterNs = null
+        manualIso = null
+        pendingManualShutterNs = null
+        pendingManualIso = null
+        hasPendingManualShutter = false
+        hasPendingManualIso = false
+        evSteps = 0
+        manualAnchorEvSteps = 0
+        autoMeterBiasSteps = 0
+        lastAutoMeterAdjustMs = 0L
+        lockMode = AfAeLockMode.AUTO
+        afRegion = null
+        aeRegion = null
+        lockedLumaGrid = null
+        tapLockChangeStreak = 0
+        clearLockedAeSnapshot()
+    }
+
+    private fun closeCameraInternal(releaseTexture: Boolean) {
+        resetFlashStateLocked(notify = false)
+        cancelSplitAeRelock()
+        lastPushedIso = 0
+        lastPushedExposureNs = 0L
+        lastPreviewNeutral = null
+        lastPreviewAwbGains = null
+        lastPreviewCaptureResult = null
+        lastPreviewTonemapRemapU8 = null
+        lastPreviewTonemapLinLut = null
+        lastPreviewTonemapPoints = 0
+        lastPreviewNeutralIsPhysical = false
+        lastPreviewDynBl = null
+        lastAeHasTelemetry = false
+        lastAePostRawBoost = 100
+        try { locationCancelSignal?.cancel() } catch (_: Exception) {}
+        locationCancelSignal = null
+        cameraSessionOpenedMs = 0L
+        subPreviewDisabledByFallback = false
+        hasPendingManualShutter = false
+        onDemandCaptureWaiting.set(false)
+        zslFallbackDisabled = false
+        hdrBurstTimeoutRunnable?.let { cameraHandler?.removeCallbacks(it) }
+        hdrBurstTimeoutRunnable = null
+        var pendingHdrCb: ((Map<String, Any?>?, String?) -> Unit)? = null
+        synchronized(hdrBurstLock) {
+            hdrBurstWaiting.set(false)
+            hdrBurstExpected = 0
+            hdrBurstBaseFrames.clear()
+            hdrBurstTargetTimestamps.clear()
+            hdrBurstImagesByTs.clear()
+            hdrBurstResultsByTs.clear()
+            hdrBurstEarlyImages.clear()
+            hdrBurstCustomFinishHook = null
+            pendingHdrCb = hdrBurstCallback
+            hdrBurstCallback = null
+        }
+        var pendingStillCbToCancel: ((Map<String, Any?>?, String?) -> Unit)? = null
+        synchronized(captureLock) {
+            try { pendingStillImage?.close() } catch (_: Exception) {}
+            pendingStillImage = null
+            pendingStillResult = null
+            pendingStillCbToCancel = pendingStillCallback
+            pendingStillCallback = null
+        }
+        capturingNow.set(false)
+        clearZslRing()
+        pendingHdrCb?.let { cb ->
+            try { cb.invoke(null, "Camera closed") } catch (_: Exception) {}
+        }
+        pendingStillCbToCancel?.let { cb ->
+            try { cb.invoke(null, "Camera closed") } catch (_: Exception) {}
+        }
+        lastPreviewFrameNano = 0L
+        emaPreviewFrameDeltaMs = 0.0
+        previewFrameCount = 0L
+        previewBoundToPhysical = false
+        lastPreviewSnapshot.set(null)
+        try { captureSession?.close() } catch (_: Exception) {}
+        captureSession = null
+        try { cameraDevice?.close() } catch (_: Exception) {}
+        cameraDevice = null
+        try { closeStillReaderSafely(stillReader) } catch (_: Exception) {}
+        stillReader = null
+        try { subPreviewReader?.close() } catch (_: Exception) {}
+        subPreviewReader = null
+        try { previewSurface?.release() } catch (_: Exception) {}
+        previewSurface = null
+        if (releaseTexture) {
+            val toRelease = textureEntry
+            textureEntry = null
+            if (toRelease != null) {
+                activity.runOnUiThread {
+                    try { toRelease.release() } catch (_: Exception) {}
+                }
+            }
+        }
+        latestSubFrame.set(null)
+    }
+
+    fun dispose() {
+        openGeneration.incrementAndGet()
+        val handler = cameraHandler
+        if (handler != null) {
+            handler.post { closeCameraInternal(releaseTexture = true) }
+        } else {
+            val toRelease = textureEntry
+            textureEntry = null
+            activity.runOnUiThread {
+                try { toRelease?.release() } catch (_: Exception) {}
+            }
+        }
+        try { cameraThread?.quitSafely() } catch (_: Exception) {}
+        cameraThread = null
+        try { subPreviewThread?.quitSafely() } catch (_: Exception) {}
+        subPreviewThread = null
+        subPreviewHandler = null
+        cameraHandler = null
+        ioExecutor.shutdown()
+    }
+
+    /**
+     * Captures a full real-device diagnostic snapshot (logical/physical CameraCharacteristics,
+     * live preview CaptureResult vs STILL_CAPTURE CaptureResult, DNG IFD0 tags, and RAW vs YUV
+     * center RGB & luminance percentile stats) to debug WB and contrast/dynamic-range parity.
+     */
+    private fun updatePreviewTonemapInverseLut(curve: android.hardware.camera2.params.TonemapCurve?) {
+        if (curve == null) {
+            lastPreviewTonemapRemapU8 = null
+            lastPreviewTonemapLinLut = null
+            lastPreviewTonemapPoints = 0
+            return
+        }
+        val n = curve.getPointCount(android.hardware.camera2.params.TonemapCurve.CHANNEL_GREEN)
+        if (n < 2) {
+            lastPreviewTonemapRemapU8 = null
+            lastPreviewTonemapLinLut = null
+            lastPreviewTonemapPoints = 0
+            return
+        }
+        val xs = DoubleArray(n)
+        val ys = DoubleArray(n)
+        for (i in 0 until n) {
+            val pt = curve.getPoint(android.hardware.camera2.params.TonemapCurve.CHANNEL_GREEN, i)
+            xs[i] = pt.x.toDouble().coerceIn(0.0, 1.0)
+            ys[i] = pt.y.toDouble().coerceIn(0.0, 1.0)
+            if (i > 0 && (xs[i] < xs[i - 1] - 1e-4 || ys[i] < ys[i - 1] - 1e-4)) {
+                lastPreviewTonemapRemapU8 = null
+                lastPreviewTonemapLinLut = null
+                lastPreviewTonemapPoints = 0
+                return
+            }
+        }
+        if (ys[0] > 0.08 || ys[n - 1] < 0.92) {
+            lastPreviewTonemapRemapU8 = null
+            lastPreviewTonemapLinLut = null
+            lastPreviewTonemapPoints = 0
+            return
+        }
+        val linLut = DoubleArray(256)
+        val remapU8 = ByteArray(256)
+        var seg = 0
+        for (i in 0 until 256) {
+            val outVal = i / 255.0
+            while (seg < n - 2 && ys[seg + 1] < outVal) {
+                seg++
+            }
+            val y0 = ys[seg]; val y1 = ys[seg + 1]
+            val x0 = xs[seg]; val x1 = xs[seg + 1]
+            val lin = if (y1 > y0 + 1e-6) {
+                val t = ((outVal - y0) / (y1 - y0)).coerceIn(0.0, 1.0)
+                (x0 + t * (x1 - x0)).coerceIn(0.0, 1.0)
+            } else {
+                x0.coerceIn(0.0, 1.0)
+            }
+            linLut[i] = lin
+            val srgb = if (lin <= 0.0031308) {
+                12.92 * lin
+            } else {
+                1.055 * lin.pow(1.0 / 2.4) - 0.055
+            }
+            remapU8[i] = (srgb.coerceIn(0.0, 1.0) * 255.0).roundToInt().coerceIn(0, 255).toByte()
+        }
+        lastPreviewTonemapLinLut = linLut
+        lastPreviewTonemapRemapU8 = remapU8
+        lastPreviewTonemapPoints = n
+    }
+
+    fun saveDiagnosticsReport(report: String, fileName: String?, result: MethodChannel.Result) {
+        ioExecutor.execute {
+            val safeName = (fileName?.takeIf { it.isNotBlank() }
+                ?: "camera_debug_all_${SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())}.txt")
+            try {
+                val tmpTxt = File(activity.cacheDir, safeName)
+                tmpTxt.writeText(report, Charsets.UTF_8)
+                saveCaptureToPicturesPhotonMeteor(tmpTxt, safeName, "text/plain")
+                tmpTxt.delete()
+                activity.runOnUiThread {
+                    result.success(mapOf("ok" to true, "fileName" to safeName))
+                }
+            } catch (e: Throwable) {
+                activity.runOnUiThread {
+                    result.success(mapOf("ok" to false, "error" to (e.message ?: e.toString())))
+                }
+            }
+        }
+    }
+
+    private fun extractLinearSrgbCcm(
+        previewRes: CaptureResult?,
+        stillRes: CaptureResult?,
+        chars: CameraCharacteristics,
+    ): Pair<DoubleArray?, String> {
+        fun readTransform(t: android.hardware.camera2.params.ColorSpaceTransform?): DoubleArray? {
+            if (t == null) return null
+            val m = DoubleArray(9)
+            var isIdentity = true
+            for (r in 0 until 3) {
+                for (c in 0 until 3) {
+                    val rat = t.getElement(c, r)
+                    if (rat.denominator == 0) return null
+                    val v = rat.toDouble()
+                    if (!v.isFinite()) return null
+                    m[r * 3 + c] = v
+                    val exp = if (r == c) 1.0 else 0.0
+                    if (abs(v - exp) > 1e-3) isIdentity = false
+                }
+            }
+            return if (isIdentity) null else m
+        }
+
+        readTransform(previewRes?.get(CaptureResult.COLOR_CORRECTION_TRANSFORM))?.let {
+            return Pair(it, "previewCCM")
+        }
+        readTransform(stillRes?.get(CaptureResult.COLOR_CORRECTION_TRANSFORM))?.let {
+            return Pair(it, "stillCCM")
+        }
+        val fm = readTransform(chars.get(CameraCharacteristics.SENSOR_FORWARD_MATRIX1))
+        if (fm != null) {
+            // Standard Bradford-adapted XYZ D50 -> linear sRGB
+            val xyzToSrgb = doubleArrayOf(
+                3.1338561, -1.6168667, -0.4906146,
+                -0.9787684, 1.9161415, 0.0334540,
+                0.0719453, -0.2289914, 1.4052427,
+            )
+            val m = DoubleArray(9)
+            for (r in 0 until 3) {
+                for (c in 0 until 3) {
+                    m[r * 3 + c] =
+                        xyzToSrgb[r * 3 + 0] * fm[0 * 3 + c] +
+                        xyzToSrgb[r * 3 + 1] * fm[1 * 3 + c] +
+                        xyzToSrgb[r * 3 + 2] * fm[2 * 3 + c]
+                }
+                val rowSum = m[r * 3 + 0] + m[r * 3 + 1] + m[r * 3 + 2]
+                if (abs(rowSum) > 1e-3) {
+                    m[r * 3 + 0] /= rowSum
+                    m[r * 3 + 1] /= rowSum
+                    m[r * 3 + 2] /= rowSum
+                }
+            }
+            return Pair(m, "FM1->sRGB")
+        }
+        return Pair(null, "none")
+    }
+
+    /**
+     * Computes center 50% RAW percentiles and same-space (CCM -> linear sRGB) midtone WB ratios.
+     * Returns 8-element DoubleArray:
+     * [0]=P10, [1]=P50, [2]=P90 (boost-adjusted G norm),
+     * [3]=srgbR/G, [4]=srgbB/G,
+     * [5]=camWbR/G, [6]=camWbB/G,
+     * [7]=midtoneValidRatio (0..1)
+     */
+    private fun computeRawCenterPercentiles(
+        image: Image,
+        chars: CameraCharacteristics,
+        res: CaptureResult,
+        ccm: DoubleArray? = null,
+    ): DoubleArray? {
+        if (image.format != ImageFormat.RAW_SENSOR) return null
+        val w = image.width
+        val h = image.height
+        val cfa = chars.get(CameraCharacteristics.SENSOR_INFO_COLOR_FILTER_ARRANGEMENT)
+            ?: CameraCharacteristics.SENSOR_INFO_COLOR_FILTER_ARRANGEMENT_RGGB
+        val dynBl = res.get(CaptureResult.SENSOR_DYNAMIC_BLACK_LEVEL)
+        val staticBl = chars.get(CameraCharacteristics.SENSOR_BLACK_LEVEL_PATTERN)
+        val bl = DoubleArray(4) { i ->
+            when {
+                dynBl != null && dynBl.size >= 4 -> dynBl[i].toDouble()
+                staticBl != null -> staticBl.getOffsetForIndex(i % 2, i / 2).toDouble()
+                else -> 0.0
+            }
+        }
+        val wl = (chars.get(CameraCharacteristics.SENSOR_INFO_WHITE_LEVEL) ?: 1023).toDouble().coerceAtLeast(64.0)
+        val boostScale = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+            ((res.get(CaptureResult.CONTROL_POST_RAW_SENSITIVITY_BOOST) ?: 100).toDouble() / 100.0).coerceIn(0.5, 16.0)
+        } else 1.0
+        val plane = image.planes[0]
+        val buf = plane.buffer.duplicate().order(ByteOrder.LITTLE_ENDIAN)
+        val rowStride = plane.rowStride
+        val x0 = ((w / 4) and 1.inv()).coerceAtLeast(0)
+        val x1 = (((w * 3) / 4) and 1.inv()).coerceAtMost(w - 2)
+        val y0 = ((h / 4) and 1.inv()).coerceAtLeast(0)
+        val y1 = (((h * 3) / 4) and 1.inv()).coerceAtMost(h - 2)
+        val step = (max(2, min(x1 - x0, y1 - y0) / 48) and 1.inv()).coerceAtLeast(2)
+        val gNorms = ArrayList<Double>(2500)
+        var srAll = 0.0; var sgAll = 0.0; var sbAll = 0.0; var cntAll = 0
+        var srMid = 0.0; var sgMid = 0.0; var sbMid = 0.0; var cntMid = 0
+        val denomR = max(1.0, wl - bl[0])
+        val denomG = max(1.0, wl - bl[1])
+        val denomB = max(1.0, wl - bl[3])
+        var y = y0
+        while (y < y1) {
+            val r0 = y * rowStride; val r1 = (y + 1) * rowStride
+            var x = x0
+            while (x < x1) {
+                val v00 = max(0.0, (buf.getShort(r0 + x * 2).toInt() and 0xFFFF) - bl[0])
+                val v01 = max(0.0, (buf.getShort(r0 + (x + 1) * 2).toInt() and 0xFFFF) - bl[1])
+                val v10 = max(0.0, (buf.getShort(r1 + x * 2).toInt() and 0xFFFF) - bl[2])
+                val v11 = max(0.0, (buf.getShort(r1 + (x + 1) * 2).toInt() and 0xFFFF) - bl[3])
+                val r: Double; val g: Double; val b: Double
+                when (cfa) {
+                    CameraCharacteristics.SENSOR_INFO_COLOR_FILTER_ARRANGEMENT_GRBG -> { g = 0.5 * (v00 + v11); r = v01; b = v10 }
+                    CameraCharacteristics.SENSOR_INFO_COLOR_FILTER_ARRANGEMENT_GBRG -> { g = 0.5 * (v00 + v11); b = v01; r = v10 }
+                    CameraCharacteristics.SENSOR_INFO_COLOR_FILTER_ARRANGEMENT_BGGR -> { b = v00; g = 0.5 * (v01 + v10); r = v11 }
+                    else -> { r = v00; g = 0.5 * (v01 + v10); b = v11 }
+                }
+                val rNorm = r / denomR
+                val gNorm = g / denomG
+                val bNorm = b / denomB
+                srAll += r; sgAll += g; sbAll += b; cntAll++
+                if (gNorm in 0.02..0.85 && rNorm < 0.90 && bNorm < 0.90) {
+                    srMid += r; sgMid += g; sbMid += b; cntMid++
+                }
+                gNorms.add((gNorm * boostScale).coerceIn(1e-5, 1.0))
+                x += step
+            }
+            y += step
+        }
+        if (cntAll == 0 || gNorms.size < 16) return null
+        gNorms.sort()
+        fun pct(p: Double) = gNorms[((gNorms.size - 1) * p).toInt().coerceIn(0, gNorms.size - 1)]
+        val useMid = cntMid >= max(16, cntAll / 10)
+        val sr = if (useMid) srMid else srAll
+        val sg = if (useMid) sgMid else sgAll
+        val sb = if (useMid) sbMid else sbAll
+        val neutral = extractValidNeutral(res)
+        val nR = neutral?.get(0) ?: 1.0
+        val nB = neutral?.get(2) ?: 1.0
+        val camWbR = (sr / max(sg, 1e-4)) / max(nR, 1e-4)
+        val camWbB = (sb / max(sg, 1e-4)) / max(nB, 1e-4)
+        val (srgbR, srgbB) = if (ccm != null) {
+            val outR = (ccm[0] * camWbR + ccm[1] * 1.0 + ccm[2] * camWbB).coerceAtLeast(1e-4)
+            val outG = (ccm[3] * camWbR + ccm[4] * 1.0 + ccm[5] * camWbB).coerceAtLeast(1e-4)
+            val outB = (ccm[6] * camWbR + ccm[7] * 1.0 + ccm[8] * camWbB).coerceAtLeast(1e-4)
+            Pair(outR / outG, outB / outG)
+        } else {
+            Pair(camWbR, camWbB)
+        }
+        val validRatio = cntMid.toDouble() / cntAll.toDouble()
+        return doubleArrayOf(pct(0.10), pct(0.50), pct(0.90), srgbR, srgbB, camWbR, camWbB, validRatio)
+    }
+
+    /**
+     * Computes center 50% Preview linear-sRGB percentiles and midtone-filtered R/G, B/G ratios.
+     * Returns 6-element DoubleArray: [0]=P10, [1]=P50, [2]=P90, [3]=midR/G, [4]=midB/G, [5]=midValidRatio
+     */
+    private fun computePreviewCenterPercentiles(frame: SubPreviewFrame): DoubleArray? {
+        val w = frame.width; val h = frame.height
+        val x0 = w / 4; val x1 = (w * 3) / 4; val y0 = h / 4; val y1 = (h * 3) / 4
+        var srAll = 0.0; var sgAll = 0.0; var sbAll = 0.0; var cntAll = 0
+        var srMid = 0.0; var sgMid = 0.0; var sbMid = 0.0; var cntMid = 0
+        val ys = ArrayList<Double>((x1 - x0) * (y1 - y0))
+        for (y in y0 until y1) {
+            val row = y * w
+            for (x in x0 until x1) {
+                val idx = (row + x) * 4
+                val r = srgbToLinLut[frame.rgba[idx].toInt() and 0xFF]
+                val g = srgbToLinLut[frame.rgba[idx + 1].toInt() and 0xFF]
+                val b = srgbToLinLut[frame.rgba[idx + 2].toInt() and 0xFF]
+                val lum = (0.2126 * r + 0.7152 * g + 0.0722 * b).coerceIn(1e-5, 1.0)
+                srAll += r; sgAll += g; sbAll += b; cntAll++
+                if (lum in 0.02..0.85 && r < 0.92 && g < 0.92 && b < 0.92) {
+                    srMid += r; sgMid += g; sbMid += b; cntMid++
+                }
+                ys.add(lum)
+            }
+        }
+        if (cntAll == 0 || ys.size < 16) return null
+        ys.sort()
+        fun pct(p: Double) = ys[((ys.size - 1) * p).toInt().coerceIn(0, ys.size - 1)]
+        val useMid = cntMid >= max(16, cntAll / 10)
+        val sr = if (useMid) srMid else srAll
+        val sg = if (useMid) sgMid else sgAll
+        val sb = if (useMid) sbMid else sbAll
+        val validRatio = cntMid.toDouble() / cntAll.toDouble()
+        return doubleArrayOf(pct(0.10), pct(0.50), pct(0.90), sr / max(sg, 1e-4), sb / max(sg, 1e-4), validRatio)
+    }
+
+    /**
+     * Computes safe same-space WB and residual tone biases with anti-magenta guardrails.
+     */
+    private fun solveSafeCalibrationBiases(
+        prevPct: DoubleArray,
+        rawPct: DoubleArray,
+        hasCcm: Boolean,
+        lowLightWarning: Boolean,
+        isoClamped: Boolean,
+        expEquivRatio: Double,
+    ): DoubleArray {
+        val eq = expEquivRatio.coerceIn(0.25, 4.0)
+        val rawP10 = (rawPct[0] * eq).coerceIn(1e-5, 1.0)
+        val rawP50 = (rawPct[1] * eq).coerceIn(1e-5, 1.0)
+        val rawP90 = (rawPct[2] * eq).coerceIn(1e-5, 1.0)
+        val prevP10 = prevPct[0]; val prevP50 = prevPct[1]; val prevP90 = prevPct[2]
+
+        // 1. WB gains (only trust when compared in the SAME linear sRGB space via CCM/FM1)
+        var wbR = 1.0
+        var wbB = 1.0
+        val midEnough = rawPct[7] >= 0.15 && prevPct[5] >= 0.15
+        if (hasCcm && midEnough && !lowLightWarning) {
+            val rRatio = (prevPct[3] / rawPct[3].coerceAtLeast(1e-4)).coerceIn(0.85, 1.15)
+            val bRatio = (prevPct[4] / rawPct[4].coerceAtLeast(1e-4)).coerceIn(0.85, 1.15)
+            // Trust native DNG AsShotNeutral unless same-space discrepancy exceeds 6%
+            if (abs(rRatio - 1.0) > 0.06) {
+                wbR = (1.0 + (rRatio - 1.0) * 0.45).coerceIn(0.90, 1.12)
+            }
+            if (abs(bRatio - 1.0) > 0.06) {
+                wbB = (1.0 + (bRatio - 1.0) * 0.45).coerceIn(0.90, 1.12)
+            }
+            // Anti-magenta guardrail: never boost BOTH R and B above G simultaneously
+            if (wbR > 1.02 && wbB > 1.02) {
+                val shift = min(wbR, wbB) - 1.0
+                wbR = (wbR - shift).coerceIn(0.90, 1.12)
+                wbB = (wbB - shift).coerceIn(0.90, 1.12)
+            }
+        }
+
+        // 2. Residual exposure / highlights / shadows bias (conservative so it never double-counts matchRawToPreview)
+        var evBias = 0.0
+        var hiBias = 0.0
+        var shBias = 0.0
+        if (!lowLightWarning && !isoClamped) {
+            val rawEvDelta = (ln(prevP50 / rawP50.coerceAtLeast(1e-5)) / ln(2.0)).coerceIn(-1.0, 1.0)
+            if (abs(rawEvDelta) > 0.30) {
+                evBias = (rawEvDelta * 0.25).coerceIn(-0.45, 0.45)
+            }
+            val rawP10Ev = ln(rawP10 / 0.184) / ln(2.0) + rawEvDelta
+            val prevP10Ev = ln(prevP10 / 0.184) / ln(2.0)
+            val rawP90Ev = ln(rawP90 / 0.184) / ln(2.0) + rawEvDelta
+            val prevP90Ev = ln(prevP90 / 0.184) / ln(2.0)
+
+            val deltaSh = prevP10Ev - rawP10Ev
+            if (abs(deltaSh) > 0.22) {
+                val ps = max(-rawP10Ev + 0.25, 0.0)
+                val qs = (ps * ps) / (ps + 0.30)
+                if (qs > 0.10) {
+                    val coef = if (deltaSh >= 0.0) 0.94 else 1.00
+                    shBias = ((deltaSh / (coef * qs)) * 0.35).coerceIn(-0.30, 0.30)
+                }
+            }
+            val deltaHi = prevP90Ev - rawP90Ev
+            if (abs(deltaHi) > 0.22) {
+                val ph = max(rawP90Ev + 0.25, 0.0)
+                val qh = (ph * ph) / (ph + 0.30)
+                if (qh > 0.10) {
+                    val coef = if (deltaHi <= 0.0) 0.94 else 0.90
+                    hiBias = ((-deltaHi / (coef * qh)) * 0.35).coerceIn(-0.30, 0.30)
+                }
+            }
+        }
+        return doubleArrayOf(wbR, wbB, evBias, hiBias, shBias)
+    }
+
+    fun calibrateCurrentLens(result: MethodChannel.Result) {
+        ensureCameraThread()
+        val handler = cameraHandler!!
+        val waitStartMs = System.currentTimeMillis()
+        fun executeCalib() {
+            val device = cameraDevice
+            val session = captureSession
+            val stillRdr = stillReader
+            val logicalChars = activeChars
+            val stillChars = activeStillChars ?: logicalChars
+            if (device == null || session == null || stillRdr == null || logicalChars == null || stillChars == null) {
+                activity.runOnUiThread {
+                    result.success(mapOf("ok" to false, "error" to "Camera is not open"))
+                }
+                return
+            }
+            val snapNow = lastPreviewSnapshot.get()
+            val snapFresh = subPreviewDisabledByFallback ||
+                (snapNow != null && snapNow.capturedMs >= cameraSessionOpenedMs)
+            val prevResNow = lastPreviewCaptureResult
+            val awbStateNow = prevResNow?.get(CaptureResult.CONTROL_AWB_STATE)
+            val awbSettled = awbStateNow == CameraMetadata.CONTROL_AWB_STATE_CONVERGED ||
+                awbStateNow == CameraMetadata.CONTROL_AWB_STATE_LOCKED
+            val elapsedWait = System.currentTimeMillis() - waitStartMs
+            if (((!snapFresh || prevResNow == null) && elapsedWait < 1100L) ||
+                (!awbSettled && elapsedWait < 1300L)
+            ) {
+                handler.postDelayed({ executeCalib() }, 80L)
+                return
+            }
+            if (!capturingNow.compareAndSet(false, true)) {
+                activity.runOnUiThread {
+                    result.success(mapOf("ok" to false, "error" to "Capture already in progress"))
+                }
+                return
+            }
+            captureStartedMs = System.currentTimeMillis()
+            val previewSnap = lastPreviewSnapshot.get()
+            val physId = activePhysicalCameraId
+            val done = AtomicBoolean(false)
+            val calibImage = AtomicReference<Image?>(null)
+            val calibResult = AtomicReference<TotalCaptureResult?>(null)
+
+            fun finishCalib(err: String?) {
+                if (!done.compareAndSet(false, true)) return
+                onDemandCaptureWaiting.set(false)
+                stillRdr.setOnImageAvailableListener({ r ->
+                    handleStillReaderImage(r)
+                }, subPreviewHandler ?: handler)
+                capturingNow.set(false)
+                cameraHandler?.post { updateRepeatingPreview(triggerAf = false) }
+                val img = calibImage.getAndSet(null)
+                val stillRes = calibResult.getAndSet(null)
+                if (err != null || img == null || stillRes == null) {
+                    try { img?.close() } catch (_: Exception) {}
+                    activity.runOnUiThread {
+                        result.success(mapOf("ok" to false, "error" to (err ?: "Missing calibration frame")))
+                    }
+                    return
+                }
+                try {
+                    val rawPhysRes: CaptureResult? = if (physId != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                        stillRes.physicalCameraTotalResults[physId]
+                    } else if (physId != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                        @Suppress("DEPRECATION")
+                        stillRes.physicalCameraResults[physId]
+                    } else null
+                    val physNeutral = rawPhysRes?.get(CaptureResult.SENSOR_NEUTRAL_COLOR_POINT)
+                    val physNeutralValid = physNeutral != null && physNeutral.size == 3 &&
+                        physNeutral.all { it.denominator != 0 && it.toDouble() > 1e-4 && it.toDouble().isFinite() }
+                    val physHasCoreExif = rawPhysRes != null &&
+                        rawPhysRes.get(CaptureResult.SENSOR_EXPOSURE_TIME) != null &&
+                        rawPhysRes.get(CaptureResult.SENSOR_SENSITIVITY) != null &&
+                        rawPhysRes.get(CaptureResult.LENS_FOCAL_LENGTH) != null &&
+                        rawPhysRes.get(CaptureResult.LENS_APERTURE) != null
+                    val dngResult: CaptureResult = if (rawPhysRes != null && physNeutralValid && physHasCoreExif) rawPhysRes else stillRes
+
+                    val (ccm, _) = extractLinearSrgbCcm(lastPreviewCaptureResult, stillRes, stillChars)
+                    val prevPct = previewSnap?.let { computePreviewCenterPercentiles(it) }
+                    val rawPct = computeRawCenterPercentiles(img, stillChars, dngResult, ccm)
+                    if (prevPct == null || rawPct == null) {
+                        activity.runOnUiThread {
+                            result.success(mapOf(
+                                "ok" to false,
+                                "error" to "Current lens does not support RAW + YUV comparison",
+                            ))
+                        }
+                        return
+                    }
+                    val pIso = lastPreviewCaptureResult?.get(CaptureResult.SENSOR_SENSITIVITY) ?: 0
+                    val sIso = dngResult.get(CaptureResult.SENSOR_SENSITIVITY) ?: stillRes.get(CaptureResult.SENSOR_SENSITIVITY) ?: 0
+                    val pExp = lastPreviewCaptureResult?.get(CaptureResult.SENSOR_EXPOSURE_TIME) ?: 0L
+                    val sExp = dngResult.get(CaptureResult.SENSOR_EXPOSURE_TIME) ?: stillRes.get(CaptureResult.SENSOR_EXPOSURE_TIME) ?: 0L
+                    val expEq = if (pIso > 0 && sIso > 0 && pExp > 0L && sExp > 0L) {
+                        (pExp.toDouble() * pIso.toDouble()) / (sExp.toDouble() * sIso.toDouble())
+                    } else 1.0
+                    val lowLight = prevPct[1] < 0.02 || rawPct[1] < 0.012
+                    val isoClamp = pIso > 0 && sIso > 0 && sIso < (pIso * 0.85).toInt()
+                    val biases = solveSafeCalibrationBiases(prevPct, rawPct, ccm != null, lowLight, isoClamp, expEq)
+
+                    activity.runOnUiThread {
+                        result.success(mapOf(
+                            "ok" to true,
+                            "wbGainR" to biases[0],
+                            "wbGainB" to biases[1],
+                            "exposureBiasEv" to biases[2],
+                            "highlightsBias" to biases[3],
+                            "shadowsBias" to biases[4],
+                        ))
+                    }
+                } catch (e: Throwable) {
+                    activity.runOnUiThread {
+                        result.success(mapOf("ok" to false, "error" to (e.message ?: e.toString())))
+                    }
+                } finally {
+                    try { img.close() } catch (_: Exception) {}
+                }
+            }
+
+            fun tryCompleteCalib() {
+                if (calibImage.get() != null && calibResult.get() != null) {
+                    finishCalib(null)
+                }
+            }
+
+            val watchdog = Runnable { finishCalib("Calibration capture timed out") }
+            handler.postDelayed(watchdog, 4500L)
+
+            stillRdr.setOnImageAvailableListener({ r ->
+                val img = r.acquireLatestImage() ?: return@setOnImageAvailableListener
+                if (done.get()) {
+                    img.close()
+                    return@setOnImageAvailableListener
+                }
+                calibImage.getAndSet(img)?.close()
+                if (calibResult.get() != null) {
+                    handler.removeCallbacks(watchdog)
+                    tryCompleteCalib()
+                }
+            }, handler)
+
+            try {
+                val req = device.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE)
+                req.addTarget(stillRdr.surface)
+                applyExposureAndAfToBuilder(req, lockForStillCapture = true)
+                session.capture(req.build(), object : CameraCaptureSession.CaptureCallback() {
+                    override fun onCaptureCompleted(s: CameraCaptureSession, r: CaptureRequest, cr: TotalCaptureResult) {
+                        calibResult.set(cr)
+                        if (calibImage.get() != null) {
+                            handler.removeCallbacks(watchdog)
+                            tryCompleteCalib()
+                        }
+                    }
+                    override fun onCaptureFailed(s: CameraCaptureSession, r: CaptureRequest, f: android.hardware.camera2.CaptureFailure) {
+                        handler.removeCallbacks(watchdog)
+                        finishCalib("CaptureFailed reason=${f.reason}")
+                    }
+                }, handler)
+            } catch (e: Throwable) {
+                handler.removeCallbacks(watchdog)
+                finishCalib(e.message ?: e.toString())
+            }
+        }
+        handler.post { executeCalib() }
+    }
+
+    fun runCameraDiagnostics(slotLabel: String?, skipSave: Boolean, result: MethodChannel.Result) {
+        ensureCameraThread()
+        val handler = cameraHandler!!
+        val waitStartMs = System.currentTimeMillis()
+        fun executeDiag() {
+            val device = cameraDevice
+            val session = captureSession
+            val stillRdr = stillReader
+            val logicalChars = activeChars
+            val stillChars = activeStillChars ?: logicalChars
+            if (device == null || session == null || stillRdr == null || logicalChars == null || stillChars == null) {
+                activity.runOnUiThread {
+                    result.success(mapOf("ok" to false, "error" to "Camera is not open"))
+                }
+                return
+            }
+            // Wait briefly for a fresh preview frame & CaptureResult from the current lens session
+            val snapNow = lastPreviewSnapshot.get()
+            val snapFresh = subPreviewDisabledByFallback ||
+                (snapNow != null && snapNow.capturedMs >= cameraSessionOpenedMs)
+            val prevResNow = lastPreviewCaptureResult
+            val awbStateNow = prevResNow?.get(CaptureResult.CONTROL_AWB_STATE)
+            val awbSettled = awbStateNow == CameraMetadata.CONTROL_AWB_STATE_CONVERGED ||
+                awbStateNow == CameraMetadata.CONTROL_AWB_STATE_LOCKED
+            val elapsedWait = System.currentTimeMillis() - waitStartMs
+            if (((!snapFresh || prevResNow == null) && elapsedWait < 1100L) ||
+                (!awbSettled && elapsedWait < 1300L)
+            ) {
+                handler.postDelayed({ executeDiag() }, 80L)
+                return
+            }
+            if (!capturingNow.compareAndSet(false, true)) {
+                activity.runOnUiThread {
+                    result.success(mapOf("ok" to false, "error" to "Capture already in progress"))
+                }
+                return
+            }
+            captureStartedMs = System.currentTimeMillis()
+            val previewSnap = lastPreviewSnapshot.get()
+            val previewRes = lastPreviewCaptureResult
+            val physId = activePhysicalCameraId
+            val focals = stillChars.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS)
+                ?.joinToString(",") { String.format(Locale.US, "%.2fmm", it) } ?: "none"
+            val activeArr = stillChars.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE)
+            val activeArrStr = if (activeArr != null) "${activeArr.width()}x${activeArr.height()}" else "none"
+
+            val sb = StringBuilder()
+            sb.appendLine("=== Photon Meteor Camera Diagnostics ===")
+            if (!slotLabel.isNullOrBlank()) {
+                sb.appendLine("SlotLabel: $slotLabel")
+            }
+            sb.appendLine("Device: ${Build.MANUFACTURER} ${Build.MODEL} (SDK ${Build.VERSION.SDK_INT})")
+            sb.appendLine("ActiveLensId: $activeLensId | OpenCamId: $activeOpenCameraId | PhysicalId: ${physId ?: "none"} | ZoomOverride: ${activeZoomRatio ?: "none"} | SupportsRaw: $activeSupportsRaw")
+            sb.appendLine("Focal: $focals | ActiveArray: $activeArrStr | PreviewSize: ${previewSize.width}x${previewSize.height} | SensorOrient: $sensorOrientation | DevRot: $deviceRotationDeg | CaptureOrientDeg: ${computeCaptureOrientationDeg()}")
+            sb.appendLine("TonemapInvActive: ${lastPreviewTonemapRemapU8 != null} (pts=$lastPreviewTonemapPoints) | PreviewBoundToPhys: $previewBoundToPhysical | SubPreviewFallback: $subPreviewDisabledByFallback")
+            if (previewSnap != null) {
+                sb.appendLine("YUVLayout: ${previewSnap.yuvLayoutInfo} | PreviewAgeMs: ${captureStartedMs - previewSnap.capturedMs}")
+            }
+            sb.appendLine()
+            sb.appendLine("--- Pipeline, Sensor & ZSL Capabilities ---")
+            val hwLevel = when (logicalChars.get(CameraCharacteristics.INFO_SUPPORTED_HARDWARE_LEVEL)) {
+                CameraMetadata.INFO_SUPPORTED_HARDWARE_LEVEL_LEGACY -> "LEGACY"
+                CameraMetadata.INFO_SUPPORTED_HARDWARE_LEVEL_LIMITED -> "LIMITED"
+                CameraMetadata.INFO_SUPPORTED_HARDWARE_LEVEL_FULL -> "FULL"
+                CameraMetadata.INFO_SUPPORTED_HARDWARE_LEVEL_3 -> "LEVEL_3"
+                CameraMetadata.INFO_SUPPORTED_HARDWARE_LEVEL_EXTERNAL -> "EXTERNAL"
+                else -> "UNKNOWN"
+            }
+            val pipeDepth = logicalChars.get(CameraCharacteristics.REQUEST_PIPELINE_MAX_DEPTH)
+            val caps = logicalChars.get(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES) ?: IntArray(0)
+            val capNames = mutableListOf<String>()
+            if (caps.contains(CameraMetadata.REQUEST_AVAILABLE_CAPABILITIES_RAW)) capNames.add("RAW")
+            if (caps.contains(CameraMetadata.REQUEST_AVAILABLE_CAPABILITIES_MANUAL_SENSOR)) capNames.add("MANUAL_SENSOR")
+            if (caps.contains(CameraMetadata.REQUEST_AVAILABLE_CAPABILITIES_PRIVATE_REPROCESSING)) capNames.add("PRIVATE_REPROC")
+            if (caps.contains(CameraMetadata.REQUEST_AVAILABLE_CAPABILITIES_YUV_REPROCESSING)) capNames.add("YUV_REPROC")
+            if (caps.contains(CameraMetadata.REQUEST_AVAILABLE_CAPABILITIES_BURST_CAPTURE)) capNames.add("BURST")
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P && caps.contains(CameraMetadata.REQUEST_AVAILABLE_CAPABILITIES_LOGICAL_MULTI_CAMERA)) capNames.add("LOGICAL_MULTI_CAM")
+            val isoRangeDiag = stillChars.get(CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE)
+            val boostRangeDiag = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                stillChars.get(CameraCharacteristics.CONTROL_POST_RAW_SENSITIVITY_BOOST_RANGE)
+            } else null
+            val logExpRange = logicalChars.get(CameraCharacteristics.SENSOR_INFO_EXPOSURE_TIME_RANGE)
+            val physExpRange = if (stillChars !== logicalChars) stillChars.get(CameraCharacteristics.SENSOR_INFO_EXPOSURE_TIME_RANGE) else null
+            val (effMinNs, effMaxNs) = resolveEffectiveExposureRange()
+            val stillMapDiag = stillChars.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
+            val rawOutSizes = stillMapDiag?.getOutputSizes(ImageFormat.RAW_SENSOR)
+            val rawActiveArrDiag = stillChars.get(CameraCharacteristics.SENSOR_INFO_PRE_CORRECTION_ACTIVE_ARRAY_SIZE)
+                ?: stillChars.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE)
+            val selRawSize = rawOutSizes?.let { chooseHardwareBinnedStillSize(it, rawActiveArrDiag, preferActiveMatch = true) }
+            val rawMinDurMs = selRawSize?.let { (stillMapDiag.getOutputMinFrameDuration(ImageFormat.RAW_SENSOR, it) / 1e6) }
+            val rawStallDurMs = selRawSize?.let { (stillMapDiag.getOutputStallDuration(ImageFormat.RAW_SENSOR, it) / 1e6) }
+            val fpsRangesStrHdr = logicalChars.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES)
+                ?.joinToString(",") { "[${it.lower},${it.upper}]" } ?: "none"
+            val zslBufCounts = synchronized(zslLock) { Pair(zslImages.size, zslResults.size) }
+            val measuredFps = if (emaPreviewFrameDeltaMs > 0.1) 1000.0 / emaPreviewFrameDeltaMs else 0.0
+            val lscPresent = previewRes?.get(CaptureResult.STATISTICS_LENS_SHADING_CORRECTION_MAP) != null
+            sb.appendLine("  HWLevel=$hwLevel | PipelineMaxDepth=$pipeDepth | Caps=[${capNames.joinToString(",")}]")
+            sb.appendLine("  IsoRange=${isoRangeDiag?.let { "${it.lower}..${it.upper}" } ?: "none"} | PostRawBoostRange=${boostRangeDiag?.let { "${it.lower}..${it.upper}" } ?: "none"}")
+            sb.appendLine("  ExpRange: logical=${logExpRange?.let { String.format(Locale.US, "%.3f..%.1fms", it.lower / 1e6, it.upper / 1e6) } ?: "none"} | physical=${physExpRange?.let { String.format(Locale.US, "%.3f..%.1fms", it.lower / 1e6, it.upper / 1e6) } ?: "same"} | effective=${String.format(Locale.US, "%.3f..%.1fms", effMinNs / 1e6, effMaxNs / 1e6)}")
+            sb.appendLine("  FpsRanges: $fpsRangesStrHdr")
+            val allRawStr = rawOutSizes?.joinToString(",") { "${it.width}x${it.height}" } ?: "none"
+            sb.appendLine("  SelectedRawSize=${selRawSize?.let { "${it.width}x${it.height}" } ?: "none"} | AllRawSizes=[$allRawStr] | RawMinFrameDur=${rawMinDurMs?.let { String.format(Locale.US, "%.1fms", it) } ?: "n/a"} | RawStallDur=${rawStallDurMs?.let { String.format(Locale.US, "%.1fms", it) } ?: "n/a"}")
+            if (lastRawBufferDiag != "none") {
+                sb.appendLine("  ZslRawBufferDiag: $lastRawBufferDiag")
+            }
+            sb.appendLine("  ZslRingActive=${isZslRingActive()} | ZslFallbackDisabled=$zslFallbackDisabled | ZslRingImages=${zslBufCounts.first} | ZslRingResults=${zslBufCounts.second} | PreviewLscMap=$lscPresent")
+            sb.appendLine("  PreviewMeasuredFps=${String.format(Locale.US, "%.1ffps", measuredFps)} (emaDelta=${String.format(Locale.US, "%.1fms", emaPreviewFrameDeltaMs)}, frames=$previewFrameCount) | AeState=${previewRes?.get(CaptureResult.CONTROL_AE_STATE)} | AfState=${previewRes?.get(CaptureResult.CONTROL_AF_STATE)} | AwbState=${previewRes?.get(CaptureResult.CONTROL_AWB_STATE)}")
+            // Probe 1: Measure Scheme B ZSL Ring Buffer grab + DNG write latency before on-demand probe
+            if (isZslRingActive()) {
+                val tZslStartNs = System.nanoTime()
+                val zslMatched = popMatchedZslFrame()
+                val tZslGrabNs = System.nanoTime()
+                sb.appendLine("--- ZSL Ring Buffer Probe (Scheme B Live Shutter Path) ---")
+                if (zslMatched != null) {
+                    val (zImg, zRes, zAgeMs) = zslMatched
+                    val tmpZsl = File(activity.cacheDir, "pm_diag_zsl_${System.currentTimeMillis()}.dng")
+                    try {
+                        val tZDngStart = System.nanoTime()
+                        val zPhysRes: CaptureResult? = if (physId != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                            zRes.physicalCameraTotalResults[physId]
+                        } else if (physId != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                            @Suppress("DEPRECATION")
+                            zRes.physicalCameraResults[physId]
+                        } else null
+                        val zDngRes: CaptureResult = zPhysRes ?: zRes
+                        val zdng = DngCreator(stillChars, zDngRes)
+                        zdng.setOrientation(sensorOrientToExif(computeCaptureOrientationDeg()))
+                        zdng.setDescription("Photon Meteor RAW")
+                        FileOutputStream(tmpZsl).use { fos -> zdng.writeByteBuffer(fos, Size(zImg.width, zImg.height), ByteBuffer.wrap(zImg.bytes).order(ByteOrder.nativeOrder()), 0L) }
+                        zdng.close()
+                        val tZDngDone = System.nanoTime()
+                        try {
+                            ensureDngExifMetadataInPlace(tmpZsl, stillChars, zDngRes, zRes)
+                        } catch (_: Exception) {}
+                        val tZExifDone = System.nanoTime()
+                        val zExp = zDngRes.get(CaptureResult.SENSOR_EXPOSURE_TIME) ?: zRes.get(CaptureResult.SENSOR_EXPOSURE_TIME)
+                        val zIso = zDngRes.get(CaptureResult.SENSOR_SENSITIVITY) ?: zRes.get(CaptureResult.SENSOR_SENSITIVITY)
+                        val zBoost = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                            zDngRes.get(CaptureResult.CONTROL_POST_RAW_SENSITIVITY_BOOST) ?: zRes.get(CaptureResult.CONTROL_POST_RAW_SENSITIVITY_BOOST)
+                        } else null
+                        sb.appendLine("  ZSL_HIT=true | T_zslGrab (True Shutter Lag): ${String.format(Locale.US, "%.2fms", (tZslGrabNs - tZslStartNs) / 1e6)} | FrameAge: ${zAgeMs}ms")
+                        sb.appendLine("  T_zslDngWrite: ${String.format(Locale.US, "%.1fms", (tZDngDone - tZDngStart) / 1e6)} | T_zslExifPatch: ${String.format(Locale.US, "%.1fms", (tZExifDone - tZDngDone) / 1e6)} | DngBytes: ${tmpZsl.length()}")
+                        sb.appendLine("  ZSL ExpNs=$zExp ISO=$zIso Boost=$zBoost | TotalZslNative: ${String.format(Locale.US, "%.1fms", (tZExifDone - tZslStartNs) / 1e6)}")
+                    } catch (e: Throwable) {
+                        sb.appendLine("  ZSL_HIT=true | ZSL_DNG_ERROR=${e.message}")
+                    } finally {
+
+                        try { tmpZsl.delete() } catch (_: Exception) {}
+                    }
+                } else {
+                    sb.appendLine("  ZSL_HIT=false (ring empty; images=${zslBufCounts.first}, results=${zslBufCounts.second})")
+                }
+            }
+            sb.appendLine("--- Logical CameraCharacteristics ---")
+            appendCharacteristicsDiag(sb, logicalChars)
+            if (stillChars !== logicalChars) {
+                sb.appendLine("--- Physical CameraCharacteristics ($physId) ---")
+                appendCharacteristicsDiag(sb, stillChars)
+            }
+            sb.appendLine("--- Live Preview CaptureResult ---")
+            appendCaptureResultDiag(sb, previewRes, physId)
+
+            val done = AtomicBoolean(false)
+            val diagImage = AtomicReference<Image?>(null)
+            val diagResult = AtomicReference<TotalCaptureResult?>(null)
+            val tDiagStartNs = System.nanoTime()
+            val tSubmitNs = java.util.concurrent.atomic.AtomicLong(0L)
+            val tCaptureStartedNs = java.util.concurrent.atomic.AtomicLong(0L)
+            val tResultDoneNs = java.util.concurrent.atomic.AtomicLong(0L)
+            val tImageAvailNs = java.util.concurrent.atomic.AtomicLong(0L)
+
+            fun finishDiag(err: String?) {
+                if (!done.compareAndSet(false, true)) return
+                stillRdr.setOnImageAvailableListener({ r ->
+                    val img = r.acquireLatestImage() ?: return@setOnImageAvailableListener
+                    onStillImageAvailable(img)
+                }, handler)
+                capturingNow.set(false)
+                cameraHandler?.post { updateRepeatingPreview(triggerAf = false) }
+                if (err != null) {
+                    diagImage.getAndSet(null)?.close()
+                    sb.appendLine("DIAG_ERROR: $err")
+                    val reportStr = sb.toString()
+                    activity.runOnUiThread {
+                        result.success(mapOf("ok" to false, "error" to err, "report" to reportStr))
+                    }
+                    return
+                }
+                val img = diagImage.getAndSet(null)
+                val stillRes = diagResult.getAndSet(null)
+                if (img == null || stillRes == null) {
+                    img?.close()
+                    activity.runOnUiThread {
+                        result.success(mapOf("ok" to false, "error" to "Missing image or result", "report" to sb.toString()))
+                    }
+                    return
+                }
+                try {
+                    sb.appendLine("--- Still CaptureResult ---")
+                    appendCaptureResultDiag(sb, stillRes, physId)
+
+                    val rawPhysRes: CaptureResult? = if (physId != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                        stillRes.physicalCameraTotalResults[physId]
+                    } else if (physId != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                        @Suppress("DEPRECATION")
+                        stillRes.physicalCameraResults[physId]
+                    } else null
+                    val physNeutral = rawPhysRes?.get(CaptureResult.SENSOR_NEUTRAL_COLOR_POINT)
+                    val physNeutralValid = physNeutral != null && physNeutral.size == 3 &&
+                        physNeutral.all { it.denominator != 0 && it.toDouble() > 1e-4 && it.toDouble().isFinite() }
+                    val dngResult: CaptureResult = if (rawPhysRes != null && physNeutralValid) rawPhysRes else stillRes
+                    sb.appendLine("DngCreator result source: ${if (dngResult === rawPhysRes) "physical($physId)" else "logical"}")
+
+                    if (img.format == ImageFormat.RAW_SENSOR) {
+                        sb.appendLine("--- Center 50% RAW Bayer Stats ---")
+                        appendRawCenterStats(sb, img, stillChars, dngResult)
+
+                        val tmpDng = File(activity.cacheDir, "pm_diag_${System.currentTimeMillis()}.dng")
+                        try {
+                            val tDngStartNs = System.nanoTime()
+                            val diagLoc = getLastKnownLocationSafe()
+                            val dng = DngCreator(stillChars, dngResult)
+                            dng.setOrientation(sensorOrientToExif(computeCaptureOrientationDeg()))
+                            dng.setDescription("Photon Meteor RAW")
+                            diagLoc?.let { dng.setLocation(it) }
+                            FileOutputStream(tmpDng).use { fos -> dng.writeImage(fos, img) }
+                            dng.close()
+                            val tDngWriteDoneNs = System.nanoTime()
+                            try {
+                                ensureDngExifMetadataInPlace(
+                                    dngFile = tmpDng,
+                                    chars = stillChars,
+                                    primaryResult = dngResult,
+                                    fallbackResult = stillRes,
+                                )
+                            } catch (_: Exception) {}
+                            val tExifDoneNs = System.nanoTime()
+                            val tReadyNs = max(tResultDoneNs.get(), tImageAvailNs.get())
+                            fun msDiff(a: Long, b: Long): String =
+                                if (a > 0L && b > 0L) String.format(Locale.US, "%.1fms", (b - a) / 1_000_000.0) else "n/a"
+                            val fpsRangesStr = logicalChars.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES)
+                                ?.joinToString(",") { "[${it.lower},${it.upper}]" } ?: "none"
+                            val prevFrameDurNs = previewRes?.get(CaptureResult.SENSOR_FRAME_DURATION)
+                            val stillFrameDurNs = stillRes.get(CaptureResult.SENSOR_FRAME_DURATION)
+                            sb.appendLine("--- Capture Latency Breakdown (Auto Still Probe) ---")
+                            sb.appendLine("  T_submit->onCaptureStarted (HAL Shutter Lag): ${msDiff(tSubmitNs.get(), tCaptureStartedNs.get())}")
+                            sb.appendLine("  T_started->onCaptureCompleted: ${msDiff(tCaptureStartedNs.get(), tResultDoneNs.get())} | T_started->onImageAvailable: ${msDiff(tCaptureStartedNs.get(), tImageAvailNs.get())}")
+                            sb.appendLine("  T_submit->HardwareReady (Total HW Capture): ${msDiff(tSubmitNs.get(), tReadyNs)}")
+                            sb.appendLine("  T_dngWrite: ${msDiff(tDngStartNs, tDngWriteDoneNs)} | T_exifPatch: ${msDiff(tDngWriteDoneNs, tExifDoneNs)} | DngBytes: ${tmpDng.length()}")
+                            sb.appendLine("  T_submit->DngReady (Total Native): ${msDiff(tSubmitNs.get(), tExifDoneNs)} | DiagPreWait: ${msDiff(tDiagStartNs, tSubmitNs.get())}")
+                            sb.appendLine("  FpsRanges: $fpsRangesStr | PreviewFrameDur: ${prevFrameDurNs?.let { String.format(Locale.US, "%.1fms", it / 1e6) } ?: "n/a"} | StillFrameDur: ${stillFrameDurNs?.let { String.format(Locale.US, "%.1fms", it / 1e6) } ?: "n/a"}")
+                            sb.appendLine("--- DNG IFD0 Tags (as written by DngCreator) ---")
+                            appendDngIfd0Tags(sb, tmpDng)
+                            try {
+                                val exif = ExifInterface(tmpDng.absolutePath)
+                                val ll = FloatArray(2)
+                                val hasGps = exif.getLatLong(ll)
+                                sb.appendLine("--- DNG EXIF & GPS Verification ---")
+                                sb.appendLine("  Make=${exif.getAttribute(ExifInterface.TAG_MAKE)} Model=${exif.getAttribute(ExifInterface.TAG_MODEL)} Software=${exif.getAttribute(ExifInterface.TAG_SOFTWARE)}")
+                                sb.appendLine("  DateTime=${exif.getAttribute(ExifInterface.TAG_DATETIME)} Orient=${exif.getAttribute(ExifInterface.TAG_ORIENTATION)}")
+                                sb.appendLine("  Exp=${exif.getAttribute(ExifInterface.TAG_EXPOSURE_TIME)} ISO=${@Suppress("DEPRECATION") (exif.getAttribute(ExifInterface.TAG_ISO_SPEED_RATINGS) ?: exif.getAttribute("PhotographicSensitivity"))} FNum=${exif.getAttribute(ExifInterface.TAG_F_NUMBER)} Focal=${exif.getAttribute(ExifInterface.TAG_FOCAL_LENGTH)}")
+                                sb.appendLine("  GPS=${if (hasGps) "${ll[0]}, ${ll[1]}" else "none"} (locFix=${diagLoc != null})")
+                            } catch (_: Exception) {}
+
+                            val aligned = resolvePreviewAlignedAsShotNeutral(dngResult, lastPreviewNeutral, lastPreviewAwbGains)
+                            sb.appendLine("resolvePreviewAlignedAsShotNeutral => ${aligned?.joinToString(", ") { String.format(Locale.US, "%.5f", it) } ?: "null (no patch)"}")
+                        } finally {
+                            try { tmpDng.delete() } catch (_: Exception) {}
+                        }
+                    } else {
+                        val tReadyNs = max(tResultDoneNs.get(), tImageAvailNs.get())
+                        fun msDiff(a: Long, b: Long): String =
+                            if (a > 0L && b > 0L) String.format(Locale.US, "%.1fms", (b - a) / 1_000_000.0) else "n/a"
+                        sb.appendLine("--- Capture Latency Breakdown (Auto Still Probe) ---")
+                        sb.appendLine("  T_submit->onCaptureStarted (HAL Shutter Lag): ${msDiff(tSubmitNs.get(), tCaptureStartedNs.get())}")
+                        sb.appendLine("  T_started->onCaptureCompleted: ${msDiff(tCaptureStartedNs.get(), tResultDoneNs.get())} | T_started->onImageAvailable: ${msDiff(tCaptureStartedNs.get(), tImageAvailNs.get())}")
+                        sb.appendLine("  T_submit->HardwareReady (Total HW Capture): ${msDiff(tSubmitNs.get(), tReadyNs)}")
+                        sb.appendLine("--- Still Capture Format ---")
+                        sb.appendLine("  Format=${img.format} Size=${img.width}x${img.height} (non-RAW lens)")
+                    }
+                    if (previewSnap != null) {
+                        sb.appendLine("--- Center 50% Preview YUV->sRGB Linear Stats (TonemapInv=${previewSnap.usedTonemapInverse}) ---")
+                        appendPreviewCenterStats(sb, previewSnap)
+                    } else {
+                        sb.appendLine("--- Center 50% Preview Stats ---")
+                        sb.appendLine("  unavailable (SubPreviewFallback=$subPreviewDisabledByFallback)")
+                    }
+                } catch (e: Throwable) {
+                    sb.appendLine("DIAG_EXCEPTION: ${e.message}")
+                } finally {
+                    try { img.close() } catch (_: Exception) {}
+                }
+
+                val reportStr = sb.toString()
+                val safeLensTag = (activeLensId ?: "lens").replace(Regex("[^A-Za-z0-9_-]"), "_")
+                val fileName = "camera_debug_${SimpleDateFormat("yyyyMMdd_HHmmss_SSS", Locale.US).format(Date())}_${safeLensTag}.txt"
+                if (!skipSave) {
+                    try {
+                        val tmpTxt = File(activity.cacheDir, fileName)
+                        tmpTxt.writeText(reportStr, Charsets.UTF_8)
+                        saveCaptureToPicturesPhotonMeteor(tmpTxt, fileName, "text/plain")
+                        tmpTxt.delete()
+                    } catch (_: Exception) {}
+                }
+
+                activity.runOnUiThread {
+                    result.success(mapOf("ok" to true, "report" to reportStr, "fileName" to if (skipSave) null else fileName))
+                }
+            }
+
+            fun tryCompleteDiag() {
+                if (diagImage.get() != null && diagResult.get() != null) {
+                    finishDiag(null)
+                }
+            }
+
+            val watchdog = Runnable { finishDiag("Diagnostics capture timed out") }
+            handler.postDelayed(watchdog, 4500L)
+
+            onDemandCaptureWaiting.set(true)
+            stillRdr.setOnImageAvailableListener({ r ->
+                val img = r.acquireLatestImage() ?: return@setOnImageAvailableListener
+                if (done.get() || tCaptureStartedNs.get() == 0L) {
+                    img.close()
+                    return@setOnImageAvailableListener
+                }
+                tImageAvailNs.set(System.nanoTime())
+                diagImage.getAndSet(img)?.close()
+                if (diagResult.get() != null) {
+                    handler.removeCallbacks(watchdog)
+                    tryCompleteDiag()
+                }
+            }, handler)
+
+            try {
+                val req = device.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE)
+                req.addTarget(stillRdr.surface)
+                applyExposureAndAfToBuilder(req, lockForStillCapture = true)
+                if (activeSupportsRaw) {
+                    req.set(CaptureRequest.STATISTICS_LENS_SHADING_MAP_MODE, CameraMetadata.STATISTICS_LENS_SHADING_MAP_MODE_ON)
+                    try { req.set(CaptureRequest.NOISE_REDUCTION_MODE, CameraMetadata.NOISE_REDUCTION_MODE_OFF) } catch (_: Exception) {}
+                    try { req.set(CaptureRequest.COLOR_CORRECTION_ABERRATION_MODE, CameraMetadata.COLOR_CORRECTION_ABERRATION_MODE_OFF) } catch (_: Exception) {}
+                    try { req.set(CaptureRequest.HOT_PIXEL_MODE, CameraMetadata.HOT_PIXEL_MODE_FAST) } catch (_: Exception) {}
+                }
+                tSubmitNs.set(System.nanoTime())
+                session.capture(req.build(), object : CameraCaptureSession.CaptureCallback() {
+                    override fun onCaptureStarted(
+                        s: CameraCaptureSession,
+                        r: CaptureRequest,
+                        timestamp: Long,
+                        frameNumber: Long,
+                    ) {
+                        tCaptureStartedNs.set(System.nanoTime())
+                    }
+
+                    override fun onCaptureCompleted(s: CameraCaptureSession, r: CaptureRequest, cr: TotalCaptureResult) {
+                        tResultDoneNs.set(System.nanoTime())
+                        diagResult.set(cr)
+                        if (diagImage.get() != null) {
+                            handler.removeCallbacks(watchdog)
+                            tryCompleteDiag()
+                        }
+                    }
+                    override fun onCaptureFailed(s: CameraCaptureSession, r: CaptureRequest, f: android.hardware.camera2.CaptureFailure) {
+                        handler.removeCallbacks(watchdog)
+                        finishDiag("CaptureFailed reason=${f.reason}")
+                    }
+                }, handler)
+            } catch (e: Throwable) {
+                handler.removeCallbacks(watchdog)
+                finishDiag(e.message ?: e.toString())
+            }
+        }
+        handler.post { executeDiag() }
+    }
+
+    private fun fmtMat(m: android.hardware.camera2.params.ColorSpaceTransform?): String {
+        if (m == null) return "null"
+        val items = ArrayList<String>(9)
+        for (r in 0 until 3) {
+            for (c in 0 until 3) {
+                val rat = m.getElement(c, r)
+                val v = if (rat.denominator != 0) rat.toDouble() else Double.NaN
+                items.add(String.format(Locale.US, "%.4f", v))
+            }
+        }
+        return "[${items.joinToString(", ")}]"
+    }
+
+    private fun appendCharacteristicsDiag(sb: StringBuilder, chars: CameraCharacteristics) {
+        val cfa = chars.get(CameraCharacteristics.SENSOR_INFO_COLOR_FILTER_ARRANGEMENT)
+        val wl = chars.get(CameraCharacteristics.SENSOR_INFO_WHITE_LEVEL)
+        val bl = chars.get(CameraCharacteristics.SENSOR_BLACK_LEVEL_PATTERN)
+        val blStr = if (bl != null) "[${bl.getOffsetForIndex(0,0)}, ${bl.getOffsetForIndex(1,0)}, ${bl.getOffsetForIndex(0,1)}, ${bl.getOffsetForIndex(1,1)}]" else "null"
+        val awbLockAvail = chars.get(CameraCharacteristics.CONTROL_AWB_LOCK_AVAILABLE)
+        sb.appendLine("  CFA=$cfa WhiteLevel=$wl BlackLevel=$blStr AwbLockAvail=$awbLockAvail")
+        sb.appendLine("  Ill1=${chars.get(CameraCharacteristics.SENSOR_REFERENCE_ILLUMINANT1)} Ill2=${chars.get(CameraCharacteristics.SENSOR_REFERENCE_ILLUMINANT2)}")
+        sb.appendLine("  CM1=${fmtMat(chars.get(CameraCharacteristics.SENSOR_COLOR_TRANSFORM1))}")
+        sb.appendLine("  CM2=${fmtMat(chars.get(CameraCharacteristics.SENSOR_COLOR_TRANSFORM2))}")
+        sb.appendLine("  CC1=${fmtMat(chars.get(CameraCharacteristics.SENSOR_CALIBRATION_TRANSFORM1))}")
+        sb.appendLine("  CC2=${fmtMat(chars.get(CameraCharacteristics.SENSOR_CALIBRATION_TRANSFORM2))}")
+        sb.appendLine("  FM1=${fmtMat(chars.get(CameraCharacteristics.SENSOR_FORWARD_MATRIX1))}")
+        sb.appendLine("  FM2=${fmtMat(chars.get(CameraCharacteristics.SENSOR_FORWARD_MATRIX2))}")
+    }
+
+    private fun appendCaptureResultDiag(sb: StringBuilder, res: TotalCaptureResult?, physId: String?) {
+        if (res == null) {
+            sb.appendLine("  null")
+            return
+        }
+        fun dumpOne(prefix: String, r: CaptureResult) {
+            val neut = r.get(CaptureResult.SENSOR_NEUTRAL_COLOR_POINT)
+            val neutStr = neut?.joinToString(", ") {
+                if (it.denominator != 0) String.format(Locale.US, "%.5f", it.toDouble()) else "NaN"
+            } ?: "null"
+            val gains = r.get(CaptureResult.COLOR_CORRECTION_GAINS)
+            val gainsStr = if (gains != null) {
+                String.format(Locale.US, "[R=%.4f, Ge=%.4f, Go=%.4f, B=%.4f]", gains.red, gains.greenEven, gains.greenOdd, gains.blue)
+            } else "null"
+            val ccm = fmtMat(r.get(CaptureResult.COLOR_CORRECTION_TRANSFORM))
+            val awbState = r.get(CaptureResult.CONTROL_AWB_STATE)
+            val awbLock = r.get(CaptureResult.CONTROL_AWB_LOCK)
+            val expNs = r.get(CaptureResult.SENSOR_EXPOSURE_TIME)
+            val iso = r.get(CaptureResult.SENSOR_SENSITIVITY)
+            val boost = r.get(CaptureResult.CONTROL_POST_RAW_SENSITIVITY_BOOST)
+            val dynBl = r.get(CaptureResult.SENSOR_DYNAMIC_BLACK_LEVEL)?.joinToString(", ") { String.format(Locale.US, "%.1f", it) } ?: "null"
+            val tc = r.get(CaptureResult.TONEMAP_CURVE)
+            val tcStr = if (tc != null) {
+                val n = tc.getPointCount(0)
+                val pts = listOf(0, n / 4, n / 2, (n * 3) / 4, max(0, n - 1)).distinct().map { idx ->
+                    val pt = tc.getPoint(0, idx)
+                    String.format(Locale.US, "(%.2f->%.2f)", pt.x, pt.y)
+                }
+                pts.joinToString(" ")
+            } else "null"
+            sb.appendLine("  [$prefix] Neutral=[$neutStr] Gains=$gainsStr")
+            sb.appendLine("  [$prefix] CCM=$ccm")
+            sb.appendLine("  [$prefix] AwbState=$awbState AwbLock=$awbLock ExpNs=$expNs ISO=$iso Boost=$boost DynBL=[$dynBl]")
+            sb.appendLine("  [$prefix] Tonemap=$tcStr")
+        }
+        dumpOne("logical", res)
+        if (physId != null) {
+            val physRes: CaptureResult? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                res.physicalCameraTotalResults[physId]
+            } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                @Suppress("DEPRECATION")
+                res.physicalCameraResults[physId]
+            } else null
+            if (physRes != null) dumpOne("phys:$physId", physRes)
+        }
+    }
+
+    private fun appendRawCenterStats(sb: StringBuilder, image: Image, chars: CameraCharacteristics, res: CaptureResult) {
+        val w = image.width
+        val h = image.height
+        val cfa = chars.get(CameraCharacteristics.SENSOR_INFO_COLOR_FILTER_ARRANGEMENT)
+            ?: CameraCharacteristics.SENSOR_INFO_COLOR_FILTER_ARRANGEMENT_RGGB
+        val dynBl = res.get(CaptureResult.SENSOR_DYNAMIC_BLACK_LEVEL)
+        val staticBl = chars.get(CameraCharacteristics.SENSOR_BLACK_LEVEL_PATTERN)
+        val bl = DoubleArray(4) { i ->
+            when {
+                dynBl != null && dynBl.size >= 4 -> dynBl[i].toDouble()
+                staticBl != null -> staticBl.getOffsetForIndex(i % 2, i / 2).toDouble()
+                else -> 0.0
+            }
+        }
+        val wl = (chars.get(CameraCharacteristics.SENSOR_INFO_WHITE_LEVEL) ?: 1023).toDouble().coerceAtLeast(64.0)
+        val plane = image.planes[0]
+        val buf = plane.buffer.duplicate().order(ByteOrder.LITTLE_ENDIAN)
+        val rowStride = plane.rowStride
+        val x0 = ((w / 4) and 1.inv()).coerceAtLeast(0)
+        val x1 = (((w * 3) / 4) and 1.inv()).coerceAtMost(w - 2)
+        val y0 = ((h / 4) and 1.inv()).coerceAtLeast(0)
+        val y1 = (((h * 3) / 4) and 1.inv()).coerceAtMost(h - 2)
+        val step = (max(2, min(x1 - x0, y1 - y0) / 48) and 1.inv()).coerceAtLeast(2)
+        var sr = 0.0; var sg = 0.0; var sbSum = 0.0; var cnt = 0
+        val gNorms = ArrayList<Double>(2500)
+        var y = y0
+        while (y < y1) {
+            val r0 = y * rowStride; val r1 = (y + 1) * rowStride
+            var x = x0
+            while (x < x1) {
+                val v00 = max(0.0, (buf.getShort(r0 + x * 2).toInt() and 0xFFFF) - bl[0])
+                val v01 = max(0.0, (buf.getShort(r0 + (x + 1) * 2).toInt() and 0xFFFF) - bl[1])
+                val v10 = max(0.0, (buf.getShort(r1 + x * 2).toInt() and 0xFFFF) - bl[2])
+                val v11 = max(0.0, (buf.getShort(r1 + (x + 1) * 2).toInt() and 0xFFFF) - bl[3])
+                val r: Double; val g: Double; val b: Double
+                when (cfa) {
+                    CameraCharacteristics.SENSOR_INFO_COLOR_FILTER_ARRANGEMENT_GRBG -> { g = 0.5 * (v00 + v11); r = v01; b = v10 }
+                    CameraCharacteristics.SENSOR_INFO_COLOR_FILTER_ARRANGEMENT_GBRG -> { g = 0.5 * (v00 + v11); b = v01; r = v10 }
+                    CameraCharacteristics.SENSOR_INFO_COLOR_FILTER_ARRANGEMENT_BGGR -> { b = v00; g = 0.5 * (v01 + v10); r = v11 }
+                    else -> { r = v00; g = 0.5 * (v01 + v10); b = v11 }
+                }
+                sr += r; sg += g; sbSum += b; cnt++
+                gNorms.add(g / max(1.0, wl - bl[1]))
+                x += step
+            }
+            y += step
+        }
+        if (cnt > 0 && gNorms.isNotEmpty()) {
+            gNorms.sort()
+            fun pct(p: Double) = gNorms[((gNorms.size - 1) * p).toInt().coerceIn(0, gNorms.size - 1)]
+            val mr = sr / cnt; val mg = sg / cnt; val mb = sbSum / cnt
+            sb.appendLine(String.format(Locale.US, "  Size=%dx%d MeanRGB=[%.1f, %.1f, %.1f] Ratio(R/G=%.4f, B/G=%.4f)", w, h, mr, mg, mb, mr / max(mg, 1e-4), mb / max(mg, 1e-4)))
+            sb.appendLine(String.format(Locale.US, "  NormG Percentiles: P5=%.4f P25=%.4f P50=%.4f P75=%.4f P95=%.4f", pct(0.05), pct(0.25), pct(0.50), pct(0.75), pct(0.95)))
+        }
+    }
+
+    private fun appendPreviewCenterStats(sb: StringBuilder, frame: SubPreviewFrame) {
+        val w = frame.width; val h = frame.height
+        val x0 = w / 4; val x1 = (w * 3) / 4; val y0 = h / 4; val y1 = (h * 3) / 4
+        var sr = 0.0; var sg = 0.0; var sbSum = 0.0; var cnt = 0
+        val ys = ArrayList<Double>((x1 - x0) * (y1 - y0))
+        for (y in y0 until y1) {
+            val row = y * w
+            for (x in x0 until x1) {
+                val idx = (row + x) * 4
+                val r = srgbToLinLut[frame.rgba[idx].toInt() and 0xFF]
+                val g = srgbToLinLut[frame.rgba[idx + 1].toInt() and 0xFF]
+                val b = srgbToLinLut[frame.rgba[idx + 2].toInt() and 0xFF]
+                sr += r; sg += g; sbSum += b; cnt++
+                ys.add(0.2126 * r + 0.7152 * g + 0.0722 * b)
+            }
+        }
+        if (cnt > 0 && ys.isNotEmpty()) {
+            ys.sort()
+            fun pct(p: Double) = ys[((ys.size - 1) * p).toInt().coerceIn(0, ys.size - 1)]
+            val mr = sr / cnt; val mg = sg / cnt; val mb = sbSum / cnt
+            sb.appendLine(String.format(Locale.US, "  Size=%dx%d FullAvgLinY=%.4f CenterMeanLinRGB=[%.4f, %.4f, %.4f] Ratio(R/G=%.4f, B/G=%.4f)", w, h, frame.previewAvgLinY, mr, mg, mb, mr / max(mg, 1e-4), mb / max(mg, 1e-4)))
+            sb.appendLine(String.format(Locale.US, "  LinY Percentiles: P5=%.4f P25=%.4f P50=%.4f P75=%.4f P95=%.4f", pct(0.05), pct(0.25), pct(0.50), pct(0.75), pct(0.95)))
+        }
+    }
+
+    private fun appendDngIfd0Tags(sb: StringBuilder, dngFile: File) {
+        val wanted = mapOf(
+            0xC628 to "AsShotNeutral",
+            0xC621 to "ColorMatrix1",
+            0xC622 to "ColorMatrix2",
+            0xC623 to "CameraCalibration1",
+            0xC624 to "CameraCalibration2",
+            0xC627 to "AnalogBalance",
+            0xC714 to "ForwardMatrix1",
+            0xC715 to "ForwardMatrix2",
+            0xC65A to "CalibrationIlluminant1",
+            0xC65B to "CalibrationIlluminant2",
+            0xC62A to "BaselineExposure",
+        )
+        RandomAccessFile(dngFile, "r").use { raf ->
+            if (raf.length() < 16L) return
+            val hdr = ByteArray(8)
+            raf.readFully(hdr)
+            val order = when {
+                hdr[0] == 'I'.code.toByte() && hdr[1] == 'I'.code.toByte() -> ByteOrder.LITTLE_ENDIAN
+                hdr[0] == 'M'.code.toByte() && hdr[1] == 'M'.code.toByte() -> ByteOrder.BIG_ENDIAN
+                else -> return
+            }
+            val ifdOff = ByteBuffer.wrap(hdr).order(order).getInt(4).toLong() and 0xFFFFFFFFL
+            raf.seek(ifdOff)
+            val cntBytes = ByteArray(2); raf.readFully(cntBytes)
+            val entryCount = ByteBuffer.wrap(cntBytes).order(order).short.toInt() and 0xFFFF
+            val entryBuf = ByteArray(12)
+            for (i in 0 until entryCount) {
+                raf.seek(ifdOff + 2L + i * 12L)
+                raf.readFully(entryBuf)
+                val eb = ByteBuffer.wrap(entryBuf).order(order)
+                val tag = eb.getShort(0).toInt() and 0xFFFF
+                val name = wanted[tag] ?: continue
+                val type = eb.getShort(2).toInt() and 0xFFFF
+                val count = eb.getInt(4)
+                val valOff = eb.getInt(8).toLong() and 0xFFFFFFFFL
+                if ((type == 5 || type == 10) && count in 1..12 && valOff + count * 8L <= raf.length()) {
+                    val vBuf = ByteArray(count * 8)
+                    raf.seek(valOff); raf.readFully(vBuf)
+                    val bb = ByteBuffer.wrap(vBuf).order(order)
+                    val vals = (0 until count).map { idx ->
+                        val n = if (type == 10) bb.getInt(idx * 8).toDouble() else (bb.getInt(idx * 8).toLong() and 0xFFFFFFFFL).toDouble()
+                        val d = if (type == 10) bb.getInt(idx * 8 + 4).toDouble() else (bb.getInt(idx * 8 + 4).toLong() and 0xFFFFFFFFL).toDouble()
+                        if (d != 0.0) String.format(Locale.US, "%.4f", n / d) else "NaN"
+                    }
+                    sb.appendLine("  $name=[${vals.joinToString(", ")}]")
+                } else if (type == 3 && count == 1) {
+                    val v = eb.getShort(8).toInt() and 0xFFFF
+                    sb.appendLine("  $name=$v")
+                }
+            }
+        }
+    }
+
+    fun getCameraEnvironmentReport(): Map<String, Any?> {
+        val camPerm = androidx.core.content.ContextCompat.checkSelfPermission(
+            activity, android.Manifest.permission.CAMERA
+        ) == android.content.pm.PackageManager.PERMISSION_GRANTED
+        val fineLoc = androidx.core.content.ContextCompat.checkSelfPermission(
+            activity, android.Manifest.permission.ACCESS_FINE_LOCATION
+        ) == android.content.pm.PackageManager.PERMISSION_GRANTED
+        val coarseLoc = androidx.core.content.ContextCompat.checkSelfPermission(
+            activity, android.Manifest.permission.ACCESS_COARSE_LOCATION
+        ) == android.content.pm.PackageManager.PERMISSION_GRANTED
+        val mediaPerm = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            androidx.core.content.ContextCompat.checkSelfPermission(
+                activity, android.Manifest.permission.READ_MEDIA_IMAGES
+            ) == android.content.pm.PackageManager.PERMISSION_GRANTED
+        } else {
+            androidx.core.content.ContextCompat.checkSelfPermission(
+                activity, android.Manifest.permission.READ_EXTERNAL_STORAGE
+            ) == android.content.pm.PackageManager.PERMISSION_GRANTED
+        }
+
+        val camDetails = mutableListOf<String>()
+        try {
+            for (id in cameraManager.cameraIdList) {
+                val cc = cameraManager.getCameraCharacteristics(id)
+                val lf = cc.get(CameraCharacteristics.LENS_FACING)
+                if (lf != CameraCharacteristics.LENS_FACING_BACK && lf != CameraCharacteristics.LENS_FACING_FRONT) continue
+                val facingTag = if (lf == CameraCharacteristics.LENS_FACING_FRONT) "FRONT" else "BACK"
+                val hw = when (cc.get(CameraCharacteristics.INFO_SUPPORTED_HARDWARE_LEVEL)) {
+                    CameraMetadata.INFO_SUPPORTED_HARDWARE_LEVEL_LEGACY -> "LEGACY"
+                    CameraMetadata.INFO_SUPPORTED_HARDWARE_LEVEL_LIMITED -> "LIMITED"
+                    CameraMetadata.INFO_SUPPORTED_HARDWARE_LEVEL_FULL -> "FULL"
+                    CameraMetadata.INFO_SUPPORTED_HARDWARE_LEVEL_3 -> "LEVEL_3"
+                    else -> "OTHER"
+                }
+                val caps = cc.get(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES) ?: IntArray(0)
+                val hasRaw = caps.contains(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_RAW)
+                val hasManual = caps.contains(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_MANUAL_SENSOR)
+                val phys = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                    cc.physicalCameraIds.joinToString(",")
+                } else ""
+                val focals = cc.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS)
+                    ?.joinToString(",") { String.format(Locale.US, "%.2f", it) } ?: "n/a"
+                val zRange = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                    cc.get(CameraCharacteristics.CONTROL_ZOOM_RATIO_RANGE)
+                } else null
+                val zStr = if (zRange != null) {
+                    String.format(Locale.US, "%.2f..%.2f", zRange.lower, zRange.upper)
+                } else {
+                    val maxDig = cc.get(CameraCharacteristics.SCALER_AVAILABLE_MAX_DIGITAL_ZOOM) ?: 1.0f
+                    String.format(Locale.US, "1.00..%.2f", maxDig)
+                }
+                camDetails.add("id=$id facing=$facingTag hw=$hw raw=$hasRaw manual=$hasManual focal=[$focals] zoom=[$zStr] phys=[$phys]")
+            }
+            // Probe hidden numeric IDs not exposed in cameraIdList (diagnostics for OEM HALs like vivo)
+            val exposedSet = cameraManager.cameraIdList.toSet()
+            for (probeId in listOf("2", "3", "4", "5", "6", "7")) {
+                if (exposedSet.contains(probeId)) continue
+                try {
+                    val hcc = cameraManager.getCameraCharacteristics(probeId)
+                    val hlf = hcc.get(CameraCharacteristics.LENS_FACING)
+                    val hFacing = when (hlf) {
+                        CameraCharacteristics.LENS_FACING_FRONT -> "FRONT"
+                        CameraCharacteristics.LENS_FACING_BACK -> "BACK"
+                        else -> "EXT"
+                    }
+                    val hCaps = hcc.get(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES) ?: IntArray(0)
+                    val hRaw = hCaps.contains(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_RAW)
+                    val hFocals = hcc.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS)
+                        ?.joinToString(",") { String.format(Locale.US, "%.2f", it) } ?: "n/a"
+                    camDetails.add("hiddenId=$probeId facing=$hFacing raw=$hRaw focal=[$hFocals]")
+                } catch (_: Exception) {}
+            }
+        } catch (e: Exception) {
+            camDetails.add("enumError=${e.message}")
+        }
+
+        val sb = StringBuilder()
+        sb.appendLine("--- Environment & Hardware Audit ---")
+        sb.appendLine("Device: ${Build.MANUFACTURER} ${Build.MODEL} (${Build.DEVICE}) | Android SDK ${Build.VERSION.SDK_INT} (${Build.VERSION.RELEASE})")
+        sb.appendLine("Permissions: CAMERA=$camPerm | LOCATION=${fineLoc || coarseLoc} (fine=$fineLoc) | READ_MEDIA=$mediaPerm")
+        sb.appendLine("AfAeLock: mode=$lockMode holdActive=$lockedAeHoldActive manualHold=$lockedAeUseManualHold expNs=$lockedAeExposureNs iso=$lockedAeIso boost=$lockedAePostRawBoost")
+        sb.appendLine("RearLogicalCameras (${camDetails.size}):")
+        for (line in camDetails) {
+            sb.appendLine("  $line")
+        }
+
+        return mapOf(
+            "device" to "${Build.MANUFACTURER} ${Build.MODEL}",
+            "sdk" to Build.VERSION.SDK_INT,
+            "hasCameraPerm" to camPerm,
+            "hasLocationPerm" to (fineLoc || coarseLoc),
+            "hasMediaPerm" to mediaPerm,
+            "rearCameraCount" to camDetails.size,
+            "report" to sb.toString().trimEnd(),
+        )
+    }
+
+    fun probeActivePreviewHealth(result: MethodChannel.Result) {
+        ensureCameraThread()
+        val handler = cameraHandler!!
+        val startMs = System.currentTimeMillis()
+        fun check() {
+            val device = cameraDevice
+            val session = captureSession
+            if (device == null || session == null) {
+                activity.runOnUiThread {
+                    result.success(mapOf("opened" to false, "blackScreen" to true, "error" to "Session not open"))
+                }
+                return
+            }
+            val elapsed = System.currentTimeMillis() - startMs
+            val frames = previewFrameCount
+            val snap = lastPreviewSnapshot.get()
+            val prevRes = lastPreviewCaptureResult
+            val snapFresh = subPreviewDisabledByFallback || (snap != null && snap.capturedMs >= cameraSessionOpenedMs)
+            if ((frames < 2L || !snapFresh || prevRes == null) && elapsed < 750L) {
+                handler.postDelayed({ check() }, 70L)
+                return
+            }
+            val measuredFps = if (emaPreviewFrameDeltaMs > 0.1) 1000.0 / emaPreviewFrameDeltaMs else 0.0
+            val avgLinY = snap?.previewAvgLinY ?: lastPreviewAvgLinY
+            val iso = prevRes?.get(CaptureResult.SENSOR_SENSITIVITY) ?: 0
+            val expNs = prevRes?.get(CaptureResult.SENSOR_EXPOSURE_TIME) ?: 0L
+            val awbState = prevRes?.get(CaptureResult.CONTROL_AWB_STATE) ?: -1
+            val blackScreen = frames <= 0L || (!subPreviewDisabledByFallback && snap == null) || (avgLinY <= 1e-4 && iso == 0)
+            val (subCorrupt, subBlackBorderFrac) = inspectSubPreviewCorruption(snap)
+            activity.runOnUiThread {
+                result.success(mapOf(
+                    "opened" to true,
+                    "previewFrames" to frames,
+                    "measuredFps" to measuredFps,
+                    "subPreviewActive" to !subPreviewDisabledByFallback,
+                    "subPreviewFallback" to subPreviewDisabledByFallback,
+                    "subPreviewCorrupt" to subCorrupt,
+                    "subPreviewBlackBorderFrac" to subBlackBorderFrac,
+                    "previewBoundToPhysical" to previewBoundToPhysical,
+                    "previewAvgLinY" to avgLinY,
+                    "blackScreen" to blackScreen,
+                    "iso" to iso,
+                    "expNs" to expNs,
+                    "awbState" to awbState,
+                    "supportsRaw" to activeSupportsRaw,
+                    "zslActive" to isZslRingActive(),
+                ))
+            }
+        }
+        handler.post { check() }
+    }
+
+    fun probeAndCalibrateActiveLens(
+        slotLabel: String?,
+        testManualShutter: Boolean,
+        result: MethodChannel.Result,
+    ) {
+        ensureCameraThread()
+        val handler = cameraHandler!!
+        val waitStartMs = System.currentTimeMillis()
+        fun executeProbe() {
+            val device = cameraDevice
+            val session = captureSession
+            val stillRdr = stillReader
+            val logicalChars = activeChars
+            val stillChars = activeStillChars ?: logicalChars
+            if (device == null || session == null || stillRdr == null || logicalChars == null || stillChars == null) {
+                activity.runOnUiThread {
+                    result.success(mapOf(
+                        "ok" to false,
+                        "opened" to false,
+                        "error" to "Camera is not open",
+                        "report" to "ERROR: Camera session not open for ${slotLabel ?: activeLensId}",
+                    ))
+                }
+                return
+            }
+
+            val snapNow = lastPreviewSnapshot.get()
+            val snapFresh = subPreviewDisabledByFallback ||
+                (snapNow != null && snapNow.capturedMs >= cameraSessionOpenedMs)
+            val prevResNow = lastPreviewCaptureResult
+            val awbStateNow = prevResNow?.get(CaptureResult.CONTROL_AWB_STATE)
+            val awbSettled = awbStateNow == CameraMetadata.CONTROL_AWB_STATE_CONVERGED ||
+                awbStateNow == CameraMetadata.CONTROL_AWB_STATE_LOCKED
+            val elapsedWait = System.currentTimeMillis() - waitStartMs
+            if (((!snapFresh || prevResNow == null) && elapsedWait < 1100L) ||
+                (!awbSettled && elapsedWait < 1300L)
+            ) {
+                handler.postDelayed({ executeProbe() }, 80L)
+                return
+            }
+
+            if (!capturingNow.compareAndSet(false, true)) {
+                activity.runOnUiThread {
+                    result.success(mapOf(
+                        "ok" to false,
+                        "opened" to true,
+                        "error" to "Capture already in progress",
+                        "report" to "ERROR: Capture already in progress for ${slotLabel ?: activeLensId}",
+                    ))
+                }
+                return
+            }
+
+            val tProbeStartNs = System.nanoTime()
+            captureStartedMs = System.currentTimeMillis()
+            val previewSnap = lastPreviewSnapshot.get()
+            val previewRes = lastPreviewCaptureResult
+            val physId = activePhysicalCameraId
+            val autoPreviewFps = if (emaPreviewFrameDeltaMs > 0.1) 1000.0 / emaPreviewFrameDeltaMs else 0.0
+            val previewIso = previewRes?.get(CaptureResult.SENSOR_SENSITIVITY) ?: 0
+            val previewExpNs = previewRes?.get(CaptureResult.SENSOR_EXPOSURE_TIME) ?: 0L
+            val previewBoost = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                previewRes?.get(CaptureResult.CONTROL_POST_RAW_SENSITIVITY_BOOST) ?: 100
+            } else 100
+            val blackScreen = previewFrameCount <= 0L || (!subPreviewDisabledByFallback && previewSnap == null)
+
+            val focals = stillChars.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS)
+                ?.joinToString(",") { String.format(Locale.US, "%.2fmm", it) } ?: "none"
+            val activeArr = stillChars.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE)
+            val activeArrStr = if (activeArr != null) "${activeArr.width()}x${activeArr.height()}" else "none"
+
+            val sb = StringBuilder()
+            sb.appendLine("=== Auto-Calibration & Full Multi-Condition Diagnostics: ${slotLabel ?: activeLensId} ===")
+            sb.appendLine("Device: ${Build.MANUFACTURER} ${Build.MODEL} (SDK ${Build.VERSION.SDK_INT})")
+            val facingDiag = if (activeLensFacing == CameraCharacteristics.LENS_FACING_FRONT) "FRONT" else "BACK"
+            sb.appendLine("ActiveLensId: $activeLensId | Facing: $facingDiag | AfSupported: ${isAfSupported(logicalChars)} | OpenCamId: $activeOpenCameraId | PhysicalId: ${physId ?: "none"} | ZoomOverride: ${activeZoomRatio ?: "none"} | SupportsRaw: $activeSupportsRaw")
+            sb.appendLine("Focal: $focals | ActiveArray: $activeArrStr | PreviewSize: ${previewSize.width}x${previewSize.height} | SensorOrient: $sensorOrientation | DevRot: $deviceRotationDeg")
+            sb.appendLine("TonemapInvActive: ${lastPreviewTonemapRemapU8 != null} (pts=$lastPreviewTonemapPoints) | PreviewBoundToPhys: $previewBoundToPhysical | SubPreviewFallback: $subPreviewDisabledByFallback | BlackScreen: $blackScreen")
+            if (previewSnap != null) {
+                sb.appendLine("YUVLayout: ${previewSnap.yuvLayoutInfo} | PreviewAgeMs: ${captureStartedMs - previewSnap.capturedMs}")
+            }
+
+            // Full pipeline, sensor & ZSL capabilities (restored from runCameraDiagnostics)
+            val hwLevel = when (logicalChars.get(CameraCharacteristics.INFO_SUPPORTED_HARDWARE_LEVEL)) {
+                CameraMetadata.INFO_SUPPORTED_HARDWARE_LEVEL_LEGACY -> "LEGACY"
+                CameraMetadata.INFO_SUPPORTED_HARDWARE_LEVEL_LIMITED -> "LIMITED"
+                CameraMetadata.INFO_SUPPORTED_HARDWARE_LEVEL_FULL -> "FULL"
+                CameraMetadata.INFO_SUPPORTED_HARDWARE_LEVEL_3 -> "LEVEL_3"
+                CameraMetadata.INFO_SUPPORTED_HARDWARE_LEVEL_EXTERNAL -> "EXTERNAL"
+                else -> "UNKNOWN"
+            }
+            val pipeDepth = logicalChars.get(CameraCharacteristics.REQUEST_PIPELINE_MAX_DEPTH)
+            val caps = logicalChars.get(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES) ?: IntArray(0)
+            val capNames = mutableListOf<String>()
+            if (caps.contains(CameraMetadata.REQUEST_AVAILABLE_CAPABILITIES_RAW)) capNames.add("RAW")
+            if (caps.contains(CameraMetadata.REQUEST_AVAILABLE_CAPABILITIES_MANUAL_SENSOR)) capNames.add("MANUAL_SENSOR")
+            if (caps.contains(CameraMetadata.REQUEST_AVAILABLE_CAPABILITIES_PRIVATE_REPROCESSING)) capNames.add("PRIVATE_REPROC")
+            if (caps.contains(CameraMetadata.REQUEST_AVAILABLE_CAPABILITIES_YUV_REPROCESSING)) capNames.add("YUV_REPROC")
+            if (caps.contains(CameraMetadata.REQUEST_AVAILABLE_CAPABILITIES_BURST_CAPTURE)) capNames.add("BURST")
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P && caps.contains(CameraMetadata.REQUEST_AVAILABLE_CAPABILITIES_LOGICAL_MULTI_CAMERA)) capNames.add("LOGICAL_MULTI_CAM")
+            val isoRangeDiag = stillChars.get(CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE)
+            val boostRangeDiag = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                stillChars.get(CameraCharacteristics.CONTROL_POST_RAW_SENSITIVITY_BOOST_RANGE)
+            } else null
+            val logExpRange = logicalChars.get(CameraCharacteristics.SENSOR_INFO_EXPOSURE_TIME_RANGE)
+            val physExpRange = if (stillChars !== logicalChars) stillChars.get(CameraCharacteristics.SENSOR_INFO_EXPOSURE_TIME_RANGE) else null
+            val (effMinNs, effMaxNs) = resolveEffectiveExposureRange()
+            val stillMapDiag = stillChars.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
+            val rawOutSizes = stillMapDiag?.getOutputSizes(ImageFormat.RAW_SENSOR)
+            val selRawSize = rawOutSizes?.let { chooseHardwareBinnedStillSize(it) }
+            val rawMinDurMs = selRawSize?.let { (stillMapDiag.getOutputMinFrameDuration(ImageFormat.RAW_SENSOR, it) / 1e6) }
+            val rawStallDurMs = selRawSize?.let { (stillMapDiag.getOutputStallDuration(ImageFormat.RAW_SENSOR, it) / 1e6) }
+            val fpsRangesStr = logicalChars.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES)
+                ?.joinToString(",") { "[${it.lower},${it.upper}]" } ?: "none"
+            val zslBufCounts = synchronized(zslLock) { Pair(zslImages.size, zslResults.size) }
+            val lscPresent = previewRes?.get(CaptureResult.STATISTICS_LENS_SHADING_CORRECTION_MAP) != null
+
+            sb.appendLine("--- Pipeline, Sensor & ZSL Capabilities ---")
+            sb.appendLine("  HWLevel=$hwLevel | PipelineMaxDepth=$pipeDepth | Caps=[${capNames.joinToString(",")}]")
+            sb.appendLine("  IsoRange=${isoRangeDiag?.let { "${it.lower}..${it.upper}" } ?: "none"} | PostRawBoostRange=${boostRangeDiag?.let { "${it.lower}..${it.upper}" } ?: "none"}")
+            sb.appendLine("  ExpRange: logical=${logExpRange?.let { String.format(Locale.US, "%.3f..%.1fms", it.lower / 1e6, it.upper / 1e6) } ?: "none"} | physical=${physExpRange?.let { String.format(Locale.US, "%.3f..%.1fms", it.lower / 1e6, it.upper / 1e6) } ?: "same"} | effective=${String.format(Locale.US, "%.3f..%.1fms", effMinNs / 1e6, effMaxNs / 1e6)}")
+            sb.appendLine("  FpsRanges: $fpsRangesStr")
+            sb.appendLine("  SelectedRawSize=${selRawSize?.let { "${it.width}x${it.height}" } ?: "none"} | RawMinFrameDur=${rawMinDurMs?.let { String.format(Locale.US, "%.1fms", it) } ?: "n/a"} | RawStallDur=${rawStallDurMs?.let { String.format(Locale.US, "%.1fms", it) } ?: "n/a"}")
+            sb.appendLine("  ZslRingActive=${isZslRingActive()} | ZslFallbackDisabled=$zslFallbackDisabled | ZslRingImages=${zslBufCounts.first} | ZslRingResults=${zslBufCounts.second} | PreviewLscMap=$lscPresent")
+            sb.appendLine("  PreviewMeasuredFps=${String.format(Locale.US, "%.1ffps", autoPreviewFps)} (emaDelta=${String.format(Locale.US, "%.1fms", emaPreviewFrameDeltaMs)}, frames=$previewFrameCount) | AeState=${previewRes?.get(CaptureResult.CONTROL_AE_STATE)} | AfState=${previewRes?.get(CaptureResult.CONTROL_AF_STATE)} | AwbState=${previewRes?.get(CaptureResult.CONTROL_AWB_STATE)}")
+
+            val warnings = mutableListOf<String>()
+            val (subPreviewCorrupt, subBlackBorderFrac) = inspectSubPreviewCorruption(previewSnap)
+            var rawCorruptDetected = activeSupportsRaw && lastRawBufferCorrupt
+            if (blackScreen) warnings.add("BLACK_SCREEN")
+            if (subPreviewDisabledByFallback) warnings.add("SUBPREVIEW_FALLBACK")
+            if (subPreviewCorrupt) {
+                warnings.add("SUBPREVIEW_CORRUPT")
+                sb.appendLine(String.format(Locale.US, "  [WARN] SubPreview border corruption detected: blackBorder=%.1f%%", subBlackBorderFrac * 100.0))
+            }
+
+            // Condition A: Scheme B ZSL Ring Buffer Probe (with real DNG write timing)
+            var zslHit = false
+            var zslAgeMs = -1L
+            sb.appendLine("--- Condition A: ZSL Ring Buffer Probe (Scheme B Live Shutter) ---")
+            if (isZslRingActive()) {
+                val tZslStartNs = System.nanoTime()
+                val zslMatched = popMatchedZslFrame()
+                val tZslGrabNs = System.nanoTime()
+                if (zslMatched != null) {
+                    zslHit = true
+                    zslAgeMs = zslMatched.third
+                    val (zImg, zRes, _) = zslMatched
+                    val tmpZsl = File(activity.cacheDir, "pm_calib_zsl_${System.currentTimeMillis()}.dng")
+                    try {
+                        val tZDngStart = System.nanoTime()
+                        val zPhysRes: CaptureResult? = if (physId != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                            zRes.physicalCameraTotalResults[physId]
+                        } else if (physId != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                            @Suppress("DEPRECATION")
+                            zRes.physicalCameraResults[physId]
+                        } else null
+                        val zDngRes: CaptureResult = zPhysRes ?: zRes
+                        val zdng = DngCreator(stillChars, zDngRes)
+                        zdng.setOrientation(sensorOrientToExif(computeCaptureOrientationDeg()))
+                        zdng.setDescription("Photon Meteor RAW")
+                        FileOutputStream(tmpZsl).use { fos -> zdng.writeByteBuffer(fos, Size(zImg.width, zImg.height), ByteBuffer.wrap(zImg.bytes).order(ByteOrder.nativeOrder()), 0L) }
+                        zdng.close()
+                        val tZDngDone = System.nanoTime()
+                        try { ensureDngExifMetadataInPlace(tmpZsl, stillChars, zDngRes, zRes) } catch (_: Exception) {}
+                        val tZExifDone = System.nanoTime()
+                        val zExp = zDngRes.get(CaptureResult.SENSOR_EXPOSURE_TIME) ?: zRes.get(CaptureResult.SENSOR_EXPOSURE_TIME)
+                        val zIso = zDngRes.get(CaptureResult.SENSOR_SENSITIVITY) ?: zRes.get(CaptureResult.SENSOR_SENSITIVITY)
+                        val zBoost = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                            zDngRes.get(CaptureResult.CONTROL_POST_RAW_SENSITIVITY_BOOST) ?: zRes.get(CaptureResult.CONTROL_POST_RAW_SENSITIVITY_BOOST)
+                        } else null
+                        sb.appendLine("  ZSL_HIT=true | T_zslGrab=${String.format(Locale.US, "%.2fms", (tZslGrabNs - tZslStartNs) / 1e6)} | FrameAge=${zslAgeMs}ms | DngWrite=${String.format(Locale.US, "%.1fms", (tZDngDone - tZDngStart) / 1e6)} | ExifPatch=${String.format(Locale.US, "%.1fms", (tZExifDone - tZDngDone) / 1e6)} | DngBytes=${tmpZsl.length()}")
+                        sb.appendLine("  ZSL ExpNs=$zExp ISO=$zIso Boost=$zBoost | TotalZslNative=${String.format(Locale.US, "%.1fms", (tZExifDone - tZslStartNs) / 1e6)}")
+                    } catch (e: Throwable) {
+                        sb.appendLine("  ZSL_HIT=true | ZSL_DNG_ERROR=${e.message}")
+                    } finally {
+
+                        try { tmpZsl.delete() } catch (_: Exception) {}
+                    }
+                } else {
+                    sb.appendLine("  ZSL_HIT=false (ring empty; images=${zslBufCounts.first}, results=${zslBufCounts.second})")
+                }
+            } else {
+                sb.appendLine("  ZslRingActive=false (zslFallbackDisabled=$zslFallbackDisabled)")
+            }
+
+            appendDistortionDiag(sb, stillChars, previewRes, null)
+            sb.appendLine("--- Logical CameraCharacteristics ---")
+            appendCharacteristicsDiag(sb, logicalChars)
+            if (stillChars !== logicalChars) {
+                sb.appendLine("--- Physical CameraCharacteristics ($physId) ---")
+                appendCharacteristicsDiag(sb, stillChars)
+            }
+            sb.appendLine("--- Live Preview CaptureResult ---")
+            appendCaptureResultDiag(sb, previewRes, physId)
+
+            val tSubmitNs = AtomicLong(0L)
+            val tCaptureStartedNs = AtomicLong(0L)
+            val tResultDoneNs = AtomicLong(0L)
+            val tImageAvailNs = AtomicLong(0L)
+            val done = AtomicBoolean(false)
+            val probeImage = AtomicReference<Image?>(null)
+            val probeResult = AtomicReference<TotalCaptureResult?>(null)
+
+            fun finishWithManualCheck(
+                ok: Boolean,
+                err: String?,
+                wbR: Double,
+                wbB: Double,
+                evBias: Double,
+                hiBias: Double,
+                shBias: Double,
+                stillIso: Int,
+                stillExpNs: Long,
+                halLagMs: Double,
+                dngReadyMs: Double,
+                exifComplete: Boolean,
+                hasGps: Boolean,
+                lowLightWarning: Boolean,
+                isoClamped: Boolean,
+            ) {
+                fun emitFinal(manualTested: Boolean, manualExpAppliedNs: Long, recoveredFps: Double, lowFpsLatch: Boolean) {
+                    var score = 100
+                    if (!ok) score -= 50
+                    if (blackScreen) score -= 45
+                    if (rawCorruptDetected) score -= 60
+                    if (subPreviewCorrupt) score -= 25
+                    if (!activeSupportsRaw) score -= 18
+                    if (subPreviewDisabledByFallback) score -= 12
+                    if (lowLightWarning) score -= 10
+                    if (isoClamped) score -= 8
+                    if (lowFpsLatch) score -= 15
+                    if (!exifComplete) score -= 6
+                    score = score.coerceIn(0, 100)
+                    sb.appendLine("--- Final Calibration Summary ---")
+                    sb.appendLine("  ok=$ok score=$score warnings=${if (warnings.isEmpty()) "none" else warnings.joinToString(",")}")
+                    sb.appendLine(String.format(Locale.US, "  Biases: wbR=%.3f wbB=%.3f ev=%+.2f hi=%+.2f sh=%+.2f", wbR, wbB, evBias, hiBias, shBias))
+                    if (err != null) sb.appendLine("  Error: $err")
+
+                    activity.runOnUiThread {
+                        result.success(mapOf(
+                            "ok" to ok,
+                            "opened" to true,
+                            "error" to err,
+                            "blackScreen" to blackScreen,
+                            "rawCorrupt" to rawCorruptDetected,
+                            "subPreviewCorrupt" to subPreviewCorrupt,
+                            "subPreviewFallback" to subPreviewDisabledByFallback,
+                            "zslActive" to isZslRingActive(),
+                            "zslHit" to zslHit,
+                            "measuredFps" to autoPreviewFps,
+                            "previewAvgLinY" to (previewSnap?.previewAvgLinY ?: lastPreviewAvgLinY),
+                            "lowLightWarning" to lowLightWarning,
+                            "isoClamped" to isoClamped,
+                            "previewIso" to previewIso,
+                            "stillIso" to stillIso,
+                            "manualShutterTested" to manualTested,
+                            "manualShutterAppliedNs" to manualExpAppliedNs,
+                            "manualShutterRecoveredFps" to recoveredFps,
+                            "lowFpsLatchDetected" to lowFpsLatch,
+                            "halShutterLagMs" to halLagMs,
+                            "dngReadyMs" to dngReadyMs,
+                            "exifComplete" to exifComplete,
+                            "hasGps" to hasGps,
+                            "wbGainR" to wbR,
+                            "wbGainB" to wbB,
+                            "exposureBiasEv" to evBias,
+                            "highlightsBias" to hiBias,
+                            "shadowsBias" to shBias,
+                            "warnings" to warnings.toList(),
+                            "score" to score,
+                            "report" to sb.toString().trimEnd(),
+                        ))
+                    }
+                }
+
+                if (!testManualShutter || !ok) {
+                    emitFinal(false, 0L, autoPreviewFps, false)
+                    return
+                }
+                // Condition C: Slow-shutter (200ms) Manual -> Auto recovery probe using real frame count window
+                val (minNs, maxNs) = resolveEffectiveExposureRange()
+                val targetSlowNs = 200_000_000L.coerceIn(minNs, maxNs)
+                sb.appendLine("--- Condition C: Slow-Shutter Manual -> Auto Recovery Probe ---")
+                setManualShutter(targetSlowNs)
+                handler.postDelayed({
+                    val manualRes = lastPreviewCaptureResult
+                    val appliedNs = manualRes?.get(CaptureResult.SENSOR_EXPOSURE_TIME) ?: 0L
+                    val manualDurNs = manualRes?.get(CaptureResult.SENSOR_FRAME_DURATION) ?: 0L
+                    sb.appendLine(String.format(Locale.US, "  ManualSlow: target=%.1fms applied=%.1fms frameDur=%.1fms", targetSlowNs / 1e6, appliedNs / 1e6, manualDurNs / 1e6))
+                    setManualShutter(null)
+                    // Wait 300ms for Auto pipeline to switch back, then measure real frames over a fresh 500ms window
+                    handler.postDelayed({
+                        val framesAtWinStart = previewFrameCount
+                        val winStartMs = System.currentTimeMillis()
+                        handler.postDelayed({
+                            val winMs = (System.currentTimeMillis() - winStartMs).coerceAtLeast(1L)
+                            val winFrames = (previewFrameCount - framesAtWinStart).coerceAtLeast(0L)
+                            val recFps = winFrames * 1000.0 / winMs.toDouble()
+                            val recRes = lastPreviewCaptureResult
+                            val recDurMs = (recRes?.get(CaptureResult.SENSOR_FRAME_DURATION) ?: 0L) / 1e6
+                            val latch = autoPreviewFps >= 15.0 && recFps < autoPreviewFps * 0.55
+                            if (latch) warnings.add("LOW_FPS_LATCH")
+                            sb.appendLine(String.format(Locale.US, "  AutoRecovery: baseFps=%.1f recoveredFps=%.1f (winFrames=%d/%dms) frameDur=%.1fms lowFpsLatch=%s", autoPreviewFps, recFps, winFrames, winMs, recDurMs, latch))
+                            emitFinal(true, appliedNs, recFps, latch)
+                        }, 500L)
+                    }, 300L)
+                }, 480L)
+            }
+
+            fun completeProbe(err: String?) {
+                if (!done.compareAndSet(false, true)) return
+                onDemandCaptureWaiting.set(false)
+                stillRdr.setOnImageAvailableListener({ r ->
+                    handleStillReaderImage(r)
+                }, subPreviewHandler ?: handler)
+                capturingNow.set(false)
+                cameraHandler?.post { updateRepeatingPreview(triggerAf = false) }
+
+                val img = probeImage.getAndSet(null)
+                val stillRes = probeResult.getAndSet(null)
+                if (err != null || img == null || stillRes == null) {
+                    try { img?.close() } catch (_: Exception) {}
+                    finishWithManualCheck(
+                        ok = false,
+                        err = err ?: "Missing probe capture frame",
+                        wbR = 1.0, wbB = 1.0, evBias = 0.0, hiBias = 0.0, shBias = 0.0,
+                        stillIso = 0, stillExpNs = 0L, halLagMs = -1.0, dngReadyMs = -1.0,
+                        exifComplete = false, hasGps = false, lowLightWarning = false, isoClamped = false,
+                    )
+                    return
+                }
+
+                var wbR = 1.0; var wbB = 1.0; var evBias = 0.0; var hiBias = 0.0; var shBias = 0.0
+                var stillIso = 0; var stillExpNs = 0L
+                var halLagMs = -1.0; var dngReadyMs = -1.0
+                var exifComplete = false; var hasGps = false
+                var lowLightWarning = false; var isoClamped = false
+                var probeOk = true
+                var probeErr: String? = null
+
+                try {
+                    sb.appendLine("--- Condition B: Still Auto CaptureResult ---")
+                    appendCaptureResultDiag(sb, stillRes, physId)
+
+                    val rawPhysRes: CaptureResult? = if (physId != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                        stillRes.physicalCameraTotalResults[physId]
+                    } else if (physId != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                        @Suppress("DEPRECATION")
+                        stillRes.physicalCameraResults[physId]
+                    } else null
+                    val physNeutral = rawPhysRes?.get(CaptureResult.SENSOR_NEUTRAL_COLOR_POINT)
+                    val physNeutralValid = physNeutral != null && physNeutral.size == 3 &&
+                        physNeutral.all { it.denominator != 0 && it.toDouble() > 1e-4 && it.toDouble().isFinite() }
+                    val physHasCoreExif = rawPhysRes != null &&
+                        rawPhysRes.get(CaptureResult.SENSOR_EXPOSURE_TIME) != null &&
+                        rawPhysRes.get(CaptureResult.SENSOR_SENSITIVITY) != null &&
+                        rawPhysRes.get(CaptureResult.LENS_FOCAL_LENGTH) != null &&
+                        rawPhysRes.get(CaptureResult.LENS_APERTURE) != null
+                    val dngResult: CaptureResult = if (rawPhysRes != null && physNeutralValid && physHasCoreExif) rawPhysRes else stillRes
+                    sb.appendLine("DngCreator result source: ${if (dngResult === rawPhysRes) "physical($physId)" else "logical"}")
+
+                    stillIso = dngResult.get(CaptureResult.SENSOR_SENSITIVITY)
+                        ?: stillRes.get(CaptureResult.SENSOR_SENSITIVITY) ?: 0
+                    stillExpNs = dngResult.get(CaptureResult.SENSOR_EXPOSURE_TIME)
+                        ?: stillRes.get(CaptureResult.SENSOR_EXPOSURE_TIME) ?: 0L
+                    val stillBoost = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                        dngResult.get(CaptureResult.CONTROL_POST_RAW_SENSITIVITY_BOOST)
+                            ?: stillRes.get(CaptureResult.CONTROL_POST_RAW_SENSITIVITY_BOOST) ?: 100
+                    } else 100
+                    isoClamped = previewIso > 0 && stillIso > 0 && stillIso < (previewIso * 0.85).toInt()
+                    if (isoClamped) warnings.add("ISO_CLAMPED(${previewIso}->${stillIso})")
+
+                    fun msDiff(a: Long, b: Long): String =
+                        if (a > 0L && b > 0L) String.format(Locale.US, "%.1fms", (b - a) / 1_000_000.0) else "n/a"
+                    val tReadyNs = max(tResultDoneNs.get(), tImageAvailNs.get())
+                    halLagMs = if (tSubmitNs.get() > 0L && tCaptureStartedNs.get() > 0L) {
+                        (tCaptureStartedNs.get() - tSubmitNs.get()) / 1_000_000.0
+                    } else -1.0
+
+                    if (activeSupportsRaw && img.format == ImageFormat.RAW_SENSOR) {
+                        val (stillRawCorrupt, stillRawDiag) = inspectRawImageCorruption(img)
+                        sb.appendLine("--- Still RAW Buffer Integrity ---")
+                        sb.appendLine("  $stillRawDiag")
+                        if (stillRawCorrupt) {
+                            rawCorruptDetected = true
+                            if (!warnings.contains("RAW_CORRUPT")) warnings.add("RAW_CORRUPT")
+                        }
+                        sb.appendLine("--- Center 50% RAW Bayer Stats ---")
+                        appendRawCenterStats(sb, img, stillChars, dngResult)
+
+                        val tmpDng = File(activity.cacheDir, "pm_calib_probe_${System.currentTimeMillis()}.dng")
+                        try {
+                            val tDngStartNs = System.nanoTime()
+                            val loc = getLastKnownLocationSafe()
+                            val dng = DngCreator(stillChars, dngResult)
+                            dng.setOrientation(sensorOrientToExif(computeCaptureOrientationDeg()))
+                            dng.setDescription("Photon Meteor RAW")
+                            loc?.let { dng.setLocation(it) }
+                            FileOutputStream(tmpDng).use { fos -> dng.writeImage(fos, img) }
+                            dng.close()
+                            val tDngWriteDoneNs = System.nanoTime()
+                            ensureDngExifMetadataInPlace(
+                                dngFile = tmpDng,
+                                chars = stillChars,
+                                primaryResult = dngResult,
+                                fallbackResult = stillRes,
+                            )
+                            val tExifDoneNs = System.nanoTime()
+                            dngReadyMs = if (tSubmitNs.get() > 0L) (tExifDoneNs - tSubmitNs.get()) / 1_000_000.0 else -1.0
+
+                            val prevFrameDurNs = previewRes?.get(CaptureResult.SENSOR_FRAME_DURATION)
+                            val stillFrameDurNs = stillRes.get(CaptureResult.SENSOR_FRAME_DURATION)
+                            sb.appendLine("--- Capture Latency Breakdown (Auto Still Probe) ---")
+                            sb.appendLine("  T_submit->onCaptureStarted (HAL Shutter Lag): ${msDiff(tSubmitNs.get(), tCaptureStartedNs.get())}")
+                            sb.appendLine("  T_started->onCaptureCompleted: ${msDiff(tCaptureStartedNs.get(), tResultDoneNs.get())} | T_started->onImageAvailable: ${msDiff(tCaptureStartedNs.get(), tImageAvailNs.get())}")
+                            sb.appendLine("  T_submit->HardwareReady: ${msDiff(tSubmitNs.get(), tReadyNs)} | T_dngWrite: ${msDiff(tDngStartNs, tDngWriteDoneNs)} | T_exifPatch: ${msDiff(tDngWriteDoneNs, tExifDoneNs)} | DngBytes: ${tmpDng.length()}")
+                            sb.appendLine("  T_submit->DngReady: ${msDiff(tSubmitNs.get(), tExifDoneNs)} | ProbePreWait: ${msDiff(tProbeStartNs, tSubmitNs.get())} | PreviewFrameDur: ${prevFrameDurNs?.let { String.format(Locale.US, "%.1fms", it / 1e6) } ?: "n/a"} | StillFrameDur: ${stillFrameDurNs?.let { String.format(Locale.US, "%.1fms", it / 1e6) } ?: "n/a"}")
+                            sb.appendLine("--- DNG IFD0 Tags (as written by DngCreator) ---")
+                            appendDngIfd0Tags(sb, tmpDng)
+
+                            val exif = ExifInterface(tmpDng.absolutePath)
+                            val ll = FloatArray(2)
+                            hasGps = exif.getLatLong(ll)
+                            val expAttr = exif.getAttribute(ExifInterface.TAG_EXPOSURE_TIME)
+                            val isoAttr = exif.getAttribute("ISOSpeedRatings") ?: exif.getAttribute("PhotographicSensitivity")
+                            val fAttr = exif.getAttribute(ExifInterface.TAG_F_NUMBER)
+                            val flAttr = exif.getAttribute(ExifInterface.TAG_FOCAL_LENGTH)
+                            exifComplete = !expAttr.isNullOrBlank() && !isoAttr.isNullOrBlank() && !fAttr.isNullOrBlank() && !flAttr.isNullOrBlank()
+                            if (!exifComplete) warnings.add("EXIF_INCOMPLETE")
+
+                            sb.appendLine("--- DNG EXIF & GPS Verification ---")
+                            sb.appendLine("  Make=${exif.getAttribute(ExifInterface.TAG_MAKE)} Model=${exif.getAttribute(ExifInterface.TAG_MODEL)} Orient=${exif.getAttribute(ExifInterface.TAG_ORIENTATION)} DateTime=${exif.getAttribute(ExifInterface.TAG_DATETIME)}")
+                            sb.appendLine("  Exp=$expAttr ISO=$isoAttr FNum=$fAttr Focal=$flAttr GPS=${if (hasGps) "${ll[0]}, ${ll[1]}" else "none"} (locFix=${loc != null})")
+                            val aligned = resolvePreviewAlignedAsShotNeutral(dngResult, lastPreviewNeutral, lastPreviewAwbGains)
+                            sb.appendLine("  resolvePreviewAlignedAsShotNeutral => ${aligned?.joinToString(", ") { String.format(Locale.US, "%.5f", it) } ?: "null (no patch)"}")
+                        } finally {
+                            try { tmpDng.delete() } catch (_: Exception) {}
+                        }
+
+                        val (ccm, ccmSrc) = extractLinearSrgbCcm(previewRes, stillRes, stillChars)
+                        val prevPct = previewSnap?.let { computePreviewCenterPercentiles(it) }
+                        val rawPct = computeRawCenterPercentiles(img, stillChars, dngResult, ccm)
+                        if (prevPct != null && rawPct != null) {
+                            lowLightWarning = prevPct[1] < 0.02 || rawPct[1] < 0.012
+                            if (lowLightWarning) warnings.add("LOW_LIGHT_NOISY")
+                            val expEq = if (previewIso > 0 && stillIso > 0 && previewExpNs > 0L && stillExpNs > 0L) {
+                                (previewExpNs.toDouble() * previewIso.toDouble() * previewBoost.toDouble()) /
+                                    (stillExpNs.toDouble() * stillIso.toDouble() * stillBoost.toDouble())
+                            } else 1.0
+                            val biases = solveSafeCalibrationBiases(
+                                prevPct = prevPct,
+                                rawPct = rawPct,
+                                hasCcm = ccm != null,
+                                lowLightWarning = lowLightWarning,
+                                isoClamped = isoClamped,
+                                expEquivRatio = expEq,
+                            )
+                            wbR = biases[0]; wbB = biases[1]; evBias = biases[2]; hiBias = biases[3]; shBias = biases[4]
+                            sb.appendLine("--- Same-Space WB & Tone Calibration Math (CCM=$ccmSrc) ---")
+                            sb.appendLine(String.format(Locale.US, "  RAW CamRGB(WB): R/G=%.4f B/G=%.4f -> LinearSRGB: R/G=%.4f B/G=%.4f (midValid=%.0f%%)", rawPct[5], rawPct[6], rawPct[3], rawPct[4], rawPct[7] * 100.0))
+                            sb.appendLine(String.format(Locale.US, "  Preview LinearSRGB: R/G=%.4f B/G=%.4f (midValid=%.0f%%) | ExpEquivRatio=%.3f", prevPct[3], prevPct[4], prevPct[5] * 100.0, expEq))
+                            sb.appendLine(String.format(Locale.US, "  P50: raw=%.4f (eq=%.4f) prev=%.4f | Solved: wbR=%.3f wbB=%.3f ev=%+.2f hi=%+.2f sh=%+.2f", rawPct[1], (rawPct[1] * expEq).coerceIn(1e-5, 1.0), prevPct[1], wbR, wbB, evBias, hiBias, shBias))
+                        } else {
+                            warnings.add("NO_PREVIEW_YUV_PAIR")
+                            sb.appendLine("--- Same-Space WB & Tone Calibration Math ---")
+                            sb.appendLine("  unavailable (prevPct=${prevPct != null}, rawPct=${rawPct != null})")
+                        }
+                    } else {
+                        warnings.add("NON_RAW_LENS")
+                        exifComplete = true
+                        var jpgExifOri = -1
+                        if (img.format == ImageFormat.JPEG) {
+                            val tmpJpg = File(activity.cacheDir, "pm_calib_probe_${System.currentTimeMillis()}.jpg")
+                            try {
+                                val jBuf = img.planes[0].buffer.duplicate()
+                                val jBytes = ByteArray(jBuf.remaining())
+                                jBuf.get(jBytes)
+                                FileOutputStream(tmpJpg).use { it.write(jBytes) }
+                                jpgExifOri = ExifInterface(tmpJpg.absolutePath).getAttributeInt(
+                                    ExifInterface.TAG_ORIENTATION,
+                                    ExifInterface.ORIENTATION_UNDEFINED,
+                                )
+                            } catch (_: Exception) {
+                            } finally {
+                                try { tmpJpg.delete() } catch (_: Exception) {}
+                            }
+                        }
+                        sb.appendLine("--- Still Capture Format (Non-RAW) ---")
+                        sb.appendLine("  Format=${img.format} Size=${img.width}x${img.height} ExifOrientation=$jpgExifOri CaptureOrientDeg=${computeCaptureOrientationDeg()} ExpNs=$stillExpNs ISO=$stillIso HAL_Lag=${msDiff(tSubmitNs.get(), tCaptureStartedNs.get())} Ready=${msDiff(tSubmitNs.get(), tReadyNs)}")
+                    }
+                    if (previewSnap != null) {
+                        sb.appendLine("--- Center 50% Preview YUV->sRGB Linear Stats (TonemapInv=${previewSnap.usedTonemapInverse}) ---")
+                        appendPreviewCenterStats(sb, previewSnap)
+                    } else {
+                        sb.appendLine("--- Center 50% Preview Stats ---")
+                        sb.appendLine("  unavailable (SubPreviewFallback=$subPreviewDisabledByFallback)")
+                    }
+                } catch (e: Throwable) {
+                    probeOk = false
+                    probeErr = e.message ?: e.toString()
+                    sb.appendLine("PROBE_EXCEPTION: $probeErr")
+                } finally {
+                    try { img.close() } catch (_: Exception) {}
+                }
+
+                finishWithManualCheck(
+                    ok = probeOk,
+                    err = probeErr,
+                    wbR = wbR, wbB = wbB, evBias = evBias, hiBias = hiBias, shBias = shBias,
+                    stillIso = stillIso, stillExpNs = stillExpNs, halLagMs = halLagMs, dngReadyMs = dngReadyMs,
+                    exifComplete = exifComplete, hasGps = hasGps, lowLightWarning = lowLightWarning, isoClamped = isoClamped,
+                )
+            }
+
+            val watchdog = Runnable { completeProbe("Probe capture timed out") }
+            handler.postDelayed(watchdog, 4500L)
+
+            onDemandCaptureWaiting.set(true)
+            stillRdr.setOnImageAvailableListener({ r ->
+                val img = r.acquireLatestImage() ?: return@setOnImageAvailableListener
+                if (done.get() || tCaptureStartedNs.get() == 0L) {
+                    img.close()
+                    return@setOnImageAvailableListener
+                }
+                tImageAvailNs.set(System.nanoTime())
+                probeImage.getAndSet(img)?.close()
+                if (probeResult.get() != null) {
+                    handler.removeCallbacks(watchdog)
+                    completeProbe(null)
+                }
+            }, handler)
+
+            try {
+                val req = device.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE)
+                req.addTarget(stillRdr.surface)
+                applyExposureAndAfToBuilder(req, lockForStillCapture = true)
+                if (activeSupportsRaw) {
+                    req.set(CaptureRequest.STATISTICS_LENS_SHADING_MAP_MODE, CameraMetadata.STATISTICS_LENS_SHADING_MAP_MODE_ON)
+                    try { req.set(CaptureRequest.NOISE_REDUCTION_MODE, CameraMetadata.NOISE_REDUCTION_MODE_OFF) } catch (_: Exception) {}
+                    try { req.set(CaptureRequest.COLOR_CORRECTION_ABERRATION_MODE, CameraMetadata.COLOR_CORRECTION_ABERRATION_MODE_OFF) } catch (_: Exception) {}
+                    try { req.set(CaptureRequest.HOT_PIXEL_MODE, CameraMetadata.HOT_PIXEL_MODE_FAST) } catch (_: Exception) {}
+                }
+                tSubmitNs.set(System.nanoTime())
+                session.capture(req.build(), object : CameraCaptureSession.CaptureCallback() {
+                    override fun onCaptureStarted(s: CameraCaptureSession, r: CaptureRequest, ts: Long, fn: Long) {
+                        tCaptureStartedNs.set(System.nanoTime())
+                    }
+                    override fun onCaptureCompleted(s: CameraCaptureSession, r: CaptureRequest, cr: TotalCaptureResult) {
+                        tResultDoneNs.set(System.nanoTime())
+                        probeResult.set(cr)
+                        if (probeImage.get() != null) {
+                            handler.removeCallbacks(watchdog)
+                            completeProbe(null)
+                        }
+                    }
+                    override fun onCaptureFailed(s: CameraCaptureSession, r: CaptureRequest, f: android.hardware.camera2.CaptureFailure) {
+                        handler.removeCallbacks(watchdog)
+                        completeProbe("CaptureFailed reason=${f.reason}")
+                    }
+                }, handler)
+            } catch (e: Throwable) {
+                handler.removeCallbacks(watchdog)
+                completeProbe(e.message ?: e.toString())
+            }
+        }
+        handler.post { executeProbe() }
+    }
+}

@@ -25,6 +25,9 @@ typedef _PhotonFreeStringDart = void Function(Pointer<Utf8>);
 typedef _PhotonFreeBytesNative = Void Function(Pointer<Uint8>, Size);
 typedef _PhotonFreeBytesDart = void Function(Pointer<Uint8>, int);
 
+typedef _PhotonSetBgThrottleNative = Void Function(Bool);
+typedef _PhotonSetBgThrottleDart = void Function(bool);
+
 typedef _PhotonRenderPreviewNative = Pointer<Uint8> Function(
     Pointer<Utf8>, Pointer<Uint32>, Pointer<Uint32>, Pointer<Size>);
 typedef _PhotonRenderPreviewDart = Pointer<Uint8> Function(
@@ -64,6 +67,11 @@ typedef _PhotonRenderViewportQualityDart = Pointer<Uint8> Function(
     Pointer<Uint32>,
     Pointer<Size>);
 
+typedef _PhotonRenderCameraSubNative = Pointer<Uint8> Function(
+    Pointer<Uint8>, Uint32, Uint32, Pointer<Utf8>, Pointer<Uint32>, Pointer<Uint32>, Pointer<Size>);
+typedef _PhotonRenderCameraSubDart = Pointer<Uint8> Function(
+    Pointer<Uint8>, int, int, Pointer<Utf8>, Pointer<Uint32>, Pointer<Uint32>, Pointer<Size>);
+
 typedef _PhotonRenderOrigNative = Pointer<Uint8> Function(
     Pointer<Uint32>, Pointer<Uint32>, Pointer<Size>);
 typedef _PhotonRenderOrigDart = Pointer<Uint8> Function(
@@ -78,6 +86,39 @@ typedef _PhotonRenderLayerIncidentNative = Pointer<Uint8> Function(
     Pointer<Utf8>, Uint32, Pointer<Uint32>, Pointer<Uint32>, Pointer<Size>);
 typedef _PhotonRenderLayerIncidentDart = Pointer<Uint8> Function(
     Pointer<Utf8>, int, Pointer<Uint32>, Pointer<Uint32>, Pointer<Size>);
+typedef _PhotonRenderLayerIncidentViewportNative = Pointer<Uint8> Function(
+    Pointer<Utf8>,
+    Uint32,
+    Float,
+    Float,
+    Float,
+    Float,
+    Uint32,
+    Int32,
+    Int32,
+    Uint32,
+    Uint32,
+    Pointer<Uint32>,
+    Pointer<Uint32>,
+    Pointer<Size>);
+typedef _PhotonRenderLayerIncidentViewportDart = Pointer<Uint8> Function(
+    Pointer<Utf8>,
+    int,
+    double,
+    double,
+    double,
+    double,
+    int,
+    int,
+    int,
+    int,
+    int,
+    Pointer<Uint32>,
+    Pointer<Uint32>,
+    Pointer<Size>);
+
+typedef _PhotonSliderVizNative = Pointer<Utf8> Function(Pointer<Utf8>, Uint32);
+typedef _PhotonSliderVizDart = Pointer<Utf8> Function(Pointer<Utf8>, int);
 
 typedef _PhotonSampleEyedropperNative = Float Function(Float, Float);
 typedef _PhotonSampleEyedropperDart = double Function(double, double);
@@ -94,6 +135,16 @@ typedef _PhotonThumbNative = Pointer<Utf8> Function(
     Pointer<Utf8>, Pointer<Utf8>, Uint32, Pointer<Utf8>);
 typedef _PhotonThumbDart = Pointer<Utf8> Function(
     Pointer<Utf8>, Pointer<Utf8>, int, Pointer<Utf8>);
+
+typedef _PhotonMatchRawToPreviewNative = Pointer<Utf8> Function(
+    Pointer<Utf8>, Pointer<Uint8>, Uint32, Uint32, Pointer<Utf8>);
+typedef _PhotonMatchRawToPreviewDart = Pointer<Utf8> Function(
+    Pointer<Utf8>, Pointer<Uint8>, int, int, Pointer<Utf8>);
+
+typedef _PhotonMergeHdrDngBurstNative = Pointer<Utf8> Function(
+    Pointer<Utf8>, Pointer<Utf8>, Float);
+typedef _PhotonMergeHdrDngBurstDart = Pointer<Utf8> Function(
+    Pointer<Utf8>, Pointer<Utf8>, double);
 
 class RgbaFrame {
   const RgbaFrame({required this.width, required this.height, required this.bytes});
@@ -150,6 +201,68 @@ class OpenedPhotoInfo {
   }
 }
 
+class LayerSliderViz {
+  const LayerSliderViz({
+    this.absorption,
+    this.strayTolerance,
+    this.strayPermeability,
+    this.inhibitionTolerance,
+    this.inhibitionSelf,
+    this.inhibitionAdjacent,
+    this.inhibitionCross,
+    this.vDirStrength,
+    this.vDirTolerance,
+    this.textureActivationY,
+    this.gain,
+    this.reflection,
+  });
+
+  final List<ui.Color>? absorption;
+  final List<ui.Color>? strayTolerance;
+  final List<ui.Color>? strayPermeability;
+  final List<ui.Color>? inhibitionTolerance;
+  final List<ui.Color>? inhibitionSelf;
+  final List<ui.Color>? inhibitionAdjacent;
+  final List<ui.Color>? inhibitionCross;
+  final List<ui.Color>? vDirStrength;
+  final List<ui.Color>? vDirTolerance;
+  final List<ui.Color>? textureActivationY;
+  final List<ui.Color>? gain;
+  final List<ui.Color>? reflection;
+
+  static List<ui.Color>? _parseStops(Object? raw) {
+    if (raw is! List) return null;
+    if (raw.length < 2) return null;
+    final out = <ui.Color>[];
+    for (final item in raw) {
+      if (item is List && item.length >= 3) {
+        final r = (item[0] as num).toInt().clamp(0, 255);
+        final g = (item[1] as num).toInt().clamp(0, 255);
+        final b = (item[2] as num).toInt().clamp(0, 255);
+        out.add(ui.Color.fromARGB(255, r, g, b));
+      }
+    }
+    return out.length >= 2 ? out : null;
+  }
+
+  factory LayerSliderViz.fromJson(Map<String, dynamic> json) {
+    return LayerSliderViz(
+      absorption: _parseStops(json['absorption']),
+      strayTolerance: _parseStops(json['stray_tolerance']),
+      strayPermeability: _parseStops(json['stray_permeability']),
+      inhibitionTolerance: _parseStops(json['inhibition_tolerance']),
+      inhibitionSelf: _parseStops(json['inhibition_self']),
+      inhibitionAdjacent: _parseStops(json['inhibition_adjacent']),
+      inhibitionCross: _parseStops(json['inhibition_cross']),
+      vDirStrength: _parseStops(json['v_dir_strength']),
+      vDirTolerance: _parseStops(json['v_dir_tolerance']),
+      textureActivationY: _parseStops(json['texture_activation_y']),
+      gain: _parseStops(json['gain']),
+      reflection: _parseStops(json['reflection']),
+    );
+  }
+}
+
 class PhotonBridge {
   PhotonBridge._();
   static final PhotonBridge instance = PhotonBridge._();
@@ -165,6 +278,33 @@ class PhotonBridge {
   static Future<RgbaFrame?> renderLayerIncidentInIsolate(String docJson, int targetLayerIdx) =>
       PhotonWorker.instance.renderLayerIncidentRgba(docJson, targetLayerIdx);
 
+  static Future<RgbaFrame?> renderLayerIncidentViewportInIsolate({
+    required String docJson,
+    required int targetLayerIdx,
+    required double roiLeft,
+    required double roiTop,
+    required double roiW,
+    required double roiH,
+    required int viewportShortPx,
+    required bool isZoomed,
+    int qualityLevel = 2,
+    int maxWorkPx = 1500000,
+    int fullDecodeEdge = 0,
+  }) =>
+      PhotonWorker.instance.renderLayerIncidentViewportRgba(
+        docJson: docJson,
+        targetLayerIdx: targetLayerIdx,
+        roiLeft: roiLeft,
+        roiTop: roiTop,
+        roiW: roiW,
+        roiH: roiH,
+        viewportShortPx: viewportShortPx,
+        isZoomed: isZoomed,
+        qualityLevel: qualityLevel,
+        maxWorkPx: maxWorkPx,
+        fullDecodeEdge: fullDecodeEdge,
+      );
+
   DynamicLibrary? _lib;
   _PhotonStringNoArgDart? _engineVersionFn;
   _PhotonStringNoArgDart? _probeGpuFn;
@@ -176,16 +316,22 @@ class PhotonBridge {
   _PhotonRenderViewportDart? _renderViewportFn;
   _PhotonRenderViewportQualityDart? _renderViewportQualityFn;
   _PhotonRenderViewportQualityDart? _renderBypassViewportQualityFn;
+  _PhotonRenderCameraSubDart? _renderCameraSubFn;
   _PhotonRenderOrigDart? _renderOriginalFn;
   _PhotonRenderOrigOrientedDart? _renderOriginalOrientedFn;
   _PhotonRenderLayerIncidentDart? _renderLayerIncidentFn;
+  _PhotonRenderLayerIncidentViewportDart? _renderLayerIncidentViewportFn;
+  _PhotonSliderVizDart? _computeLayerSliderVizFn;
   _PhotonSampleEyedropperDart? _sampleEyedropperFn;
   _PhotonSampleEyedropperOrientedDart? _sampleEyedropperOrientedFn;
   _PhotonSampleEyedropperOrientedDart? _sampleLayerIncidentEyedropperFn;
   _PhotonExportDart? _exportPhotoFn;
   _PhotonThumbDart? _renderThumbFn;
+  _PhotonMatchRawToPreviewDart? _matchRawToPreviewFn;
+  _PhotonMergeHdrDngBurstDart? _mergeHdrDngBurstFn;
   _PhotonFreeStringDart? _freeStringFn;
   _PhotonFreeBytesDart? _freeBytesFn;
+  _PhotonSetBgThrottleDart? _setBgThrottleFn;
 
   bool _initialized = false;
   String? _loadError;
@@ -203,6 +349,11 @@ class PhotonBridge {
         return;
       }
 
+      try {
+        _setBgThrottleFn = _lib!
+            .lookup<NativeFunction<_PhotonSetBgThrottleNative>>('photon_set_background_throttle')
+            .asFunction();
+      } catch (_) {}
       _engineVersionFn = _lib!
           .lookup<NativeFunction<_PhotonStringNoArgNative>>('photon_engine_version')
           .asFunction();
@@ -241,6 +392,21 @@ class PhotonBridge {
                 'photon_render_bypass_viewport_quality_rgba')
             .asFunction();
       } catch (_) {}
+      try {
+        _renderCameraSubFn = _lib!
+            .lookup<NativeFunction<_PhotonRenderCameraSubNative>>('photon_render_camera_subpreview_rgba')
+            .asFunction();
+      } catch (_) {}
+      try {
+        _matchRawToPreviewFn = _lib!
+            .lookup<NativeFunction<_PhotonMatchRawToPreviewNative>>('photon_match_raw_to_preview')
+            .asFunction();
+      } catch (_) {}
+      try {
+        _mergeHdrDngBurstFn = _lib!
+            .lookup<NativeFunction<_PhotonMergeHdrDngBurstNative>>('photon_merge_hdr_dng_burst')
+            .asFunction();
+      } catch (_) {}
       _renderOriginalFn = _lib!
           .lookup<NativeFunction<_PhotonRenderOrigNative>>('photon_render_original_rgba')
           .asFunction();
@@ -252,6 +418,20 @@ class PhotonBridge {
           .lookup<NativeFunction<_PhotonRenderLayerIncidentNative>>(
               'photon_render_layer_incident_rgba')
           .asFunction();
+      try {
+        _renderLayerIncidentViewportFn = _lib!
+            .lookup<NativeFunction<_PhotonRenderLayerIncidentViewportNative>>(
+                'photon_render_layer_incident_viewport_rgba')
+            .asFunction();
+      } catch (_) {
+        _renderLayerIncidentViewportFn = null;
+      }
+      try {
+        _computeLayerSliderVizFn = _lib!
+            .lookup<NativeFunction<_PhotonSliderVizNative>>(
+                'photon_compute_layer_slider_viz_json')
+            .asFunction();
+      } catch (_) {}
       _sampleEyedropperFn = _lib!
           .lookup<NativeFunction<_PhotonSampleEyedropperNative>>('photon_sample_eyedropper_nm')
           .asFunction();
@@ -289,6 +469,13 @@ class PhotonBridge {
     }
   }
 
+  void setBackgroundThrottle(bool enabled) {
+    _ensureLoaded();
+    try {
+      _setBgThrottleFn?.call(enabled);
+    } catch (_) {}
+  }
+
   String engineVersion() {
     _ensureLoaded();
     final fn = _engineVersionFn;
@@ -322,7 +509,36 @@ class PhotonBridge {
     }
   }
 
-  Map<String, dynamic> inspectImage(String path) {
+  Map<String, dynamic> matchRawToPreview({
+    required String rawPath,
+    required Uint8List previewRgba,
+    required int previewWidth,
+    required int previewHeight,
+    required String docJson,
+  }) {
+    _ensureLoaded();
+    final fn = _matchRawToPreviewFn;
+    if (fn == null) return {'ok': false, 'error': _loadError ?? 'native library unavailable'};
+    if (previewWidth <= 0 || previewHeight <= 0 || previewRgba.length < previewWidth * previewHeight * 4) {
+      return {'ok': false, 'error': 'invalid preview frame'};
+    }
+    final rawPtr = rawPath.toNativeUtf8();
+    final docPtr = docJson.toNativeUtf8();
+    final rgbaPtr = calloc<Uint8>(previewRgba.length);
+    try {
+      rgbaPtr.asTypedList(previewRgba.length).setAll(0, previewRgba);
+      final res = _takeCString(fn(rawPtr, rgbaPtr, previewWidth, previewHeight, docPtr));
+      return jsonDecode(res) as Map<String, dynamic>;
+    } catch (e) {
+      return {'ok': false, 'error': e.toString()};
+    } finally {
+      calloc.free(rawPtr);
+      calloc.free(docPtr);
+      calloc.free(rgbaPtr);
+    }
+  }
+
+    Map<String, dynamic> inspectImage(String path) {
     _ensureLoaded();
     final fn = _inspectImageFn;
     if (fn == null) return {'error': _loadError ?? 'native library unavailable'};
@@ -517,6 +733,39 @@ class PhotonBridge {
     }
   }
 
+  RgbaFrame? renderCameraSubpreviewRgba({
+    required Uint8List rgba,
+    required int width,
+    required int height,
+    required String docJson,
+  }) {
+    _ensureLoaded();
+    final fn = _renderCameraSubFn;
+    if (fn == null || width <= 0 || height <= 0 || rgba.length < width * height * 4) return null;
+    final inPtr = calloc<Uint8>(width * height * 4);
+    inPtr.asTypedList(width * height * 4).setAll(0, rgba.sublist(0, width * height * 4));
+    final docPtr = docJson.toNativeUtf8();
+    final outW = calloc<Uint32>();
+    final outH = calloc<Uint32>();
+    final outLen = calloc<Size>();
+    try {
+      final ptr = fn(inPtr, width, height, docPtr, outW, outH, outLen);
+      if (ptr == nullptr) return null;
+      final len = outLen.value;
+      final w = outW.value;
+      final h = outH.value;
+      final bytes = Uint8List.fromList(ptr.asTypedList(len));
+      _freeBytesFn!(ptr, len);
+      return RgbaFrame(width: w, height: h, bytes: bytes);
+    } finally {
+      calloc.free(inPtr);
+      calloc.free(docPtr);
+      calloc.free(outW);
+      calloc.free(outH);
+      calloc.free(outLen);
+    }
+  }
+
   RgbaFrame? renderOriginalRgba({int quarterTurns = 0}) {
     _ensureLoaded();
     final orientedFn = _renderOriginalOrientedFn;
@@ -580,11 +829,86 @@ class PhotonBridge {
     }
   }
 
+  RgbaFrame? renderLayerIncidentViewportRgba({
+    required String docJson,
+    required int targetLayerIdx,
+    required double roiLeft,
+    required double roiTop,
+    required double roiW,
+    required double roiH,
+    required int viewportShortPx,
+    required bool isZoomed,
+    int qualityLevel = 2,
+    int maxWorkPx = 1500000,
+    int fullDecodeEdge = 0,
+  }) {
+    _ensureLoaded();
+    final fn = _renderLayerIncidentViewportFn;
+    if (fn == null) {
+      return renderLayerIncidentRgba(docJson, targetLayerIdx);
+    }
+    final docPtr = docJson.toNativeUtf8();
+    final outW = calloc<Uint32>();
+    final outH = calloc<Uint32>();
+    final outLen = calloc<Size>();
+    try {
+      final bytesPtr = fn(
+        docPtr,
+        targetLayerIdx,
+        roiLeft,
+        roiTop,
+        roiW,
+        roiH,
+        viewportShortPx,
+        isZoomed ? 1 : 0,
+        qualityLevel,
+        maxWorkPx,
+        fullDecodeEdge,
+        outW,
+        outH,
+        outLen,
+      );
+      if (bytesPtr == nullptr) return null;
+      final len = outLen.value;
+      try {
+        final copy = Uint8List.fromList(bytesPtr.asTypedList(len));
+        return RgbaFrame(width: outW.value, height: outH.value, bytes: copy);
+      } finally {
+        _freeBytesFn?.call(bytesPtr, len);
+      }
+    } finally {
+      calloc.free(docPtr);
+      calloc.free(outW);
+      calloc.free(outH);
+      calloc.free(outLen);
+    }
+  }
+
   double sampleLayerIncidentEyedropperNm(double normX, double normY, {int quarterTurns = 0}) {
     _ensureLoaded();
     final fn = _sampleLayerIncidentEyedropperFn;
     if (fn != null) return fn(normX, normY, quarterTurns);
     return sampleEyedropperNm(normX, normY, quarterTurns: quarterTurns);
+  }
+
+  Map<String, dynamic>? computeLayerSliderVizJson(String docJson, int layerIdx) {
+    _ensureLoaded();
+    final fn = _computeLayerSliderVizFn;
+    if (fn == null) return null;
+    final docPtr = docJson.toNativeUtf8();
+    try {
+      final raw = _takeCString(fn(docPtr, layerIdx < 0 ? 0 : layerIdx));
+      if (raw.isEmpty) return null;
+      final decoded = jsonDecode(raw);
+      if (decoded is Map<String, dynamic> && !decoded.containsKey('error')) {
+        return decoded;
+      }
+      return null;
+    } catch (_) {
+      return null;
+    } finally {
+      calloc.free(docPtr);
+    }
   }
 
   Map<String, dynamic> exportPhoto({
@@ -611,6 +935,33 @@ class PhotonBridge {
       calloc.free(srcPtr);
       calloc.free(docPtr);
       calloc.free(optPtr);
+      calloc.free(outPtr);
+    }
+  }
+
+  Map<String, dynamic> mergeHdrDngBurst({
+    required List<String> framePaths,
+    required String outDngPath,
+    double maxExtendStops = 3.0,
+    List<double>? exposureProducts,
+  }) {
+    _ensureLoaded();
+    final fn = _mergeHdrDngBurstFn;
+    if (fn == null) {
+      return {'ok': false, 'error': _loadError ?? 'native library unavailable'};
+    }
+    final payload = (exposureProducts != null && exposureProducts.length == framePaths.length)
+        ? jsonEncode({'paths': framePaths, 'exposure_products': exposureProducts})
+        : jsonEncode(framePaths);
+    final pathsPtr = payload.toNativeUtf8();
+    final outPtr = outDngPath.toNativeUtf8();
+    try {
+      final res = _takeCString(fn(pathsPtr, outPtr, maxExtendStops.clamp(1.0, 6.0)));
+      return jsonDecode(res) as Map<String, dynamic>;
+    } catch (e) {
+      return {'ok': false, 'error': e.toString()};
+    } finally {
+      calloc.free(pathsPtr);
       calloc.free(outPtr);
     }
   }
@@ -788,6 +1139,36 @@ class PhotonWorker {
         'fullDecodeEdge': fullDecodeEdge,
       }));
 
+  Future<RgbaFrame?> renderCameraSubpreviewRgba({
+    required Uint8List rgba,
+    required int width,
+    required int height,
+    required String docJson,
+  }) async =>
+      _unpackFrame(await _call<Object?>('render_camera_subpreview', {
+        'rgba': TransferableTypedData.fromList([rgba]),
+        'width': width,
+        'height': height,
+        'docJson': docJson,
+      }));
+
+  Future<Map<String, dynamic>> matchRawToPreview({
+    required String rawPath,
+    required Uint8List previewRgba,
+    required int previewWidth,
+    required int previewHeight,
+    required String docJson,
+  }) async {
+    final res = await _call<Map<Object?, Object?>>('match_raw_to_preview', {
+      'rawPath': rawPath,
+      'previewRgba': TransferableTypedData.fromList([previewRgba]),
+      'previewWidth': previewWidth,
+      'previewHeight': previewHeight,
+      'docJson': docJson,
+    });
+    return Map<String, dynamic>.from(res);
+  }
+
   Future<RgbaFrame?> renderOriginalRgba({int quarterTurns = 0}) async =>
       _unpackFrame(await _call<Object?>('render_original', {'quarterTurns': quarterTurns}));
 
@@ -796,6 +1177,44 @@ class PhotonWorker {
         'docJson': docJson,
         'targetLayerIdx': targetLayerIdx,
       }));
+
+  Future<RgbaFrame?> renderLayerIncidentViewportRgba({
+    required String docJson,
+    required int targetLayerIdx,
+    required double roiLeft,
+    required double roiTop,
+    required double roiW,
+    required double roiH,
+    required int viewportShortPx,
+    required bool isZoomed,
+    int qualityLevel = 2,
+    int maxWorkPx = 1500000,
+    int fullDecodeEdge = 0,
+  }) async =>
+      _unpackFrame(await _call<Object?>('render_incident_viewport', {
+        'docJson': docJson,
+        'targetLayerIdx': targetLayerIdx,
+        'roiLeft': roiLeft,
+        'roiTop': roiTop,
+        'roiW': roiW,
+        'roiH': roiH,
+        'viewportShortPx': viewportShortPx,
+        'isZoomed': isZoomed,
+        'qualityLevel': qualityLevel,
+        'maxWorkPx': maxWorkPx,
+        'fullDecodeEdge': fullDecodeEdge,
+      }));
+
+  Future<LayerSliderViz?> computeLayerSliderViz(String docJson, int layerIdx) async {
+    final res = await _call<Object?>('compute_layer_slider_viz', {
+      'docJson': docJson,
+      'layerIdx': layerIdx,
+    });
+    if (res is Map<Object?, Object?> && res.isNotEmpty) {
+      return LayerSliderViz.fromJson(Map<String, dynamic>.from(res));
+    }
+    return null;
+  }
 
   Future<Map<String, dynamic>> renderThumbnailPng({
     required String srcPath,
@@ -808,6 +1227,21 @@ class PhotonWorker {
       'docJson': docJson,
       'maxEdge': maxEdge,
       'outPngPath': outPngPath,
+    });
+    return Map<String, dynamic>.from(res);
+  }
+
+  Future<Map<String, dynamic>> mergeHdrDngBurst({
+    required List<String> framePaths,
+    required String outDngPath,
+    double maxExtendStops = 3.0,
+    List<double>? exposureProducts,
+  }) async {
+    final res = await _call<Map<Object?, Object?>>('merge_hdr_dng_burst', {
+      'framePaths': framePaths,
+      'outDngPath': outDngPath,
+      'maxExtendStops': maxExtendStops,
+      if (exposureProducts != null) 'exposureProducts': exposureProducts,
     });
     return Map<String, dynamic>.from(res);
   }
@@ -916,6 +1350,27 @@ void _photonWorkerEntry(SendPort mainPort) {
             ),
           );
           break;
+        case 'render_camera_subpreview':
+          final ttd = args['rgba'] as TransferableTypedData;
+          result = packFrame(
+            PhotonBridge.instance.renderCameraSubpreviewRgba(
+              rgba: ttd.materialize().asUint8List(),
+              width: args['width'] as int,
+              height: args['height'] as int,
+              docJson: args['docJson'] as String,
+            ),
+          );
+          break;
+        case 'match_raw_to_preview':
+          final prevTtd = args['previewRgba'] as TransferableTypedData;
+          result = PhotonBridge.instance.matchRawToPreview(
+            rawPath: args['rawPath'] as String,
+            previewRgba: prevTtd.materialize().asUint8List(),
+            previewWidth: args['previewWidth'] as int,
+            previewHeight: args['previewHeight'] as int,
+            docJson: args['docJson'] as String,
+          );
+          break;
         case 'render_original':
           result = packFrame(
             PhotonBridge.instance.renderOriginalRgba(
@@ -931,12 +1386,46 @@ void _photonWorkerEntry(SendPort mainPort) {
             ),
           );
           break;
+        case 'render_incident_viewport':
+          result = packFrame(
+            PhotonBridge.instance.renderLayerIncidentViewportRgba(
+              docJson: args['docJson'] as String,
+              targetLayerIdx: args['targetLayerIdx'] as int,
+              roiLeft: (args['roiLeft'] as num).toDouble(),
+              roiTop: (args['roiTop'] as num).toDouble(),
+              roiW: (args['roiW'] as num).toDouble(),
+              roiH: (args['roiH'] as num).toDouble(),
+              viewportShortPx: args['viewportShortPx'] as int,
+              isZoomed: args['isZoomed'] as bool,
+              qualityLevel: (args['qualityLevel'] as int?) ?? 2,
+              maxWorkPx: (args['maxWorkPx'] as int?) ?? 1500000,
+              fullDecodeEdge: (args['fullDecodeEdge'] as int?) ?? 0,
+            ),
+          );
+          break;
+        case 'compute_layer_slider_viz':
+          result = PhotonBridge.instance.computeLayerSliderVizJson(
+            args['docJson'] as String,
+            args['layerIdx'] as int,
+          );
+          break;
         case 'render_thumb':
           result = PhotonBridge.instance.renderThumbnailPng(
             srcPath: args['srcPath'] as String,
             docJson: args['docJson'] as String,
             maxEdge: args['maxEdge'] as int,
             outPngPath: args['outPngPath'] as String,
+          );
+          break;
+        case 'merge_hdr_dng_burst':
+          result = PhotonBridge.instance.mergeHdrDngBurst(
+            framePaths: (args['framePaths'] as List<dynamic>).map((e) => e.toString()).toList(),
+            outDngPath: args['outDngPath'] as String,
+            maxExtendStops: (args['maxExtendStops'] as num?)?.toDouble() ?? 3.0,
+            exposureProducts: (args['exposureProducts'] as List<dynamic>?)
+                ?.whereType<num>()
+                .map((e) => e.toDouble())
+                .toList(),
           );
           break;
         case 'export':
@@ -948,6 +1437,211 @@ void _photonWorkerEntry(SendPort mainPort) {
           );
           break;
       }
+      mainPort.send({'id': id, 'result': result});
+    } catch (e) {
+      mainPort.send({'id': id, 'error': e.toString()});
+    }
+  });
+}
+
+/// Dedicated background isolate solely for real-time slider track visualizations.
+/// Never shares a queue or FFI session mutex with `PhotonWorker` GPU preview rendering,
+/// preventing slider drag stutter on both desktop and mobile.
+class SliderVizWorker {
+  SliderVizWorker._();
+  static final SliderVizWorker instance = SliderVizWorker._();
+
+  SendPort? _workerPort;
+  Future<SendPort>? _starting;
+  int _nextId = 1;
+  final Map<int, Completer<Object?>> _inflight = {};
+  ReceivePort? _rxPort;
+
+  Future<SendPort> _ensureStarted() {
+    final existing = _workerPort;
+    if (existing != null) return Future.value(existing);
+    final inflightStart = _starting;
+    if (inflightStart != null) return inflightStart;
+
+    final startCompleter = Completer<SendPort>();
+    _starting = startCompleter.future;
+
+    final rx = ReceivePort();
+    _rxPort = rx;
+    rx.listen((msg) {
+      if (msg is SendPort) {
+        _workerPort = msg;
+        if (!startCompleter.isCompleted) startCompleter.complete(msg);
+        return;
+      }
+      if (msg is Map<Object?, Object?>) {
+        final id = msg['id'] as int?;
+        if (id == null) return;
+        final c = _inflight.remove(id);
+        if (c == null) return;
+        if (msg.containsKey('error')) {
+          c.completeError(StateError(msg['error'].toString()));
+        } else {
+          c.complete(msg['result']);
+        }
+      }
+    });
+
+    Isolate.spawn(
+      _sliderVizWorkerEntry,
+      rx.sendPort,
+      debugName: 'photon_slider_viz_worker',
+    );
+    return startCompleter.future;
+  }
+
+  Future<LayerSliderViz?> computeLayerSliderViz(String docJson, int layerIdx) async {
+    final port = await _ensureStarted();
+    final id = _nextId++;
+    final completer = Completer<Object?>();
+    _inflight[id] = completer;
+    port.send({'id': id, 'docJson': docJson, 'layerIdx': layerIdx});
+    final res = await completer.future;
+    if (res is Map<Object?, Object?> && res.isNotEmpty) {
+      return LayerSliderViz.fromJson(Map<String, dynamic>.from(res));
+    }
+    return null;
+  }
+
+  void debugUnused() {
+    _rxPort;
+  }
+}
+
+/// Dedicated lightweight worker Isolate for 2fps camera sub-preview rendering.
+/// Runs completely independently of [PhotonWorker] so long-running background full-resolution
+/// exports never block or freeze the live camera lightplate sub-preview.
+class CameraSubpreviewWorker {
+  CameraSubpreviewWorker._();
+  static final CameraSubpreviewWorker instance = CameraSubpreviewWorker._();
+
+  SendPort? _workerPort;
+  Future<SendPort>? _starting;
+  int _nextId = 1;
+  final Map<int, Completer<Object?>> _inflight = {};
+  ReceivePort? _rxPort;
+
+  Future<SendPort> _ensureStarted() {
+    final existing = _workerPort;
+    if (existing != null) return Future.value(existing);
+    final inflightStart = _starting;
+    if (inflightStart != null) return inflightStart;
+
+    final startCompleter = Completer<SendPort>();
+    _starting = startCompleter.future;
+
+    final rx = ReceivePort();
+    _rxPort = rx;
+    rx.listen((msg) {
+      if (msg is SendPort) {
+        _workerPort = msg;
+        if (!startCompleter.isCompleted) startCompleter.complete(msg);
+        return;
+      }
+      if (msg is Map<Object?, Object?>) {
+        final id = msg['id'] as int?;
+        if (id == null) return;
+        final c = _inflight.remove(id);
+        if (c == null) return;
+        if (msg.containsKey('error')) {
+          c.completeError(StateError(msg['error'].toString()));
+        } else {
+          c.complete(msg['result']);
+        }
+      }
+    });
+
+    Isolate.spawn(
+      _cameraSubpreviewWorkerEntry,
+      rx.sendPort,
+      debugName: 'photon_camera_subpreview_worker',
+    );
+    return startCompleter.future;
+  }
+
+  Future<RgbaFrame?> renderCameraSubpreviewRgba({
+    required Uint8List rgba,
+    required int width,
+    required int height,
+    required String docJson,
+  }) async {
+    final port = await _ensureStarted();
+    final id = _nextId++;
+    final completer = Completer<Object?>();
+    _inflight[id] = completer;
+    port.send({
+      'id': id,
+      'rgba': TransferableTypedData.fromList([rgba]),
+      'width': width,
+      'height': height,
+      'docJson': docJson,
+    });
+    final raw = await completer.future;
+    if (raw is! Map<Object?, Object?>) return null;
+    final w = raw['w'] as int? ?? 0;
+    final h = raw['h'] as int? ?? 0;
+    final xfer = raw['bytes'] as TransferableTypedData?;
+    if (w <= 0 || h <= 0 || xfer == null) return null;
+    return RgbaFrame(width: w, height: h, bytes: xfer.materialize().asUint8List());
+  }
+
+  void debugUnused() {
+    _rxPort;
+  }
+}
+
+void _cameraSubpreviewWorkerEntry(SendPort mainPort) {
+  final rx = ReceivePort();
+  mainPort.send(rx.sendPort);
+
+  rx.listen((msg) {
+    if (msg is! Map<Object?, Object?>) return;
+    final id = msg['id'] as int?;
+    if (id == null) return;
+    try {
+      final xfer = msg['rgba'] as TransferableTypedData;
+      final frame = PhotonBridge.instance.renderCameraSubpreviewRgba(
+        rgba: xfer.materialize().asUint8List(),
+        width: msg['width'] as int,
+        height: msg['height'] as int,
+        docJson: msg['docJson'] as String,
+      );
+      if (frame == null) {
+        mainPort.send({'id': id, 'result': null});
+      } else {
+        mainPort.send({
+          'id': id,
+          'result': {
+            'w': frame.width,
+            'h': frame.height,
+            'bytes': TransferableTypedData.fromList([frame.bytes]),
+          },
+        });
+      }
+    } catch (e) {
+      mainPort.send({'id': id, 'error': e.toString()});
+    }
+  });
+}
+
+void _sliderVizWorkerEntry(SendPort mainPort) {
+  final rx = ReceivePort();
+  mainPort.send(rx.sendPort);
+
+  rx.listen((msg) {
+    if (msg is! Map<Object?, Object?>) return;
+    final id = msg['id'] as int?;
+    if (id == null) return;
+    try {
+      final result = PhotonBridge.instance.computeLayerSliderVizJson(
+        msg['docJson'] as String,
+        msg['layerIdx'] as int,
+      );
       mainPort.send({'id': id, 'result': result});
     } catch (e) {
       mainPort.send({'id': id, 'error': e.toString()});
@@ -1023,10 +1717,21 @@ class _PendingRenderJob {
 class RenderScheduler {
   bool _rendering = false;
   bool _disposed = false;
+  int _generation = 0;
   _PendingRenderJob? _pending;
+
+  bool get isBusy => _rendering || _pending != null;
+
+  /// Immediately abandons any queued or in-flight render so its result is dropped
+  /// without pixel decoding or invoking [onFrameReady].
+  void discardPendingAndInFlight() {
+    _generation++;
+    _pending = null;
+  }
 
   void dispose() {
     _disposed = true;
+    _generation++;
     _pending = null;
   }
 
@@ -1068,6 +1773,7 @@ class RenderScheduler {
       while (_pending != null && !_disposed) {
         final job = _pending!;
         _pending = null;
+        final jobGen = _generation;
 
         final RgbaFrame? frame;
         if (customRenderer != null) {
@@ -1093,6 +1799,7 @@ class RenderScheduler {
         }
 
         if (_disposed) break;
+        if (jobGen != _generation) continue;
         if (frame != null && frame.width > 0 && frame.height > 0) {
           final completer = Completer<ui.Image>();
           ui.decodeImageFromPixels(
@@ -1103,9 +1810,10 @@ class RenderScheduler {
             completer.complete,
           );
           final img = await completer.future;
-          if (_disposed) {
+          if (_disposed || jobGen != _generation) {
             img.dispose();
-            break;
+            if (_disposed) break;
+            continue;
           }
           if (job.onFrameReady != null) {
             job.onFrameReady!(img, job.viewport?.roiRectOrNull);

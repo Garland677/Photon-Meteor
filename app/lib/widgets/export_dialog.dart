@@ -5,6 +5,8 @@ import 'package:flutter/material.dart';
 
 import '../l10n/app_localizations.dart';
 import '../models/edit_document.dart';
+import '../services/app_settings_store.dart';
+import '../services/export_queue_service.dart';
 import '../services/export_service.dart';
 import '../services/library_store.dart';
 import '../services/storage_service.dart';
@@ -52,7 +54,13 @@ class _ExportDialogState extends State<ExportDialog> {
     );
     String? defaultDir;
     try {
-      defaultDir = await StorageService.instance.defaultPicturesPhotonMeteorDir();
+      if (Platform.isWindows) {
+        final appSettings = await AppSettingsStore.instance.load();
+        defaultDir = await StorageService.instance
+            .resolveWindowsExportDir(appSettings.windowsLightplateDir);
+      } else {
+        defaultDir = await StorageService.instance.defaultPicturesPhotonMeteorDir();
+      }
     } catch (_) {}
     if (!mounted) return;
 
@@ -95,32 +103,26 @@ class _ExportDialogState extends State<ExportDialog> {
       overrideFile: widget.settingsFileOverride,
     );
     if (!mounted) return;
-    setState(() {
-      _exporting = true;
-      _doneCount = 0;
-      _error = null;
-    });
-    try {
-      for (var i = 0; i < widget.items.length; i++) {
-        await ExportService.instance.exportSingle(
-          item: widget.items[i],
-          settings: _settings,
-        );
-        if (!mounted) return;
-        setState(() => _doneCount = i + 1);
-      }
-      if (!mounted) return;
-      Navigator.of(context).pop(true);
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text(l10n.exportSuccessMsg(widget.items.length, _destLabel))),
-      );
-    } catch (e) {
-      if (!mounted) return;
-      setState(() {
-        _exporting = false;
-        _error = e.toString();
-      });
+    ExportQueueService.instance.configureNotificationLabels(
+      title: l10n.exportQueueNotificationTitle,
+      bodyBuilder: (n) => l10n.exportQueueNotificationBody(n),
+    );
+    if (Platform.isAndroid) {
+      await ExportQueueService.instance.requestNotificationPermission();
     }
+    if (!mounted) return;
+    ExportQueueService.instance.enqueueBatch(
+      widget.items.map(
+        (it) => ExportQueueTask(
+          item: it,
+          settings: _settings,
+        ),
+      ),
+    );
+    Navigator.of(context).pop(true);
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(content: Text(l10n.exportQueuedMsg(widget.items.length))),
+    );
   }
 
   @override
@@ -162,7 +164,7 @@ class _ExportDialogState extends State<ExportDialog> {
                   value: _settings.quality.toDouble(),
                   min: 50.0,
                   max: 100.0,
-                  defaultValue: 92.0,
+                  defaultValue: 97.0,
                   precision: 0,
                   suffix: '%',
                   divisions: 25,

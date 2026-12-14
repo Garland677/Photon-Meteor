@@ -1,7 +1,9 @@
 use std::f32::consts::PI;
 use std::sync::OnceLock;
 
+use crate::curve::{evaluate_curve, ExtrapolationMode};
 use crate::schema::WavelengthSource;
+use crate::spectral_lut::{SPECTRAL_LUT_FLOATS, SPECTRAL_LUT_SIZE, SPECTRAL_LUT_STRIDE, SPECTRAL_RHO_LUT};
 
 pub const NUM_BANDS: usize = 32;
 pub const LAMBDA_MIN: f32 = 380.0;
@@ -180,226 +182,106 @@ pub fn spectral_basis() -> &'static SpectralBasis {
     })
 }
 
-/// Smooth CIE-calibrated Mallett-Yuksel sRGB partition-of-unity + Rec.2020 non-negative basis.
-/// Guarantees C-infinity linearity and zero purple/magenta discontinuity across all RGB hues & HDR values.
+/// Precomputed 24-anchor closed smooth sRGB hue ring spectra (at D65 whitepoint reflectance scale)
+/// solved jointly for exact CIE 1931 metamerism (< 0.001), 2nd-order spectral smoothness,
+/// cyclic hue-ring continuity, and UV/NIR soft localization.
+pub const SMOOTH_HUE_ANCHORS: [[f32; NUM_BANDS]; 24] = [
+    [0.0951975, 0.1279761, 0.1407195, 0.1142147, 0.0545427, 0.0021915, 0.0000000, 0.0000000, 0.0000000, 0.0000000, 0.0000000, 0.0000000, 0.0000000, 0.0000000, 0.0000000, 0.0848988, 0.3633279, 0.7065747, 0.9734343, 1.0895058, 1.0562356, 0.9174084, 0.7279791, 0.5320320, 0.3579462, 0.2196183, 0.1198426, 0.0552591, 0.0192010, 0.0035910, 0.0000000, 0.0000000],
+    [0.0847960, 0.0882167, 0.0814651, 0.0598237, 0.0322306, 0.0171672, 0.0254006, 0.0457080, 0.0754064, 0.1148489, 0.1598036, 0.2013568, 0.2330064, 0.2553512, 0.2871940, 0.3772033, 0.5590460, 0.7789877, 0.9513028, 1.0191761, 0.9748367, 0.8460921, 0.6740536, 0.4955456, 0.3357403, 0.2075603, 0.1143560, 0.0534958, 0.0190827, 0.0038021, 0.0000000, 0.0000000],
+    [0.0677715, 0.0587097, 0.0463765, 0.0317518, 0.0216733, 0.0247995, 0.0465053, 0.0886362, 0.1503571, 0.2282108, 0.3139663, 0.3961049, 0.4656373, 0.5227753, 0.5808723, 0.6584007, 0.7599566, 0.8647581, 0.9351555, 0.9408398, 0.8746597, 0.7518812, 0.5992023, 0.4431674, 0.3032331, 0.1900029, 0.1066808, 0.0514160, 0.0193951, 0.0044239, 0.0000000, 0.0000000],
+    [0.0507615, 0.0384712, 0.0261316, 0.0164882, 0.0151880, 0.0292105, 0.0653548, 0.1293070, 0.2225268, 0.3405104, 0.4718093, 0.6004509, 0.7117367, 0.7987083, 0.8636306, 0.9119112, 0.9449189, 0.9571752, 0.9382413, 0.8795679, 0.7815954, 0.6552824, 0.5169767, 0.3827792, 0.2645399, 0.1687939, 0.0974922, 0.0491706, 0.0201849, 0.0057237, 0.0006307, 0.0000000],
+    [0.0376701, 0.0254928, 0.0147739, 0.0090429, 0.0134854, 0.0350298, 0.0823780, 0.1650263, 0.2885358, 0.4490950, 0.6331375, 0.8163405, 0.9709857, 1.0786022, 1.1351419, 1.1451683, 1.1146385, 1.0506261, 0.9553791, 0.8340629, 0.6990908, 0.5624871, 0.4342887, 0.3201107, 0.2234566, 0.1460721, 0.0876999, 0.0469759, 0.0214155, 0.0076513, 0.0018384, 0.0000000],
+    [0.0300077, 0.0179216, 0.0073718, 0.0006506, 0.0011921, 0.0179065, 0.0682201, 0.1645841, 0.3088977, 0.4902178, 0.6851025, 0.8636387, 0.9988703, 1.0746193, 1.0881394, 1.0477944, 0.9681507, 0.8643780, 0.7497017, 0.6337550, 0.5226799, 0.4203708, 0.3286027, 0.2481373, 0.1792890, 0.1223587, 0.0776023, 0.0447719, 0.0228334, 0.0098810, 0.0032941, 0.0000000],
+    [0.0275858, 0.0153264, 0.0049425, 0.0000000, 0.0000000, 0.0062868, 0.0507925, 0.1537659, 0.3187649, 0.5261476, 0.7392737, 0.9186900, 1.0344493, 1.0725993, 1.0361357, 0.9416572, 0.8132702, 0.6755801, 0.5476969, 0.4399026, 0.3538585, 0.2856734, 0.2297117, 0.1814327, 0.1385025, 0.1005628, 0.0683802, 0.0428668, 0.0243326, 0.0121506, 0.0047805, 0.0000000],
+    [0.0289471, 0.0196025, 0.0084783, 0.0000010, 0.0000000, 0.0026901, 0.0312189, 0.1336247, 0.3239923, 0.5649309, 0.8001270, 0.9802573, 1.0736761, 1.0700583, 0.9797544, 0.8289669, 0.6522154, 0.4836785, 0.3475843, 0.2531557, 0.1957450, 0.1627233, 0.1412827, 0.1225830, 0.1027294, 0.0814320, 0.0602467, 0.0411934, 0.0257166, 0.0142447, 0.0061574, 0.0000000],
+    [0.0296196, 0.0353698, 0.0291712, 0.0087837, 0.0000000, 0.0000000, 0.0000000, 0.1107657, 0.3443164, 0.6215401, 0.8724256, 1.0459693, 1.1109009, 1.0623465, 0.9172923, 0.7102338, 0.4862948, 0.2886602, 0.1495551, 0.0767085, 0.0534382, 0.0567271, 0.0668878, 0.0736133, 0.0730355, 0.0653484, 0.0532745, 0.0396943, 0.0268693, 0.0160420, 0.0073477, 0.0000000],
+    [0.0244289, 0.0701668, 0.1125292, 0.1527862, 0.1952522, 0.2350698, 0.2789586, 0.3714550, 0.5316995, 0.7303902, 0.9181730, 1.0498418, 1.0953140, 1.0446283, 0.9089918, 0.7168658, 0.5062087, 0.3147321, 0.1690830, 0.0789246, 0.0378595, 0.0297814, 0.0375690, 0.0482375, 0.0546266, 0.0544194, 0.0483806, 0.0387551, 0.0279107, 0.0175398, 0.0083280, 0.0000000],
+    [0.0169836, 0.1149427, 0.2133060, 0.3096159, 0.3982705, 0.4748206, 0.5448723, 0.6243174, 0.7270980, 0.8499074, 0.9701413, 1.0560050, 1.0792980, 1.0254964, 0.8986912, 0.7201488, 0.5215819, 0.3357421, 0.1873620, 0.0879294, 0.0354884, 0.0186015, 0.0224024, 0.0336858, 0.0435322, 0.0476615, 0.0454343, 0.0383959, 0.0288334, 0.0187038, 0.0090658, 0.0000000],
+    [0.0120219, 0.1626027, 0.3170006, 0.4718050, 0.6144683, 0.7292580, 0.8086182, 0.8602135, 0.9040540, 0.9570435, 1.0175403, 1.0645501, 1.0698265, 1.0133986, 0.8926382, 0.7229139, 0.5317231, 0.3493512, 0.2001777, 0.0967602, 0.0389650, 0.0173881, 0.0184615, 0.0292195, 0.0400921, 0.0458435, 0.0450872, 0.0389869, 0.0297773, 0.0195501, 0.0095464, 0.0000000],
+    [0.0139435, 0.2084373, 0.4125547, 0.6290377, 0.8390501, 1.0011498, 1.0802439, 1.0816281, 1.0503480, 1.0340261, 1.0491279, 1.0734841, 1.0708362, 1.0138457, 0.8954856, 0.7278532, 0.5365506, 0.3534108, 0.2040165, 0.1010383, 0.0438488, 0.0226492, 0.0237620, 0.0342114, 0.0444817, 0.0494089, 0.0477277, 0.0407427, 0.0308065, 0.0200672, 0.0097474, 0.0000000],
+    [0.0254197, 0.2478497, 0.4714068, 0.6865205, 0.8714838, 0.9985641, 1.0497350, 1.0305904, 0.9697967, 0.9030969, 0.8532967, 0.8212539, 0.7905727, 0.7408733, 0.6586104, 0.5437017, 0.4095999, 0.2770610, 0.1660057, 0.0885139, 0.0466346, 0.0337379, 0.0383453, 0.0488383, 0.0568557, 0.0584357, 0.0533491, 0.0436013, 0.0318441, 0.0201931, 0.0096358, 0.0000000],
+    [0.0416111, 0.2818212, 0.5174520, 0.7332038, 0.9057085, 1.0097171, 1.0302567, 0.9729034, 0.8640195, 0.7403883, 0.6345665, 0.5626130, 0.5189678, 0.4836039, 0.4354667, 0.3655614, 0.2791197, 0.1904568, 0.1160035, 0.0676209, 0.0480627, 0.0501944, 0.0620733, 0.0729845, 0.0768594, 0.0723852, 0.0614157, 0.0471619, 0.0326538, 0.0198182, 0.0091743, 0.0000000],
+    [0.0568568, 0.3100521, 0.5555031, 0.7744156, 0.9407168, 1.0268934, 1.0162591, 0.9139847, 0.7482667, 0.5616588, 0.3992782, 0.2952784, 0.2539346, 0.2399966, 0.2221556, 0.1897150, 0.1446874, 0.0962680, 0.0567082, 0.0418593, 0.0530959, 0.0767475, 0.0977870, 0.1074103, 0.1039224, 0.0902046, 0.0709631, 0.0507880, 0.0329186, 0.0188304, 0.0083398, 0.0000000],
+    [0.0674534, 0.3322222, 0.5872591, 0.8104935, 0.9722781, 1.0422312, 1.0023615, 0.8576685, 0.6378504, 0.3907439, 0.1697198, 0.0298006, 0.0000000, 0.0000000, 0.0000000, 0.0000000, 0.0000000, 0.0000000, 0.0000000, 0.0290583, 0.0796809, 0.1259673, 0.1512070, 0.1532581, 0.1371567, 0.1104216, 0.0808116, 0.0538079, 0.0323663, 0.0171739, 0.0071420, 0.0000000],
+    [0.0716443, 0.3472681, 0.6130191, 0.8450485, 1.0095809, 1.0710719, 1.0093472, 0.8348186, 0.5892526, 0.3328669, 0.1271058, 0.0166073, 0.0000000, 0.0001938, 0.0241806, 0.0705973, 0.1284913, 0.1833111, 0.2244157, 0.2543296, 0.2733286, 0.2757227, 0.2585223, 0.2244130, 0.1801871, 0.1335374, 0.0908157, 0.0561250, 0.0310375, 0.0149443, 0.0056549, 0.0000000],
+    [0.0699042, 0.3527746, 0.6273952, 0.8688601, 1.0386002, 1.0953656, 1.0168274, 0.8180687, 0.5520261, 0.2910801, 0.0994008, 0.0083437, 0.0000000, 0.0000293, 0.0380520, 0.1280327, 0.2497445, 0.3684967, 0.4542343, 0.4927409, 0.4856935, 0.4431213, 0.3777143, 0.3016545, 0.2253153, 0.1564259, 0.0997626, 0.0573809, 0.0289455, 0.0122742, 0.0039752, 0.0000000],
+    [0.0652892, 0.3456893, 0.6233253, 0.8758790, 1.0591834, 1.1208521, 1.0313201, 0.8073452, 0.5154326, 0.2445608, 0.0669176, 0.0020409, 0.0000001, 0.0000856, 0.0512205, 0.1855554, 0.3733018, 0.5562621, 0.6827660, 0.7278593, 0.6960905, 0.6102570, 0.4971022, 0.3786411, 0.2695986, 0.1781717, 0.1076431, 0.0578844, 0.0264632, 0.0094788, 0.0022837, 0.0000000],
+    [0.0638411, 0.3235044, 0.5900616, 0.8535144, 1.0666904, 1.1518685, 1.0590450, 0.8024885, 0.4740642, 0.1859892, 0.0200148, 0.0000000, 0.0000000, 0.0000003, 0.0648519, 0.2492535, 0.5045242, 0.7491531, 0.9095883, 0.9528515, 0.8924883, 0.7640724, 0.6067254, 0.4492918, 0.3099745, 0.1977812, 0.1144775, 0.0580284, 0.0240609, 0.0069765, 0.0008451, 0.0000000],
+    [0.0710721, 0.2836352, 0.4952309, 0.6891146, 0.8288275, 0.8691559, 0.7845010, 0.5908979, 0.3484056, 0.1366023, 0.0181275, 0.0000010, 0.0000002, 0.0000251, 0.0528774, 0.2174380, 0.4648420, 0.7210368, 0.9107162, 0.9893260, 0.9540863, 0.8335758, 0.6683332, 0.4949340, 0.3385013, 0.2120557, 0.1192300, 0.0577177, 0.0219938, 0.0051369, 0.0000000, 0.0000000],
+    [0.0831239, 0.2328800, 0.3757864, 0.4969114, 0.5750687, 0.5873330, 0.5210228, 0.3879428, 0.2259827, 0.0860463, 0.0083800, 0.0000000, 0.0000000, 0.0000051, 0.0388006, 0.1853283, 0.4285819, 0.7011788, 0.9185709, 1.0227355, 1.0022405, 0.8837601, 0.7110698, 0.5257455, 0.3572583, 0.2211855, 0.1220172, 0.0572263, 0.0205374, 0.0041558, 0.0000000, 0.0000000],
+    [0.0933875, 0.1785166, 0.2507854, 0.2968488, 0.3117910, 0.2990865, 0.2614298, 0.1933171, 0.1114379, 0.0422628, 0.0043302, 0.0000116, 0.0000071, 0.0000650, 0.0195702, 0.1395542, 0.3899685, 0.6941134, 0.9418336, 1.0612229, 1.0413773, 0.9154140, 0.7330966, 0.5391705, 0.3642135, 0.2238872, 0.1222884, 0.0564373, 0.0196429, 0.0036896, 0.0000000, 0.0000000],
+];
+
+pub const REC2020_PRIM_BASIS: [[f32; NUM_BANDS]; 3] = [
+    [0.0000000, 0.0000000, 0.0000000, 0.0000000, 0.0000000, 0.0000000, 0.0000000, 0.0000000, 0.0000000, 0.0000000, 0.0000000, 0.0000000, 0.0000000, 0.0000000, 0.0000000, 0.0000000, 0.0000000, 0.0183457, 0.8267254, 2.3658502, 3.4486226, 4.0742855, 4.1093540, 3.6024700, 2.8023665, 1.9604664, 1.2322046, 0.6860324, 0.3278312, 0.1270077, 0.0358141, 0.0000000],
+    [0.0000000, 0.0000000, 0.0000000, 0.0000000, 0.0000000, 0.0000000, 0.0000000, 0.0000000, 0.0000000, 0.0000000, 0.0000000, 2.0816133, 3.8566345, 0.2187444, 0.0000000, 0.0000000, 0.0000000, 0.0000000, 0.0000000, 0.0000000, 0.0000000, 0.0000000, 0.0000000, 0.0000000, 0.0000000, 0.0000000, 0.0000000, 0.0000000, 0.0000000, 0.0000000, 0.0000000, 0.0000000],
+    [0.0000000, 0.0000000, 0.0000000, 0.0000006, 0.0013248, 0.1296217, 1.6685117, 3.3627398, 0.1971021, 0.0000000, 0.0000000, 0.0000000, 0.0000000, 0.0000000, 0.0000000, 0.0000000, 0.0000000, 0.0000000, 0.0000000, 0.0000000, 0.0000000, 0.0000000, 0.0000000, 0.0000000, 0.0000000, 0.0000000, 0.0000000, 0.0000000, 0.0000000, 0.0000000, 0.0000000, 0.0000000],
+];
+
+/// Smooth 24-anchor closed sRGB hue ring + non-negative Rec.2020 wide-gamut spectral basis.
+/// Eliminates the 3-brick vertical spectral cliffs while guaranteeing CIE metamerism (< 0.001)
+/// and smooth continuous transitions across all hues, purples, wavelengths, and HDR values.
 pub struct HybridSpectralBasis {
-    pub srgb_pou: [[f32; NUM_BANDS]; 3],
-    pub rec2020_prim: [[f32; NUM_BANDS]; 3],
-    /// Flattened [sR(32), sG(32), sB(32), pR(32), pG(32), pB(32)] = 192 floats for GPU upload.
-    pub gpu_table: [f32; NUM_BANDS * 6],
+    /// Flattened 32x32x32 maximum-smoothness direct-reflectance LUT over the full Rec.2020 chromaticity triangle.
+    pub gpu_table: Vec<f32>,
 }
 
 static HYBRID_BASIS: OnceLock<HybridSpectralBasis> = OnceLock::new();
 
 pub fn hybrid_spectral_basis() -> &'static HybridSpectralBasis {
     HYBRID_BASIS.get_or_init(|| {
-        let basis = spectral_basis();
-        let wx = basis.d65_xyz[0] as f64;
-        let wy = basis.d65_xyz[1] as f64;
-        let wz = basis.d65_xyz[2] as f64;
-
-        // Calibrated CMF -> Linear Rec.2020 projection matrix M[row][band]
-        let mut m = [[0.0_f64; NUM_BANDS]; 3];
-        for b in 0..NUM_BANDS {
-            let xyz = [
-                basis.cie_x[b] as f64 * basis.d65[b] as f64 * (0.95047 / wx),
-                basis.cie_y[b] as f64 * basis.d65[b] as f64 * (1.00000 / wy),
-                basis.cie_z[b] as f64 * basis.d65[b] as f64 * (1.08883 / wz),
-            ];
-            for row in 0..3 {
-                m[row][b] = XYZ_TO_REC2020[row][0] as f64 * xyz[0]
-                    + XYZ_TO_REC2020[row][1] as f64 * xyz[1]
-                    + XYZ_TO_REC2020[row][2] as f64 * xyz[2];
-            }
-        }
-
-        // 1. Solve smooth strictly non-negative sRGB partition of unity S_R + S_G + S_B == 1
-        // using softmax parameterization so white (1,1,1) maps identically to flat D65.
-        let mut u = [[0.0_f64; NUM_BANDS]; 3];
-        for b in 0..NUM_BANDS {
-            let nm = basis.wavelengths[b];
-            u[0][b] = if nm >= 595.0 { 3.0 } else { -3.0 };
-            u[1][b] = if (495.0..595.0).contains(&nm) { 3.0 } else { -3.0 };
-            u[2][b] = if nm < 495.0 { 3.0 } else { -3.0 };
-        }
-        let mut s = [[0.0_f64; NUM_BANDS]; 3];
-        for _iter in 0..12000 {
-            for b in 0..NUM_BANDS {
-                let mx = u[0][b].max(u[1][b]).max(u[2][b]);
-                let e0 = (u[0][b] - mx).exp();
-                let e1 = (u[1][b] - mx).exp();
-                let e2 = (u[2][b] - mx).exp();
-                let sum = e0 + e1 + e2;
-                s[0][b] = e0 / sum;
-                s[1][b] = e1 / sum;
-                s[2][b] = e2 / sum;
-            }
-            let mut diff = [[0.0_f64; 3]; 3];
-            for row in 0..3 {
-                for col in 0..3 {
-                    let mut p = 0.0_f64;
-                    for b in 0..NUM_BANDS {
-                        p += m[row][b] * s[col][b];
-                    }
-                    diff[row][col] = p - SRGB_TO_REC2020[row][col] as f64;
-                }
-            }
-            for b in 0..NUM_BANDS {
-                let mut g = [0.0_f64; 3];
-                for col in 0..3 {
-                    let mut grad = 0.0_f64;
-                    for row in 0..3 {
-                        grad += diff[row][col] * m[row][b];
-                    }
-                    if b > 0 {
-                        grad += 2e-6 * (s[col][b] - s[col][b - 1]);
-                    }
-                    if b + 1 < NUM_BANDS {
-                        grad += 2e-6 * (s[col][b] - s[col][b + 1]);
-                    }
-                    g[col] = grad;
-                }
-                let dot = s[0][b] * g[0] + s[1][b] * g[1] + s[2][b] * g[2];
-                for col in 0..3 {
-                    u[col][b] -= 4.0 * s[col][b] * (g[col] - dot);
-                }
-            }
-        }
-        for b in 0..NUM_BANDS {
-            let mx = u[0][b].max(u[1][b]).max(u[2][b]);
-            let e0 = (u[0][b] - mx).exp();
-            let e1 = (u[1][b] - mx).exp();
-            let e2 = (u[2][b] - mx).exp();
-            let sum = e0 + e1 + e2;
-            s[0][b] = e0 / sum;
-            s[1][b] = e1 / sum;
-            s[2][b] = e2 / sum;
-        }
-
-        // 2. Solve smooth strictly non-negative Rec.2020 primaries basis P = V^2 (M * P^T == I_3)
-        let mut v = [[0.0_f64; NUM_BANDS]; 3];
-        let centers = [630.0_f64, 532.0_f64, 467.0_f64];
-        for c in 0..3 {
-            for b in 0..NUM_BANDS {
-                let d = (basis.wavelengths[b] as f64 - centers[c]) / 18.0;
-                v[c][b] = (-0.5 * d * d).exp();
-            }
-        }
-        let mut p = [[0.0_f64; NUM_BANDS]; 3];
-        for _iter in 0..15000 {
-            for c in 0..3 {
-                for b in 0..NUM_BANDS {
-                    p[c][b] = v[c][b] * v[c][b];
-                }
-            }
-            let mut diff = [[0.0_f64; 3]; 3];
-            for row in 0..3 {
-                for col in 0..3 {
-                    let mut val = 0.0_f64;
-                    for b in 0..NUM_BANDS {
-                        val += m[row][b] * p[col][b];
-                    }
-                    let target = if row == col { 1.0 } else { 0.0 };
-                    diff[row][col] = val - target;
-                }
-            }
-            for col in 0..3 {
-                for b in 0..NUM_BANDS {
-                    let mut gp = 0.0_f64;
-                    for row in 0..3 {
-                        gp += 40.0 * diff[row][col] * m[row][b];
-                    }
-                    if b > 0 {
-                        gp += 1e-4 * (p[col][b] - p[col][b - 1]);
-                    }
-                    if b + 1 < NUM_BANDS {
-                        gp += 1e-4 * (p[col][b] - p[col][b + 1]);
-                    }
-                    v[col][b] -= 0.05 * 2.0 * v[col][b] * gp;
-                }
-            }
-        }
-        for c in 0..3 {
-            for b in 0..NUM_BANDS {
-                p[c][b] = v[c][b] * v[c][b];
-            }
-        }
-
-        let mut srgb_pou = [[0.0_f32; NUM_BANDS]; 3];
-        let mut rec2020_prim = [[0.0_f32; NUM_BANDS]; 3];
-        let mut gpu_table = [0.0_f32; NUM_BANDS * 6];
-        for c in 0..3 {
-            for b in 0..NUM_BANDS {
-                let sv = s[c][b] as f32;
-                let pv = p[c][b] as f32;
-                srgb_pou[c][b] = sv;
-                rec2020_prim[c][b] = pv;
-                gpu_table[c * NUM_BANDS + b] = sv;
-                gpu_table[(3 + c) * NUM_BANDS + b] = pv;
-            }
-        }
-
-        HybridSpectralBasis {
-            srgb_pou,
-            rec2020_prim,
-            gpu_table,
-        }
+        let mut gpu_table = Vec::with_capacity(SPECTRAL_LUT_FLOATS);
+        gpu_table.extend_from_slice(&SPECTRAL_RHO_LUT);
+        HybridSpectralBasis { gpu_table }
     })
 }
 
 /// Converts a Linear Rec.2020 pixel (including wide-gamut P3/Rec.2020 & HDR > 1.0)
-/// into a smooth, strictly non-negative 32-band physical spectrum with zero purple discontinuities.
+/// into a globally smooth, strictly non-negative 32-band physical spectrum using a unified
+/// 32x32x32 Maximum-Smoothness Direct-Reflectance LUT with exact bilinear Duffy chromaticity mapping.
+/// Because (rn, gn, bn) = (1 - tx, tx*ty, tx*(1 - ty)) is an exact bilinear function of (tx, ty)
+/// and CIE integration M is linear, bilinear interpolation of the 32-band spectra is mathematically
+/// exact (< 1e-5) everywhere in the Rec.2020 gamut with zero sRGB boundary cliffs and zero exp() calls.
 pub fn rec2020_to_spectrum(rgb: [f32; 3]) -> [f32; NUM_BANDS] {
     let r = rgb[0].max(0.0);
     let g = rgb[1].max(0.0);
     let b = rgb[2].max(0.0);
-    if r.max(g).max(b) <= 1e-8 {
+    let s_in = r + g + b;
+    if !s_in.is_finite() || s_in <= 1e-8 {
         return [0.0; NUM_BANDS];
     }
 
     let basis = spectral_basis();
-    let hb = hybrid_spectral_basis();
-    let c_srgb = mul_mat3(&REC2020_TO_SRGB, [r, g, b]);
-
-    let mut rho_my = [0.0_f32; NUM_BANDS];
-    let mut min_rho = 0.0_f32;
-    for i in 0..NUM_BANDS {
-        let v = c_srgb[0] * hb.srgb_pou[0][i]
-            + c_srgb[1] * hb.srgb_pou[1][i]
-            + c_srgb[2] * hb.srgb_pou[2][i];
-        rho_my[i] = v;
-        if v < min_rho {
-            min_rho = v;
-        }
-    }
+    let rn = r / s_in;
+    let gn = g / s_in;
+    let one_m_r = (1.0 - rn).clamp(0.0, 1.0);
+    let tx = one_m_r;
+    let ty = (gn / one_m_r.max(1e-6)).clamp(0.0, 1.0);
+    let max_idx = (SPECTRAL_LUT_SIZE - 1) as f32;
+    let fx = tx * max_idx;
+    let fy = ty * max_idx;
+    let ix0 = (fx.floor() as usize).min(SPECTRAL_LUT_SIZE - 2);
+    let iy0 = (fy.floor() as usize).min(SPECTRAL_LUT_SIZE - 2);
+    let dx = fx - ix0 as f32;
+    let dy = fy - iy0 as f32;
+    let w00 = (1.0 - dx) * (1.0 - dy);
+    let w10 = dx * (1.0 - dy);
+    let w01 = (1.0 - dx) * dy;
+    let w11 = dx * dy;
+    let stride = SPECTRAL_LUT_SIZE;
+    let s = SPECTRAL_LUT_STRIDE;
+    let i00 = (ix0 * stride + iy0) * s;
+    let i10 = ((ix0 + 1) * stride + iy0) * s;
+    let i01 = (ix0 * stride + (iy0 + 1)) * s;
+    let i11 = ((ix0 + 1) * stride + (iy0 + 1)) * s;
 
     let mut spec = [0.0_f32; NUM_BANDS];
-    if min_rho >= 0.0 {
-        for i in 0..NUM_BANDS {
-            spec[i] = rho_my[i] * basis.d65[i];
-        }
-        return spec;
-    }
-
-    // Color-preserving convex blend with Rec.2020 non-negative primaries for wide-gamut colors.
-    let mut rho_20 = [0.0_f32; NUM_BANDS];
-    let mut blend = 0.0_f32;
-    for i in 0..NUM_BANDS {
-        let v20 = r * hb.rec2020_prim[0][i]
-            + g * hb.rec2020_prim[1][i]
-            + b * hb.rec2020_prim[2][i];
-        rho_20[i] = v20;
-        if rho_my[i] < 0.0 {
-            let denom = (v20 - rho_my[i]).max(1e-8);
-            let req = (-rho_my[i] / denom).clamp(0.0, 1.0);
-            if req > blend {
-                blend = req;
-            }
-        }
-    }
-    for i in 0..NUM_BANDS {
-        let rho = ((1.0 - blend) * rho_my[i] + blend * rho_20[i]).max(0.0);
-        spec[i] = rho * basis.d65[i];
+    for band in 0..NUM_BANDS {
+        let rho = w00 * SPECTRAL_RHO_LUT[i00 + band]
+            + w10 * SPECTRAL_RHO_LUT[i10 + band]
+            + w01 * SPECTRAL_RHO_LUT[i01 + band]
+            + w11 * SPECTRAL_RHO_LUT[i11 + band];
+        spec[band] = rho * s_in * basis.d65[band];
     }
     spec
 }
@@ -422,19 +304,30 @@ pub fn spectrum_to_rec2020(spec: &[f32; NUM_BANDS]) -> [f32; 3] {
     mul_mat3(&XYZ_TO_REC2020, xyz_cal)
 }
 
-/// Tukey raised-cosine window with FWHM == tolerance_nm.
-/// softness=0 -> exact boxcar [center - tol/2, center + tol/2]; softness=1 -> smooth Hann bell.
-pub fn tukey_window(lambda_nm: f32, center_nm: f32, tolerance_nm: f32, softness: f32) -> f32 {
-    let tol = tolerance_nm.max(1.0);
+/// Asymmetric Tukey raised-cosine window with independent left/right half-widths at 50% (FWHM).
+/// When `left_half_nm == right_half_nm == tolerance_nm * 0.5`, identical to symmetric `tukey_window`.
+pub fn tukey_window_asym(
+    lambda_nm: f32,
+    center_nm: f32,
+    left_half_nm: f32,
+    right_half_nm: f32,
+    softness: f32,
+) -> f32 {
+    let diff = lambda_nm - center_nm;
+    let half_tol = if diff < 0.0 {
+        left_half_nm.max(0.5)
+    } else {
+        right_half_nm.max(0.5)
+    };
     let s = softness.clamp(0.0, 1.0);
-    let dist = (lambda_nm - center_nm).abs();
+    let dist = diff.abs();
 
     if s <= 1e-4 {
-        return if dist <= tol * 0.5 { 1.0 } else { 0.0 };
+        return if dist <= half_tol { 1.0 } else { 0.0 };
     }
 
-    let half_flat = 0.5 * tol * (1.0 - s);
-    let half_edge = 0.5 * tol * (1.0 + s);
+    let half_flat = half_tol * (1.0 - s);
+    let half_edge = half_tol * (1.0 + s);
     if dist <= half_flat {
         1.0
     } else if dist >= half_edge {
@@ -445,19 +338,134 @@ pub fn tukey_window(lambda_nm: f32, center_nm: f32, tolerance_nm: f32, softness:
     }
 }
 
-/// Probabilistic union of multiple wavelength sources in [0, 1].
-pub fn evaluate_sources_response(sources: &[WavelengthSource]) -> [f32; NUM_BANDS] {
-    let mut pass_through = [1.0_f32; NUM_BANDS];
-    for src in sources {
-        for (i, p) in pass_through.iter_mut().enumerate() {
-            let nm = band_wavelength(i);
-            let w = tukey_window(nm, src.wavelength_nm, src.tolerance_nm, src.softness);
-            *p *= 1.0 - w.clamp(0.0, 1.0);
-        }
+/// Tukey raised-cosine window with FWHM == tolerance_nm.
+/// softness=0 -> exact boxcar [center - tol/2, center + tol/2]; softness=1 -> smooth Hann bell.
+pub fn tukey_window(lambda_nm: f32, center_nm: f32, tolerance_nm: f32, softness: f32) -> f32 {
+    let half = 0.5 * tolerance_nm.max(1.0);
+    tukey_window_asym(lambda_nm, center_nm, half, half, softness)
+}
+
+/// Probabilistic union of multiple wavelength sources in [0, 1], integrated via 8-point
+/// sub-band midpoint quadrature over `[max(380, nm_b - dlambda/2), min(780, nm_b + dlambda/2)]`
+/// to prevent discrete 12.9nm band-spacing energy oscillation when dragging narrow windows.
+/// Base unmodulated probabilistic union of multiple wavelength sources in `[0, 1]`
+/// (strictly ignoring per-source `sensitivity_curve`), used for D65 reference energy
+/// normalization (`ref_e`) and stray-light masks so sensitivity curves `[0, 2]` take
+/// full physical effect without being cancelled by normalization.
+pub fn evaluate_sources_base_response(sources: &[WavelengthSource]) -> [f32; NUM_BANDS] {
+    if sources.is_empty() {
+        return [0.0_f32; NUM_BANDS];
     }
     let mut response = [0.0_f32; NUM_BANDS];
-    for i in 0..NUM_BANDS {
-        response[i] = 1.0 - pass_through[i];
+    for (b, out) in response.iter_mut().enumerate() {
+        let nm_b = band_wavelength(b);
+        let lo = (nm_b - 0.5 * LAMBDA_STEP).max(LAMBDA_MIN);
+        let hi = (nm_b + 0.5 * LAMBDA_STEP).min(LAMBDA_MAX);
+        let span = hi - lo;
+        let mut acc = 0.0_f32;
+        for s in 0..8 {
+            let lam = lo + span * ((s as f32 + 0.5) * 0.125);
+            let mut pass = 1.0_f32;
+            for src in sources {
+                let w = tukey_window_asym(
+                    lam,
+                    src.wavelength_nm,
+                    src.effective_left_half_nm(),
+                    src.effective_right_half_nm(),
+                    src.softness,
+                );
+                pass *= 1.0 - w.clamp(0.0, 1.0);
+            }
+            acc += 1.0 - pass;
+        }
+        *out = (acc * 0.125).clamp(0.0, 1.0);
+    }
+    response
+}
+
+/// Sensitivity-modulated spectral response in `[0, 2]`: integrates each source's
+/// Tukey window weighted by its optional `sensitivity_curve` (x in `[0, 1]` spanning
+/// `[cover_lo, cover_hi]` including softness feathering, y in `[0, 2]`, default `1.0`).
+pub fn evaluate_sources_response(sources: &[WavelengthSource]) -> [f32; NUM_BANDS] {
+    if sources.is_empty() {
+        return [0.0_f32; NUM_BANDS];
+    }
+    let has_any_curve = sources.iter().any(|src| {
+        src.sensitivity_curve
+            .as_ref()
+            .map(|c| !c.points.is_empty())
+            .unwrap_or(false)
+    });
+    if !has_any_curve {
+        return evaluate_sources_base_response(sources);
+    }
+
+    let bounds: Vec<(f32, f32)> = sources
+        .iter()
+        .map(|src| src.effective_cover_bounds_nm())
+        .collect();
+    let mut response = [0.0_f32; NUM_BANDS];
+    for (b, out) in response.iter_mut().enumerate() {
+        let nm_b = band_wavelength(b);
+        let lo = (nm_b - 0.5 * LAMBDA_STEP).max(LAMBDA_MIN);
+        let hi = (nm_b + 0.5 * LAMBDA_STEP).min(LAMBDA_MAX);
+        let span = hi - lo;
+        let mut acc = 0.0_f32;
+        for s in 0..8 {
+            let lam = lo + span * ((s as f32 + 0.5) * 0.125);
+            let mut pass = 1.0_f32;
+            let mut w_sum = 0.0_f32;
+            let mut wm_sum = 0.0_f32;
+            for (i, src) in sources.iter().enumerate() {
+                let w = tukey_window_asym(
+                    lam,
+                    src.wavelength_nm,
+                    src.effective_left_half_nm(),
+                    src.effective_right_half_nm(),
+                    src.softness,
+                )
+                .clamp(0.0, 1.0);
+                pass *= 1.0 - w;
+                if w > 1e-6 {
+                    let mult = match &src.sensitivity_curve {
+                        Some(curve) if !curve.points.is_empty() => {
+                            let (c_lo, c_hi) = bounds[i];
+                            let u = ((lam - c_lo) / (c_hi - c_lo).max(1e-3)).clamp(0.0, 1.0);
+                            evaluate_curve(
+                                curve,
+                                u,
+                                ExtrapolationMode::HorizontalClamp { min: 0.0, max: 2.0 },
+                            )
+                            .clamp(0.0, 2.0)
+                        }
+                        _ => 1.0,
+                    };
+                    w_sum += w;
+                    wm_sum += w * mult;
+                }
+            }
+            let base = 1.0 - pass;
+            let eff_mult = if w_sum > 1e-6 { wm_sum / w_sum } else { 1.0 };
+            acc += (base * eff_mult).clamp(0.0, 2.0);
+        }
+        *out = (acc * 0.125).clamp(0.0, 2.0);
+    }
+
+    // Always conserve 1:1 D65-weighted absorbed energy relative to the unmodulated base response
+    // so adjusting any source's sensitivity curve shapes spectral weights without shifting neutral grey.
+    let base_resp = evaluate_sources_base_response(sources);
+    let d65 = &spectral_basis().d65;
+    let mut e_base = 0.0_f32;
+    let mut e_actual = 0.0_f32;
+    for b in 0..NUM_BANDS {
+        e_base += d65[b] * base_resp[b];
+        e_actual += d65[b] * response[b];
+    }
+    if e_base > 1e-6 && e_actual > 1e-6 {
+        let scale = e_base / e_actual;
+        for r in &mut response {
+            *r *= scale;
+        }
     }
     response
 }
@@ -502,9 +510,14 @@ pub fn evaluate_stray_light_weights(
         let nm = band_wavelength(b);
         let mut min_d = f32::MAX;
         for src in sources {
-            let half_flat =
-                0.5 * src.tolerance_nm.max(1.0) * (1.0 - src.softness.clamp(0.0, 1.0));
-            let d = ((nm - src.wavelength_nm).abs() - half_flat).max(0.0);
+            let diff = nm - src.wavelength_nm;
+            let side_half = if diff < 0.0 {
+                src.effective_left_half_nm()
+            } else {
+                src.effective_right_half_nm()
+            };
+            let half_flat = side_half * (1.0 - src.softness.clamp(0.0, 1.0));
+            let d = (diff.abs() - half_flat).max(0.0);
             if d < min_d {
                 min_d = d;
             }
@@ -880,9 +893,20 @@ pub fn soften_emission_spectrum(target_spec: &[f32; NUM_BANDS], softness: f32) -
     out
 }
 
+static BAKED_HUE_LUT_CACHE: OnceLock<std::sync::Mutex<std::collections::HashMap<u16, Box<[[f32; 4]; HUE_SPEC_LUT_SIZE]>>>> =
+    OnceLock::new();
+
 /// Pre-bakes the per-layer 256-entry visible hue emission LUT already softened by `output_softness`
 /// and integrated into Linear Rec.2020 `[r, g, b, 0.0]`, replacing the per-pixel 32x32 `exp()` loop on GPU.
 pub fn bake_layer_hue_rec2020_lut(output_softness: f32) -> [[f32; 4]; HUE_SPEC_LUT_SIZE] {
+    let key = (output_softness.clamp(0.0, 1.0) * 2000.0).round() as u16;
+    let cache = BAKED_HUE_LUT_CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+    if let Ok(guard) = cache.lock() {
+        if let Some(hit) = guard.get(&key) {
+            return **hit;
+        }
+    }
+    let q_soft = key as f32 / 2000.0;
     let hue_lut = visible_hue_spectrum_lut();
     let basis = spectral_basis();
     let sx = 0.95047 / basis.d65_xyz[0];
@@ -892,7 +916,7 @@ pub fn bake_layer_hue_rec2020_lut(output_softness: f32) -> [[f32; 4]; HUE_SPEC_L
     for h in 0..HUE_SPEC_LUT_SIZE {
         let mut target_spec = [0.0_f32; NUM_BANDS];
         target_spec.copy_from_slice(&hue_lut[h * NUM_BANDS..(h + 1) * NUM_BANDS]);
-        let final_spec = soften_emission_spectrum(&target_spec, output_softness);
+        let final_spec = soften_emission_spectrum(&target_spec, q_soft);
         let mut xyz = [0.0_f32; 3];
         for b in 0..NUM_BANDS {
             let s = final_spec[b];
@@ -902,6 +926,12 @@ pub fn bake_layer_hue_rec2020_lut(output_softness: f32) -> [[f32; 4]; HUE_SPEC_L
         }
         let rec = mul_mat3(&XYZ_TO_REC2020, xyz);
         out[h] = [rec[0], rec[1], rec[2], 0.0];
+    }
+    if let Ok(mut guard) = cache.lock() {
+        if guard.len() > 256 {
+            guard.clear();
+        }
+        guard.insert(key, Box::new(out));
     }
     out
 }

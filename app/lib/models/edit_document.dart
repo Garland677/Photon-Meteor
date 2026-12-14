@@ -8,6 +8,13 @@ import 'spectral_init.dart';
 const int kCurveBVersionAbsoluteHue = 2;
 const double kDefaultVDirStrength = 0.12;
 const double kDefaultVDirTolerance = 0.35;
+const Curve1D kDefaultTextureActivationCurve = Curve1D(
+  points: [
+    CurvePoint(x: 0.0, y: 1.0),
+    CurvePoint(x: 0.5, y: 1.0),
+    CurvePoint(x: 1.0, y: 1.0),
+  ],
+);
 
 enum PixelBinningMode {
   original('original', 1),
@@ -58,6 +65,7 @@ class Curve1D {
   factory Curve1D.linearExposureIdentity() => const Curve1D(
         points: [
           CurvePoint(x: -6.0, y: -6.0),
+          CurvePoint(x: 0.0, y: 0.0),
           CurvePoint(x: 6.0, y: 6.0),
         ],
       );
@@ -67,6 +75,7 @@ class Curve1D {
     return Curve1D(
       points: [
         CurvePoint(x: -6.0, y: h),
+        CurvePoint(x: 0.0, y: h),
         CurvePoint(x: 6.0, y: h),
       ],
     );
@@ -75,6 +84,7 @@ class Curve1D {
   factory Curve1D.flatZeroExposure() => const Curve1D(
         points: [
           CurvePoint(x: -6.0, y: 0.0),
+          CurvePoint(x: 0.0, y: 0.0),
           CurvePoint(x: 6.0, y: 0.0),
         ],
       );
@@ -82,12 +92,56 @@ class Curve1D {
   factory Curve1D.flatZeroWavelength() => const Curve1D(
         points: [
           CurvePoint(x: 380.0, y: 0.0),
+          CurvePoint(x: 580.0, y: 0.0),
           CurvePoint(x: 780.0, y: 0.0),
         ],
       );
 
+  factory Curve1D.flatSensitivityIdentity() => const Curve1D(
+        points: [
+          CurvePoint(x: 0.0, y: 1.0),
+          CurvePoint(x: 0.5, y: 1.0),
+          CurvePoint(x: 1.0, y: 1.0),
+        ],
+      );
+
+  factory Curve1D.flatTextureActivation() => kDefaultTextureActivationCurve;
+
   Curve1D copyWith({List<CurvePoint>? points}) =>
       Curve1D(points: points ?? List<CurvePoint>.from(this.points));
+
+  /// Sanitizes, sorts, and deduplicates control points within bounds WITHOUT forcing boundary
+  /// endpoints at `xMin` / `xMax`, allowing leftmost and rightmost handles to move inward freely.
+  Curve1D sanitized({
+    required double xMin,
+    required double xMax,
+    double minY = -double.infinity,
+    double maxY = double.infinity,
+  }) {
+    final cleaned = points
+        .where((p) => p.x.isFinite && p.y.isFinite)
+        .map((p) => CurvePoint(x: p.x.clamp(xMin, xMax), y: p.y.clamp(minY, maxY)))
+        .toList()
+      ..sort((a, b) => a.x.compareTo(b.x));
+    final deduped = <CurvePoint>[];
+    for (final pt in cleaned) {
+      if (deduped.isNotEmpty && (pt.x - deduped.last.x).abs() < 1e-4) {
+        deduped[deduped.length - 1] = pt;
+      } else {
+        deduped.add(pt);
+      }
+    }
+    if (deduped.isEmpty) {
+      final yL = minY.isFinite && minY >= 0 ? minY : xMin.clamp(minY, maxY);
+      final yR = maxY.isFinite && maxY <= 1.0 && minY >= 0 ? maxY : xMax.clamp(minY, maxY);
+      return Curve1D(points: [
+        CurvePoint(x: xMin, y: yL),
+        CurvePoint(x: (xMin + xMax) * 0.5, y: (yL + yR) * 0.5),
+        CurvePoint(x: xMax, y: yR),
+      ]);
+    }
+    return Curve1D(points: deduped);
+  }
 
   /// Ensures control points are sorted within `[xMin, xMax]` and always include
   /// explicit boundary endpoints at `xMin` and `xMax`.
@@ -112,9 +166,12 @@ class Curve1D {
       }
     }
     if (deduped.isEmpty) {
+      final yL = minY.isFinite && minY >= 0 ? minY : xMin.clamp(minY, maxY);
+      final yR = maxY.isFinite && maxY <= 1.0 && minY >= 0 ? maxY : xMax.clamp(minY, maxY);
       return Curve1D(points: [
-        CurvePoint(x: xMin, y: minY.isFinite && minY >= 0 ? minY : xMin.clamp(minY, maxY)),
-        CurvePoint(x: xMax, y: maxY.isFinite && maxY <= 1.0 && minY >= 0 ? maxY : xMax.clamp(minY, maxY)),
+        CurvePoint(x: xMin, y: yL),
+        CurvePoint(x: (xMin + xMax) * 0.5, y: (yL + yR) * 0.5),
+        CurvePoint(x: xMax, y: yR),
       ]);
     }
     final baseCurve = Curve1D(points: deduped);
@@ -229,10 +286,9 @@ class InputParams {
         lumaCurve: (json['luma_curve'] != null
                 ? Curve1D.fromJson(json['luma_curve'] as Map<String, dynamic>)
                 : Curve1D.linearExposureIdentity())
-            .normalizedWithBounds(
+            .sanitized(
           xMin: -6.0,
           xMax: 6.0,
-          mode: CurveExtrapolation.tangent,
           minY: -6.0,
           maxY: 6.0,
         ),
@@ -244,33 +300,84 @@ class WavelengthSource {
     required this.wavelengthNm,
     required this.toleranceNm,
     required this.softness,
+    this.toleranceLeftNm,
+    this.toleranceRightNm,
+    this.sensitivityCurve,
   });
 
   final double wavelengthNm;
   final double toleranceNm;
   final double softness;
+  final double? toleranceLeftNm;
+  final double? toleranceRightNm;
+  final Curve1D? sensitivityCurve;
+
+  double get effectiveLeftHalfNm => (toleranceLeftNm ?? toleranceNm * 0.5).clamp(1.0, 400.0).toDouble();
+  double get effectiveRightHalfNm => (toleranceRightNm ?? toleranceNm * 0.5).clamp(1.0, 400.0).toDouble();
+  bool get isAsymmetric =>
+      toleranceLeftNm != null &&
+      toleranceRightNm != null;
+
+  /// Full physical spectral coverage bounds `[lo, hi]` in nm including softness feathering.
+  (double lo, double hi) get effectiveCoverBoundsNm {
+    final s = softness.clamp(0.0, 1.0);
+    final lo = (wavelengthNm - effectiveLeftHalfNm * (1.0 + s)).clamp(380.0, 780.0).toDouble();
+    final hi = (wavelengthNm + effectiveRightHalfNm * (1.0 + s)).clamp(380.0, 780.0).toDouble();
+    if (hi <= lo + 1e-3) {
+      final c = wavelengthNm.clamp(380.0, 780.0).toDouble();
+      return (c - 1.0 < 380.0 ? 380.0 : c - 1.0, c + 1.0 > 780.0 ? 780.0 : c + 1.0);
+    }
+    return (lo, hi);
+  }
+
+  Curve1D get effectiveSensitivityCurve =>
+      (sensitivityCurve != null && sensitivityCurve!.points.length >= 2)
+          ? sensitivityCurve!
+          : Curve1D.flatSensitivityIdentity();
 
   WavelengthSource copyWith({
     double? wavelengthNm,
     double? toleranceNm,
     double? softness,
+    double? toleranceLeftNm,
+    double? toleranceRightNm,
+    Curve1D? sensitivityCurve,
+    bool clearAsymmetric = false,
+    bool clearSensitivityCurve = false,
   }) =>
       WavelengthSource(
         wavelengthNm: wavelengthNm ?? this.wavelengthNm,
         toleranceNm: toleranceNm ?? this.toleranceNm,
         softness: softness ?? this.softness,
+        toleranceLeftNm: clearAsymmetric ? null : (toleranceLeftNm ?? this.toleranceLeftNm),
+        toleranceRightNm: clearAsymmetric ? null : (toleranceRightNm ?? this.toleranceRightNm),
+        sensitivityCurve: clearSensitivityCurve ? null : (sensitivityCurve ?? this.sensitivityCurve),
       );
 
   Map<String, dynamic> toJson() => {
         'wavelength_nm': wavelengthNm,
         'tolerance_nm': toleranceNm,
         'softness': softness,
+        if (toleranceLeftNm != null) 'tolerance_left_nm': toleranceLeftNm,
+        if (toleranceRightNm != null) 'tolerance_right_nm': toleranceRightNm,
+        if (sensitivityCurve != null && !isFlatSensitivityCurve(sensitivityCurve))
+          'sensitivity_curve': sensitivityCurve!.toJson(),
       };
 
   factory WavelengthSource.fromJson(Map<String, dynamic> json) => WavelengthSource(
         wavelengthNm: (json['wavelength_nm'] as num).toDouble(),
         toleranceNm: (json['tolerance_nm'] as num).toDouble(),
         softness: (json['softness'] as num).toDouble(),
+        toleranceLeftNm: (json['tolerance_left_nm'] as num?)?.toDouble(),
+        toleranceRightNm: (json['tolerance_right_nm'] as num?)?.toDouble(),
+        sensitivityCurve: json['sensitivity_curve'] != null
+            ? Curve1D.fromJson(json['sensitivity_curve'] as Map<String, dynamic>).sanitized(
+                xMin: 0.0,
+                xMax: 1.0,
+                minY: 0.0,
+                maxY: 2.0,
+              )
+            : null,
       );
 }
 
@@ -280,13 +387,15 @@ class ChromogenicLayer {
     this.strayLightTolerance = 0.0,
     this.strayLightPermeability = 1.0,
     this.absorption = 0.45,
-    this.inhibitionTolerance = 0.35,
+    this.inhibitionTolerance = 0.5,
     this.inhibitionSelf = 0.0,
     this.vDirEnabled = true,
     this.vDirStrength = kDefaultVDirStrength,
     this.vDirTolerance = kDefaultVDirTolerance,
     this.inhibitionAdjacent = 0.12,
     this.inhibitionCross = 0.12,
+    this.textureActivationCurve = kDefaultTextureActivationCurve,
+    this.textureActivationEnabled = true,
     required this.curveA,
     required this.curveB,
     this.curveAEnabled = false,
@@ -307,6 +416,8 @@ class ChromogenicLayer {
   final double vDirTolerance;
   final double inhibitionAdjacent;
   final double inhibitionCross;
+  final Curve1D textureActivationCurve;
+  final bool textureActivationEnabled;
   final Curve1D curveA;
   final Curve1D curveB;
   final bool curveAEnabled;
@@ -317,6 +428,13 @@ class ChromogenicLayer {
 
   double get primaryHueNorm =>
       wavelengthToHueNorm(sources.isNotEmpty ? sources.first.wavelengthNm : 536.0);
+
+  Curve1D get effectiveTextureActivationCurve =>
+      textureActivationEnabled ? textureActivationCurve : kDefaultTextureActivationCurve;
+
+  bool get hasActiveTextureActivation =>
+      textureActivationEnabled &&
+      textureActivationCurve.points.any((p) => (p.y - 1.0).abs() > 1e-4);
 
   Curve1D get resolvedCurveB {
     if (curveBVersion >= kCurveBVersionAbsoluteHue &&
@@ -365,6 +483,8 @@ class ChromogenicLayer {
     double? vDirTolerance,
     double? inhibitionAdjacent,
     double? inhibitionCross,
+    Curve1D? textureActivationCurve,
+    bool? textureActivationEnabled,
     Curve1D? curveA,
     Curve1D? curveB,
     bool? curveAEnabled,
@@ -385,6 +505,8 @@ class ChromogenicLayer {
         vDirTolerance: vDirTolerance ?? this.vDirTolerance,
         inhibitionAdjacent: inhibitionAdjacent ?? this.inhibitionAdjacent,
         inhibitionCross: inhibitionCross ?? this.inhibitionCross,
+        textureActivationCurve: textureActivationCurve ?? this.textureActivationCurve,
+        textureActivationEnabled: textureActivationEnabled ?? this.textureActivationEnabled,
         curveA: curveA ?? this.curveA,
         curveB: curveB ?? this.curveB,
         curveAEnabled: curveAEnabled ?? this.curveAEnabled,
@@ -407,6 +529,8 @@ class ChromogenicLayer {
         'v_dir_tolerance': vDirTolerance,
         'inhibition_adjacent': inhibitionAdjacent,
         'inhibition_cross': inhibitionCross,
+        'texture_activation_curve': textureActivationCurve.toJson(),
+        'texture_activation_enabled': textureActivationEnabled,
         'curve_a': curveA.toJson(),
         'curve_b': curveB.toJson(),
         'curve_a_enabled': curveAEnabled,
@@ -436,20 +560,18 @@ class ChromogenicLayer {
                 rawCurveB.points.every((p) => p.y >= -0.001 && p.y <= 1.001))
             ? rawCurveB
             : Curve1D.flatHueExposure(primaryHue))
-        .normalizedWithBounds(
+        .sanitized(
       xMin: -6.0,
       xMax: 6.0,
-      mode: CurveExtrapolation.horizontalClamp,
       minY: 0.0,
       maxY: 1.0,
     );
     final rawCurveA = json['curve_a'] != null
         ? Curve1D.fromJson(json['curve_a'] as Map<String, dynamic>)
         : Curve1D.linearExposureIdentity();
-    final normCurveA = rawCurveA.normalizedWithBounds(
+    final normCurveA = rawCurveA.sanitized(
       xMin: -6.0,
       xMax: 6.0,
-      mode: CurveExtrapolation.tangent,
       minY: -6.0,
       maxY: 6.0,
     );
@@ -458,13 +580,22 @@ class ChromogenicLayer {
       strayLightTolerance: (json['stray_light_tolerance'] as num?)?.toDouble() ?? 0.0,
       strayLightPermeability: (json['stray_light_permeability'] as num?)?.toDouble() ?? 1.0,
       absorption: (json['absorption'] as num?)?.toDouble() ?? 0.45,
-      inhibitionTolerance: (json['inhibition_tolerance'] as num?)?.toDouble() ?? 0.35,
+      inhibitionTolerance: (json['inhibition_tolerance'] as num?)?.toDouble() ?? 0.5,
       inhibitionSelf: (json['inhibition_self'] as num?)?.toDouble() ?? 0.0,
       vDirEnabled: (json['v_dir_enabled'] as bool?) ?? true,
       vDirStrength: (json['v_dir_strength'] as num?)?.toDouble() ?? kDefaultVDirStrength,
       vDirTolerance: (json['v_dir_tolerance'] as num?)?.toDouble() ?? kDefaultVDirTolerance,
       inhibitionAdjacent: (json['inhibition_adjacent'] as num?)?.toDouble() ?? 0.12,
       inhibitionCross: (json['inhibition_cross'] as num?)?.toDouble() ?? 0.12,
+      textureActivationCurve: json['texture_activation_curve'] != null
+          ? Curve1D.fromJson(json['texture_activation_curve'] as Map<String, dynamic>).sanitized(
+              xMin: 0.0,
+              xMax: 1.0,
+              minY: 0.0,
+              maxY: 2.0,
+            )
+          : kDefaultTextureActivationCurve,
+      textureActivationEnabled: (json['texture_activation_enabled'] as bool?) ?? true,
       curveA: normCurveA,
       curveB: migratedCurveB,
       curveAEnabled: (json['curve_a_enabled'] as bool?) ?? _isCurveANonIdentity(normCurveA),
@@ -511,10 +642,9 @@ class FilterLayer {
         filterCurve: (json['filter_curve'] != null
                 ? Curve1D.fromJson(json['filter_curve'] as Map<String, dynamic>)
                 : Curve1D.flatZeroWavelength())
-            .normalizedWithBounds(
+            .sanitized(
           xMin: 380.0,
           xMax: 780.0,
-          mode: CurveExtrapolation.horizontalClamp,
           minY: 0.0,
           maxY: 1.0,
         ),
@@ -621,7 +751,7 @@ class PrintParams {
     this.cropHeight = 1.0,
     this.quarterTurns = 0,
     this.rotationDeg = 0.0,
-    this.distortionStrength = 0.0,
+    this.distortionStrength = 1.0,
     this.outputColorSpace = OutputColorSpace.sRgb,
   });
 
@@ -768,7 +898,7 @@ class PrintParams {
       cropHeight: cH,
       quarterTurns: ((qTurns % 4) + 4) % 4,
       rotationDeg: rotDeg.clamp(-45.0, 45.0),
-      distortionStrength: (json['distortion_strength'] as num?)?.toDouble() ?? 0.0,
+      distortionStrength: (json['distortion_strength'] as num?)?.toDouble() ?? 1.0,
       outputColorSpace: OutputColorSpace.fromWire(json['output_color_space'] as String?),
     );
   }
@@ -808,115 +938,11 @@ class EditDocument {
     );
   }
 
-  static const Curve1D _filmContrastCurveA = Curve1D(
-    points: [
-      CurvePoint(x: -6.0, y: -6.0),
-      CurvePoint(x: -2.5, y: -3.10),
-      CurvePoint(x: 0.0, y: 0.0),
-      CurvePoint(x: 2.5, y: 3.00),
-      CurvePoint(x: 6.0, y: 5.85),
-    ],
-  );
-
-  static List<LayerItem> defaultFilmLayers({bool collapsed = true}) => [
-        LayerItem(
-          id: 'preset_hc_glow',
-          name: 'Optical Scatter Veil',
-          collapsed: collapsed,
-          filter: FilterLayer(
-            filterCurve: Curve1D.flatZeroWavelength(),
-            scattering: 0.08,
-            reflection: 0.0,
-          ),
-        ),
-        LayerItem(
-          id: 'layer_blue',
-          name: 'Blue Chromogenic',
-          collapsed: collapsed,
-          chromogenic: ChromogenicLayer(
-            sources: const [WavelengthSource(wavelengthNm: 442.0, toleranceNm: 104.0, softness: 0.32)],
-            absorption: 0.515,
-            inhibitionTolerance: 0.35,
-            inhibitionSelf: 0.08,
-            vDirEnabled: true,
-            vDirStrength: 0.26,
-            vDirTolerance: kDefaultVDirTolerance,
-            inhibitionAdjacent: 0.26,
-            inhibitionCross: 0.26,
-            curveA: _filmContrastCurveA,
-            curveB: const Curve1D(
-              points: [
-                CurvePoint(x: -6.0, y: 0.144),
-                CurvePoint(x: 0.0, y: 0.150),
-                CurvePoint(x: 6.0, y: 0.154),
-              ],
-            ),
-            curveAEnabled: true,
-            curveBEnabled: true,
-            curveBVersion: kCurveBVersionAbsoluteHue,
-            outputSoftness: 0.03,
-            gain: 1.00,
-          ),
-        ),
-        LayerItem(
-          id: 'layer_green',
-          name: 'Green Chromogenic',
-          collapsed: collapsed,
-          chromogenic: ChromogenicLayer(
-            sources: const [WavelengthSource(wavelengthNm: 536.0, toleranceNm: 86.0, softness: 0.34)],
-            absorption: 0.530,
-            inhibitionTolerance: 0.35,
-            inhibitionSelf: 0.08,
-            vDirEnabled: true,
-            vDirStrength: 0.26,
-            vDirTolerance: kDefaultVDirTolerance,
-            inhibitionAdjacent: 0.26,
-            inhibitionCross: 0.0,
-            curveA: _filmContrastCurveA,
-            curveB: const Curve1D(
-              points: [
-                CurvePoint(x: -6.0, y: 0.444),
-                CurvePoint(x: 0.0, y: 0.450),
-                CurvePoint(x: 6.0, y: 0.455),
-              ],
-            ),
-            curveAEnabled: true,
-            curveBEnabled: true,
-            curveBVersion: kCurveBVersionAbsoluteHue,
-            outputSoftness: 0.03,
-            gain: 1.00,
-          ),
-        ),
-        LayerItem(
-          id: 'layer_red',
-          name: 'Red Chromogenic',
-          collapsed: collapsed,
-          chromogenic: ChromogenicLayer(
-            sources: const [WavelengthSource(wavelengthNm: 620.0, toleranceNm: 158.0, softness: 0.36)],
-            absorption: 0.600,
-            inhibitionTolerance: 0.35,
-            inhibitionSelf: 0.08,
-            vDirEnabled: true,
-            vDirStrength: 0.26,
-            vDirTolerance: kDefaultVDirTolerance,
-            inhibitionAdjacent: 0.26,
-            inhibitionCross: 0.26,
-            curveA: _filmContrastCurveA,
-            curveB: const Curve1D(
-              points: [
-                CurvePoint(x: -6.0, y: 0.820),
-                CurvePoint(x: 0.0, y: 0.820),
-                CurvePoint(x: 6.0, y: 0.812),
-              ],
-            ),
-            curveAEnabled: true,
-            curveBEnabled: true,
-            curveBVersion: kCurveBVersionAbsoluteHue,
-            outputSoftness: 0.03,
-            gain: 1.00,
-          ),
-        ),
-      ];
+  static List<LayerItem> defaultFilmLayers({bool collapsed = true}) =>
+      synthesizeLayersFromConfig(
+        SpectralInitConfig.filmDefaults(),
+        collapsed: collapsed,
+      );
 
   static List<LayerItem> defaultNeutralLayers({bool collapsed = true}) => [
         LayerItem(
@@ -926,7 +952,7 @@ class EditDocument {
           chromogenic: ChromogenicLayer(
             sources: const [WavelengthSource(wavelengthNm: 442.0, toleranceNm: 104.0, softness: 0.32)],
             absorption: 0.500,
-            inhibitionTolerance: 0.20,
+            inhibitionTolerance: 0.50,
             inhibitionSelf: 0.0,
             vDirEnabled: true,
             vDirStrength: kDefaultVDirStrength,
@@ -949,7 +975,7 @@ class EditDocument {
           chromogenic: ChromogenicLayer(
             sources: const [WavelengthSource(wavelengthNm: 536.0, toleranceNm: 86.0, softness: 0.34)],
             absorption: 0.514,
-            inhibitionTolerance: 0.20,
+            inhibitionTolerance: 0.50,
             inhibitionSelf: 0.0,
             vDirEnabled: true,
             vDirStrength: kDefaultVDirStrength,
@@ -972,7 +998,7 @@ class EditDocument {
           chromogenic: ChromogenicLayer(
             sources: const [WavelengthSource(wavelengthNm: 620.0, toleranceNm: 158.0, softness: 0.36)],
             absorption: 0.583,
-            inhibitionTolerance: 0.20,
+            inhibitionTolerance: 0.50,
             inhibitionSelf: 0.0,
             vDirEnabled: true,
             vDirStrength: kDefaultVDirStrength,
@@ -1044,6 +1070,16 @@ class EditDocument {
   int get hashCode => toJsonString().hashCode;
 }
 
+enum FilmPresetKind {
+  imaging,
+  style;
+
+  String get wire => name;
+
+  static FilmPresetKind fromWire(String? v) =>
+      v == 'style' ? FilmPresetKind.style : FilmPresetKind.imaging;
+}
+
 class FilmPreset {
   const FilmPreset({
     this.format = 'photon_meteor_preset',
@@ -1052,6 +1088,10 @@ class FilmPreset {
     required this.name,
     required this.createdAtMs,
     required this.layers,
+    this.presetKind = FilmPresetKind.imaging,
+    this.spectralInitConfig,
+    this.inputLumaCurve,
+    this.dynamicRangeStops,
   });
 
   final String format;
@@ -1060,6 +1100,10 @@ class FilmPreset {
   final String name;
   final int createdAtMs;
   final List<LayerItem> layers;
+  final FilmPresetKind presetKind;
+  final SpectralInitConfig? spectralInitConfig;
+  final Curve1D? inputLumaCurve;
+  final double? dynamicRangeStops;
 
   Map<String, dynamic> toJson() => {
         'format': format,
@@ -1067,21 +1111,46 @@ class FilmPreset {
         'id': id,
         'name': name,
         'created_at_ms': createdAtMs,
+        'preset_kind': presetKind.wire,
+        if (spectralInitConfig != null)
+          'spectral_init_config': spectralInitConfig!.toJson(),
+        if (inputLumaCurve != null) 'input_luma_curve': inputLumaCurve!.toJson(),
+        if (dynamicRangeStops != null) 'dynamic_range_stops': dynamicRangeStops,
         'layers': layers.map((l) => l.toJson()).toList(),
       };
 
   String toPrettyJson() => const JsonEncoder.withIndent('  ').convert(toJson());
 
-  factory FilmPreset.fromJson(Map<String, dynamic> json) => FilmPreset(
-        format: json['format'] as String? ?? '',
-        version: json['version'] as int? ?? 0,
-        id: json['id'] as String? ?? 'preset',
-        name: json['name'] as String? ?? 'Unnamed',
-        createdAtMs: json['created_at_ms'] as int? ?? 0,
-        layers: (json['layers'] as List<dynamic>? ?? const [])
-            .map((e) => LayerItem.fromJson(e as Map<String, dynamic>))
-            .toList(),
-      );
+  factory FilmPreset.fromJson(Map<String, dynamic> json) {
+    final rawCfg = json['spectral_init_config'];
+    final parsedCfg = rawCfg is Map<String, dynamic>
+        ? SpectralInitConfig.fromJson(rawCfg)
+        : null;
+    final rawCurve = json['input_luma_curve'];
+    final parsedCurve = rawCurve is Map<String, dynamic>
+        ? Curve1D.fromJson(rawCurve)
+        : null;
+    final rawDr = json['dynamic_range_stops'];
+    final parsedDr =
+        rawDr is num ? rawDr.toDouble().clamp(3.0, 32.0).toDouble() : null;
+    final kind = json['preset_kind'] != null
+        ? FilmPresetKind.fromWire(json['preset_kind'] as String?)
+        : (parsedCfg != null ? FilmPresetKind.style : FilmPresetKind.imaging);
+    return FilmPreset(
+      format: json['format'] as String? ?? '',
+      version: json['version'] as int? ?? 0,
+      id: json['id'] as String? ?? 'preset',
+      name: json['name'] as String? ?? 'Unnamed',
+      createdAtMs: json['created_at_ms'] as int? ?? 0,
+      layers: (json['layers'] as List<dynamic>? ?? const [])
+          .map((e) => LayerItem.fromJson(e as Map<String, dynamic>))
+          .toList(),
+      presetKind: kind,
+      spectralInitConfig: parsedCfg,
+      inputLumaCurve: parsedCurve,
+      dynamicRangeStops: parsedDr,
+    );
+  }
 }
 
 class EditHistoryController extends ChangeNotifier {
@@ -1105,6 +1174,13 @@ class EditHistoryController extends ChangeNotifier {
   /// Updates live preview during continuous drag without creating an Undo entry.
   void updatePreviewOnly(EditDocument next) {
     _lastUpdateWasInteractive = true;
+    _previewDoc = next;
+    notifyListeners();
+  }
+
+  /// Replaces the active document with a full-quality virtual edit without creating an Undo entry.
+  void replaceCurrentWithoutHistory(EditDocument next) {
+    _lastUpdateWasInteractive = false;
     _previewDoc = next;
     notifyListeners();
   }

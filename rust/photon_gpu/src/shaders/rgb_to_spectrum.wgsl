@@ -5,7 +5,7 @@ struct SpectralUniforms {
 
 @group(0) @binding(0) var<uniform> u: SpectralUniforms;
 @group(0) @binding(1) var<storage, read> in_rgb: array<vec4<f32>>;
-// 192 floats: [0..32]=sR, [32..64]=sG, [64..96]=sB, [96..128]=pR, [128..160]=pG, [160..192]=pB
+// 32768 floats: 32x32x32 Maximum-Smoothness Direct-Reflectance LUT over Linear Rec.2020 chromaticity
 @group(0) @binding(2) var<storage, read> basis_table: array<f32>;
 @group(0) @binding(3) var<storage, read> d65_spd: array<f32>;
 @group(0) @binding(4) var<storage, read_write> out_spec: array<u32>;
@@ -18,67 +18,50 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let idx = gid.y * w + gid.x;
 
     let rgb = max(in_rgb[idx].rgb, vec3<f32>(0.0));
-    let l_max = max(rgb.r, max(rgb.g, rgb.b));
+    let s_in = rgb.r + rgb.g + rgb.b;
     let out_base = idx * 16u;
 
-    if (l_max <= 1e-7) {
+    if (s_in <= 1e-8) {
         for (var p = 0u; p < 16u; p = p + 1u) {
             out_spec[out_base + p] = 0u;
         }
         return;
     }
 
-    // Linear Rec.2020 -> Linear sRGB for smooth Mallett-Yuksel partition-of-unity upsampling
-    let c_srgb = vec3<f32>(
-         1.6604910 * rgb.r - 0.5876411 * rgb.g - 0.0728499 * rgb.b,
-        -0.1245505 * rgb.r + 1.1328999 * rgb.g - 0.0083494 * rgb.b,
-        -0.0181508 * rgb.r - 0.1005789 * rgb.g + 1.1187297 * rgb.b,
-    );
+    let rn = rgb.r / s_in;
+    let gn = rgb.g / s_in;
+    let one_m_r = clamp(1.0 - rn, 0.0, 1.0);
+    let tx = one_m_r;
+    let ty = clamp(gn / max(one_m_r, 1e-6), 0.0, 1.0);
+    let fx = tx * 31.0;
+    let fy = ty * 31.0;
+    let ix0 = min(u32(floor(fx)), 30u);
+    let iy0 = min(u32(floor(fy)), 30u);
+    let dx = fx - f32(ix0);
+    let dy = fy - f32(iy0);
+    let w00 = (1.0 - dx) * (1.0 - dy);
+    let w10 = dx * (1.0 - dy);
+    let w01 = (1.0 - dx) * dy;
+    let w11 = dx * dy;
 
-    var rho_my: array<f32, 32>;
-    var min_rho = 0.0;
-    for (var b = 0u; b < 32u; b = b + 1u) {
-        let v = c_srgb.r * basis_table[b]
-            + c_srgb.g * basis_table[32u + b]
-            + c_srgb.b * basis_table[64u + b];
-        rho_my[b] = v;
-        if (v < min_rho) {
-            min_rho = v;
-        }
-    }
+    let i00 = (ix0 * 32u + iy0) * 32u;
+    let i10 = ((ix0 + 1u) * 32u + iy0) * 32u;
+    let i01 = (ix0 * 32u + (iy0 + 1u)) * 32u;
+    let i11 = ((ix0 + 1u) * 32u + (iy0 + 1u)) * 32u;
 
-    if (min_rho >= 0.0) {
-        for (var p = 0u; p < 16u; p = p + 1u) {
-            let b0 = p * 2u;
-            let b1 = b0 + 1u;
-            let s0 = clamp(rho_my[b0] * d65_spd[b0], 0.0, 65000.0);
-            let s1 = clamp(rho_my[b1] * d65_spd[b1], 0.0, 65000.0);
-            out_spec[out_base + p] = pack2x16float(vec2<f32>(s0, s1));
-        }
-        return;
-    }
-
-    // Color-preserving convex blend with non-negative Rec.2020 primaries for wide-gamut colors
-    var rho_20: array<f32, 32>;
-    var blend = 0.0;
-    for (var b = 0u; b < 32u; b = b + 1u) {
-        let v20 = rgb.r * basis_table[96u + b]
-            + rgb.g * basis_table[128u + b]
-            + rgb.b * basis_table[160u + b];
-        rho_20[b] = v20;
-        if (rho_my[b] < 0.0) {
-            let denom = max(v20 - rho_my[b], 1e-8);
-            blend = max(blend, clamp(-rho_my[b] / denom, 0.0, 1.0));
-        }
-    }
-    let inv_blend = 1.0 - blend;
     for (var p = 0u; p < 16u; p = p + 1u) {
         let b0 = p * 2u;
         let b1 = b0 + 1u;
-        let r0 = max(inv_blend * rho_my[b0] + blend * rho_20[b0], 0.0);
-        let r1 = max(inv_blend * rho_my[b1] + blend * rho_20[b1], 0.0);
-        let s0 = clamp(r0 * d65_spd[b0], 0.0, 65000.0);
-        let s1 = clamp(r1 * d65_spd[b1], 0.0, 65000.0);
+        let r0 = w00 * basis_table[i00 + b0]
+            + w10 * basis_table[i10 + b0]
+            + w01 * basis_table[i01 + b0]
+            + w11 * basis_table[i11 + b0];
+        let r1 = w00 * basis_table[i00 + b1]
+            + w10 * basis_table[i10 + b1]
+            + w01 * basis_table[i01 + b1]
+            + w11 * basis_table[i11 + b1];
+        let s0 = clamp(r0 * s_in * d65_spd[b0], 0.0, 65000.0);
+        let s1 = clamp(r1 * s_in * d65_spd[b1], 0.0, 65000.0);
         out_spec[out_base + p] = pack2x16float(vec2<f32>(s0, s1));
     }
 }

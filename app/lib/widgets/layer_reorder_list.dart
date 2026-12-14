@@ -3,6 +3,8 @@ import 'dart:math' as math;
 
 import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
+
+import 'glow_assets.dart';
 import 'package:flutter/services.dart';
 
 import '../theme/app_theme.dart';
@@ -24,9 +26,10 @@ class LayerReorderList<T> extends StatefulWidget {
     required this.onReorderCommit,
     this.borderColorBuilder,
     this.isDashedBorderBuilder,
+    this.glowEnabledBuilder,
     this.expandedItemId,
     this.onDragStateChanged,
-    this.padding = const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+    this.padding = const EdgeInsets.symmetric(horizontal: 13, vertical: 4),
   });
 
   final List<T> items;
@@ -38,9 +41,12 @@ class LayerReorderList<T> extends StatefulWidget {
   final ValueChanged<List<T>> onReorderCommit;
   final Color? Function(T item)? borderColorBuilder;
   final bool Function(T item)? isDashedBorderBuilder;
+  final bool Function(T item)? glowEnabledBuilder;
   final String? expandedItemId;
   final ValueChanged<bool>? onDragStateChanged;
   final EdgeInsets padding;
+
+  static const double cancelDragOutsideHorizontal = 110.0;
 
   @override
   State<LayerReorderList<T>> createState() => _LayerReorderListState<T>();
@@ -158,32 +164,35 @@ class _LayerReorderListState<T> extends State<LayerReorderList<T>> {
         if (draggingItem == null) return const SizedBox.shrink();
         final topY = _dragGlobalY - _dragGrabOffsetY;
         final theme = Theme.of(overlayCtx);
+        final isDark = theme.brightness == Brightness.dark;
         final overlayBorder =
             widget.borderColorBuilder?.call(draggingItem) ?? theme.colorScheme.primary;
         final isDashed = widget.isDashedBorderBuilder?.call(draggingItem) ?? false;
+        const overlayRadius = 10.0;
+        const overlayBorderWidth = 1.5;
+        final overlayInnerBg = isDark ? const Color(0xFF0A0A0A) : const Color(0xFFFAFAFA);
         return Positioned(
           left: _dragLeft,
           top: topY,
           width: _dragWidth,
           child: IgnorePointer(
-            child: Material(
-              elevation: 8,
-              borderRadius: BorderRadius.circular(10),
-              color: theme.cardColor.withValues(alpha: 0.96),
-              child: CustomPaint(
-                foregroundPainter: isDashed
-                    ? _DashedRRectBorderPainter(
-                        color: overlayBorder,
-                        strokeWidth: 1.5,
-                        radius: 10,
-                      )
-                    : null,
-                child: Container(
-                  decoration: BoxDecoration(
-                    borderRadius: BorderRadius.circular(10),
-                    border: isDashed ? null : Border.all(color: overlayBorder, width: 1.5),
+            child: CustomPaint(
+              foregroundPainter: _CardOuterBorderPainter(
+                color: overlayBorder,
+                strokeWidth: overlayBorderWidth,
+                radius: overlayRadius,
+                isDashed: isDashed,
+                openBottom: false,
+              ),
+              child: Padding(
+                padding: const EdgeInsets.all(overlayBorderWidth),
+                child: ClipRRect(
+                  borderRadius: BorderRadius.circular(overlayRadius - overlayBorderWidth),
+                  child: Material(
+                    elevation: 8,
+                    color: overlayInnerBg,
+                    child: widget.overlayHeaderBuilder(overlayCtx, draggingItem),
                   ),
-                  child: widget.overlayHeaderBuilder(overlayCtx, draggingItem),
                 ),
               ),
             ),
@@ -205,8 +214,22 @@ class _LayerReorderListState<T> extends State<LayerReorderList<T>> {
     setState(() {});
   }
 
+  bool _isHorizontalOutOfBounds(Offset globalPosition) {
+    final listRect = _globalRectOf(_listViewportKey);
+    if (listRect == null) return false;
+    const tol = LayerReorderList.cancelDragOutsideHorizontal;
+    return globalPosition.dx < listRect.left - tol ||
+        globalPosition.dx > listRect.right + tol;
+  }
+
   void _updateDrag(Offset globalPosition) {
     if (_dragCancelled || _draggingId == null) return;
+    if (_isHorizontalOutOfBounds(globalPosition)) {
+      _dragCancelled = true;
+      HapticFeedback.lightImpact();
+      _endDrag(cancelled: true);
+      return;
+    }
     _dragGlobalY = globalPosition.dy;
     _overlayEntry?.markNeedsBuild();
     _checkSwapByHeaderPosition();
@@ -326,10 +349,13 @@ class _LayerReorderListState<T> extends State<LayerReorderList<T>> {
           }
         },
         onPointerMove: (e) {
-          if (_draggingId != null && !_dragCancelled && (e.buttons & kSecondaryMouseButton) != 0) {
-            _dragCancelled = true;
-            HapticFeedback.lightImpact();
-            _endDrag(cancelled: true);
+          if (_draggingId != null && !_dragCancelled) {
+            if ((e.buttons & kSecondaryMouseButton) != 0 ||
+                _isHorizontalOutOfBounds(e.position)) {
+              _dragCancelled = true;
+              HapticFeedback.lightImpact();
+              _endDrag(cancelled: true);
+            }
           }
         },
         child: GestureDetector(
@@ -410,7 +436,11 @@ class _LayerReorderListState<T> extends State<LayerReorderList<T>> {
     final invertedTheme = isDark ? AppTheme.light() : AppTheme.dark();
     final borderColor = itemBorderColor ?? theme.dividerColor;
     final borderWidth = itemBorderColor != null ? 1.45 : 1.0;
-    final stickyHeaderBg = isDark ? const Color(0xFFF3F5F8) : const Color(0xFF21242C);
+    final stickyHeaderBg = isDark ? const Color(0xFFF2F2F2) : const Color(0xFF222222);
+    final cardInnerBg = isDark ? const Color(0xFF0A0A0A) : const Color(0xFFFAFAFA);
+    const cardRadius = 10.0;
+    final innerRadius = math.max(0.0, cardRadius - borderWidth);
+    final effectiveGlowBorder = _boostBorderForTheme(borderColor, isDark: isDark);
 
     return ClipRect(
       child: Stack(
@@ -423,25 +453,31 @@ class _LayerReorderListState<T> extends State<LayerReorderList<T>> {
               data: invertedTheme,
               child: Builder(
                 builder: (hCtx) => CustomPaint(
-                  foregroundPainter: isDashed
-                      ? _DashedRRectBorderPainter(
-                          color: borderColor,
-                          strokeWidth: borderWidth,
-                          radius: 10,
-                        )
-                      : null,
-                  child: Material(
-                    key: ValueKey<String>('sticky_header_$expId'),
-                    elevation: 3,
-                    color: stickyHeaderBg,
-                    shape: RoundedRectangleBorder(
-                      borderRadius: BorderRadius.circular(10),
-                      side: isDashed
-                          ? BorderSide.none
-                          : BorderSide(color: borderColor, width: borderWidth),
+                  foregroundPainter: _CardOuterBorderPainter(
+                    color: effectiveGlowBorder,
+                    strokeWidth: borderWidth,
+                    radius: cardRadius,
+                    isDashed: isDashed,
+                    openBottom: true,
+                  ),
+                  child: Padding(
+                    padding: EdgeInsets.fromLTRB(borderWidth, borderWidth, borderWidth, 0),
+                    child: ClipRRect(
+                      borderRadius: BorderRadius.vertical(top: Radius.circular(innerRadius)),
+                      child: Container(
+                        color: cardInnerBg,
+                        child: Material(
+                          key: ValueKey<String>('sticky_header_$expId'),
+                          elevation: 3,
+                          color: stickyHeaderBg,
+                          shape: RoundedRectangleBorder(
+                            borderRadius: BorderRadius.circular(innerRadius),
+                          ),
+                          clipBehavior: Clip.antiAlias,
+                          child: widget.headerBuilder(hCtx, item, idx, _buildDragHandle(item)),
+                        ),
+                      ),
                     ),
-                    clipBehavior: Clip.antiAlias,
-                    child: widget.headerBuilder(hCtx, item, idx, _buildDragHandle(item)),
                   ),
                 ),
               ),
@@ -450,6 +486,21 @@ class _LayerReorderListState<T> extends State<LayerReorderList<T>> {
         ],
       ),
     );
+  }
+
+  /// Ensures pale borders/glows stay vividly readable against light-mode metallic grey
+  /// while keeping existing glow coverage intact.
+  Color _boostBorderForTheme(Color raw, {required bool isDark}) {
+    if (isDark) return raw;
+    final hsl = HSLColor.fromColor(raw);
+    if (hsl.saturation < 0.08) return raw;
+    final clampedLight = math.min(hsl.lightness, 0.44);
+    final boostedSat = math.max(hsl.saturation, 0.82);
+    return hsl
+        .withLightness(clampedLight)
+        .withSaturation(boostedSat)
+        .toColor()
+        .withValues(alpha: raw.a);
   }
 
   @override
@@ -473,11 +524,21 @@ class _LayerReorderListState<T> extends State<LayerReorderList<T>> {
         final isExpandedHeader = id == widget.expandedItemId && _draggingId == null;
         final invertedTheme = isDark ? AppTheme.light() : AppTheme.dark();
         final expandedHeaderBg =
-            isDark ? const Color(0xFFF3F5F8) : const Color(0xFF21242C);
+            isDark ? const Color(0xFFF2F2F2) : const Color(0xFF222222);
         final effectiveBorderColor = isDraggingThis
             ? theme.colorScheme.primary
-            : (itemBorderColor ?? theme.dividerColor);
-        final borderWidth = itemBorderColor != null ? 1.45 : 1.0;
+            : _boostBorderForTheme(
+                itemBorderColor ?? theme.dividerColor,
+                isDark: isDark,
+              );
+        final borderWidth = itemBorderColor != null ? 1.55 : 1.0;
+        const cardRadius = 10.0;
+        final innerRadius = math.max(0.0, cardRadius - borderWidth);
+        final cardInnerBg = isDark ? const Color(0xFF0A0A0A) : const Color(0xFFFAFAFA);
+        final hasBorderGlow = !isDraggingThis &&
+            itemBorderColor != null &&
+            !isDashed &&
+            (widget.glowEnabledBuilder?.call(item) ?? false);
 
         final headerWidget = Theme(
           data: isExpandedHeader ? invertedTheme : theme,
@@ -485,7 +546,7 @@ class _LayerReorderListState<T> extends State<LayerReorderList<T>> {
             decoration: BoxDecoration(
               color: isExpandedHeader ? expandedHeaderBg : Colors.transparent,
               borderRadius: isExpandedHeader
-                  ? BorderRadius.circular(9.0)
+                  ? BorderRadius.circular(innerRadius)
                   : BorderRadius.zero,
             ),
             child: Builder(
@@ -498,44 +559,58 @@ class _LayerReorderListState<T> extends State<LayerReorderList<T>> {
           opacity: isDraggingThis ? 0.25 : 1.0,
           child: Padding(
             padding: const EdgeInsets.symmetric(vertical: 4),
-            child: CustomPaint(
-              key: _cardKeyFor(id),
-              foregroundPainter: isDashed
-                  ? _DashedRRectBorderPainter(
-                      color: effectiveBorderColor,
-                      strokeWidth: borderWidth,
-                      radius: 10,
-                    )
-                  : null,
-              child: Material(
-                elevation: 0,
-                color: isDark
-                    ? const Color(0xFF21242C).withValues(alpha: 0.90)
-                    : const Color(0xFFF3F5F8).withValues(alpha: 0.92),
-                shape: RoundedRectangleBorder(
-                  borderRadius: BorderRadius.circular(10),
-                  side: isDashed
-                      ? BorderSide.none
-                      : BorderSide(color: effectiveBorderColor, width: borderWidth),
+            child: Stack(
+              clipBehavior: Clip.none,
+              children: [
+                if (hasBorderGlow)
+                  Positioned(
+                    left: -8,
+                    top: -8,
+                    right: -8,
+                    bottom: -8,
+                    child: GlowPillAsset(
+                      color: effectiveBorderColor.withValues(
+                        alpha: isDark ? 0.60 : 0.48,
+                      ),
+                    ),
+                  ),
+                CustomPaint(
+                key: _cardKeyFor(id),
+                foregroundPainter: _CardOuterBorderPainter(
+                  color: effectiveBorderColor,
+                  strokeWidth: borderWidth,
+                  radius: cardRadius,
+                  isDashed: isDashed,
+                  openBottom: false,
                 ),
-                clipBehavior: Clip.antiAlias,
-                child: Column(
-                  children: [
-                    KeyedSubtree(
-                      key: _headerKeyFor(id),
-                      child: headerWidget,
+                child: Padding(
+                  padding: EdgeInsets.all(borderWidth),
+                  child: ClipRRect(
+                    borderRadius: BorderRadius.circular(innerRadius),
+                    child: Material(
+                      elevation: 0,
+                      color: cardInnerBg,
+                      child: Column(
+                        children: [
+                          KeyedSubtree(
+                            key: _headerKeyFor(id),
+                            child: headerWidget,
+                          ),
+                          AnimatedSize(
+                            duration: const Duration(milliseconds: 220),
+                            curve: Curves.easeInOutCubic,
+                            alignment: Alignment.topCenter,
+                            child: showBody
+                                ? ClipRect(child: body)
+                                : const SizedBox(width: double.infinity, height: 0),
+                          ),
+                        ],
+                      ),
                     ),
-                    AnimatedSize(
-                      duration: const Duration(milliseconds: 220),
-                      curve: Curves.easeInOutCubic,
-                      alignment: Alignment.topCenter,
-                      child: showBody
-                          ? ClipRect(child: body)
-                          : const SizedBox(width: double.infinity, height: 0),
-                    ),
-                  ],
+                  ),
                 ),
               ),
+              ],
             ),
           ),
         );
@@ -597,32 +672,73 @@ class _StickyListTopClipper extends CustomClipper<Rect> {
       (oldClipper.clipTop - clipTop).abs() > 0.25;
 }
 
-class _DashedRRectBorderPainter extends CustomPainter {
-  const _DashedRRectBorderPainter({
+/// Draws solid or dashed borders strictly along the exterior card perimeter.
+/// When [openBottom] is true (sticky expanded header), draws only top corners and
+/// left/right vertical sides down to the bottom edge without closing across the bottom.
+class _CardOuterBorderPainter extends CustomPainter {
+  const _CardOuterBorderPainter({
     required this.color,
     required this.strokeWidth,
     required this.radius,
+    required this.isDashed,
+    required this.openBottom,
   });
 
   final Color color;
   final double strokeWidth;
   final double radius;
+  final bool isDashed;
+  final bool openBottom;
 
   @override
   void paint(Canvas canvas, Size size) {
+    if (size.width <= 0 || size.height <= 0) return;
     final inset = strokeWidth * 0.5;
-    final rect = Rect.fromLTWH(
-      inset,
-      inset,
-      math.max(0.0, size.width - strokeWidth),
-      math.max(0.0, size.height - strokeWidth),
+    final left = inset;
+    final top = inset;
+    final right = math.max(left, size.width - inset);
+    final bottom = openBottom ? size.height : math.max(top, size.height - inset);
+    final r = math.max(
+      0.0,
+      math.min(radius - inset, math.min((right - left) * 0.5, bottom - top)),
     );
-    final rrect = RRect.fromRectAndRadius(rect, Radius.circular(math.max(0.0, radius - inset)));
-    final path = Path()..addRRect(rrect);
+
+    final path = Path();
+    if (openBottom) {
+      path.moveTo(left, bottom);
+      path.lineTo(left, top + r);
+      if (r > 0) {
+        path.arcToPoint(
+          Offset(left + r, top),
+          radius: Radius.circular(r),
+          clockwise: true,
+        );
+      }
+      path.lineTo(right - r, top);
+      if (r > 0) {
+        path.arcToPoint(
+          Offset(right, top + r),
+          radius: Radius.circular(r),
+          clockwise: true,
+        );
+      }
+      path.lineTo(right, bottom);
+    } else {
+      final rect = Rect.fromLTRB(left, top, right, bottom);
+      path.addRRect(RRect.fromRectAndRadius(rect, Radius.circular(r)));
+    }
+
     final paint = Paint()
       ..color = color
       ..style = PaintingStyle.stroke
-      ..strokeWidth = strokeWidth;
+      ..strokeWidth = strokeWidth
+      ..strokeCap = StrokeCap.butt
+      ..strokeJoin = StrokeJoin.round;
+
+    if (!isDashed) {
+      canvas.drawPath(path, paint);
+      return;
+    }
 
     const dashLen = 6.0;
     const gapLen = 4.0;
@@ -637,8 +753,10 @@ class _DashedRRectBorderPainter extends CustomPainter {
   }
 
   @override
-  bool shouldRepaint(covariant _DashedRRectBorderPainter oldDelegate) =>
+  bool shouldRepaint(covariant _CardOuterBorderPainter oldDelegate) =>
       oldDelegate.color != color ||
       oldDelegate.strokeWidth != strokeWidth ||
-      oldDelegate.radius != radius;
+      oldDelegate.radius != radius ||
+      oldDelegate.isDashed != isDashed ||
+      oldDelegate.openBottom != openBottom;
 }

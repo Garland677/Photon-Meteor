@@ -1,4 +1,6 @@
+import 'dart:async';
 import 'dart:io';
+import 'dart:math' as math;
 
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
@@ -6,15 +8,24 @@ import 'package:flutter/services.dart';
 
 import '../l10n/app_localizations.dart';
 import '../models/edit_document.dart';
+import '../models/spectral_init.dart';
 import '../services/app_settings_store.dart';
+import '../services/app_update_service.dart';
+import '../services/export_queue_service.dart';
+import '../services/export_service.dart';
 import '../services/library_store.dart';
 import '../services/photon_bridge.dart';
 import '../services/preset_store.dart';
 import '../services/share_intent_service.dart';
 import '../services/storage_service.dart';
+import '../widgets/app_long_press.dart';
+import '../widgets/glow_assets.dart';
 import '../widgets/copy_paste_sections_dialog.dart';
+import '../widgets/brushed_metal_surface.dart';
 import '../widgets/export_dialog.dart';
+import '../widgets/lightplate_preview_card.dart';
 import '../widgets/two_tap_confirm_icon_button.dart';
+import 'camera_page.dart';
 import 'editor_page.dart';
 
 class _CopiedClipboard {
@@ -36,9 +47,16 @@ class HomePage extends StatefulWidget {
     this.onDefaultBinningChanged,
     this.windowsLightplateDir,
     this.onWindowsLightplateDirChanged,
+    this.cameraSubpreviewFps,
+    this.onCameraSubpreviewFpsChanged,
+    this.swapCameraPreviews,
+    this.onSwapCameraPreviewsChanged,
     this.enableNativeBridge = true,
     this.initialItems,
     this.initialSharedUris,
+    this.showCameraBarOverride,
+    this.enableNativeCamera = true,
+    this.updateService,
   });
 
   final ThemeMode themeMode;
@@ -51,20 +69,31 @@ class HomePage extends StatefulWidget {
   final ValueChanged<DefaultBinningPreference>? onDefaultBinningChanged;
   final String? windowsLightplateDir;
   final ValueChanged<String?>? onWindowsLightplateDirChanged;
+  final int? cameraSubpreviewFps;
+  final ValueChanged<int>? onCameraSubpreviewFpsChanged;
+  final bool? swapCameraPreviews;
+  final ValueChanged<bool>? onSwapCameraPreviewsChanged;
   final bool enableNativeBridge;
   final List<PhotoLibraryItem>? initialItems;
   final List<String>? initialSharedUris;
+  final bool? showCameraBarOverride;
+  final bool enableNativeCamera;
+  final AppUpdateService? updateService;
 
   @override
   State<HomePage> createState() => _HomePageState();
 }
 
-class _HomePageState extends State<HomePage> {
+class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
   final ShareIntentService _shareService = ShareIntentService();
   List<PhotoLibraryItem> _items = [];
   bool _loading = true;
   bool _selectionMode = false;
   final Set<String> _selectedIds = {};
+  final Set<String> _missingOriginalIds = {};
+  bool _pmCameraScanBusy = false;
+  bool _cameraOpen = false;
+  bool _mediaReadPermPrompted = false;
   _CopiedClipboard? _clipboard;
   final List<String> _thumbQueue = [];
   bool _thumbWorkerActive = false;
@@ -73,11 +102,319 @@ class _HomePageState extends State<HomePage> {
   late DefaultBinningPreference _defaultBinning =
       widget.defaultBinning ?? DefaultBinningPreference.auto12Mp;
   late String? _windowsLightplateDir = widget.windowsLightplateDir;
+  late int _cameraSubpreviewFps = (widget.cameraSubpreviewFps ?? 10).clamp(5, 15);
+  late bool _swapCameraPreviews = widget.swapCameraPreviews ?? false;
+
+  final ScrollController _gridScrollCtrl = ScrollController();
+  final GlobalKey _gridViewportKey = GlobalKey();
+  final ValueNotifier<int> _selectionVersion = ValueNotifier<int>(0);
+  bool _gridIsPortrait = true;
+  int? _slideAnchorIdx;
+  Set<String>? _slideBaseSelectedIds;
+  bool _slideSelectValue = true;
+  Timer? _slideAutoScrollTimer;
+  Offset? _lastSlideGlobalPos;
+
+  @override
+  void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    _slideAutoScrollTimer?.cancel();
+    _selectionVersion.dispose();
+    _gridScrollCtrl.dispose();
+    super.dispose();
+  }
 
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     _init();
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed) {
+      final isHomeTop = ModalRoute.of(context)?.isCurrent ?? true;
+      if (isHomeTop) {
+        unawaited(_syncOriginalsAndPmCamera());
+      }
+    }
+  }
+
+  AppUpdateService get _updateService => widget.updateService ?? AppUpdateService.instance;
+
+  String _currentCoreVersion() {
+    if (widget.enableNativeBridge) {
+      final v = PhotonBridge.instance.engineVersion();
+      if (AppUpdateService.normalizeVersion(v) != null) return v;
+    }
+    return _updateService.currentVersion;
+  }
+
+  Future<void> _checkForAppUpdate({bool force = false}) async {
+    if (!widget.enableNativeBridge && widget.updateService == null) return;
+    await _updateService.checkForUpdates(
+      currentVersion: _currentCoreVersion(),
+      force: force,
+    );
+  }
+
+  bool _checkedPendingUpdateResult = false;
+
+  Future<void> _checkPendingUpdateResult() async {
+    if (_checkedPendingUpdateResult) return;
+    _checkedPendingUpdateResult = true;
+    final res = await _updateService.consumePendingUpdateResult();
+    if (res == null || !mounted) return;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      final l10n = AppLocalizations.of(context)!;
+      final title = res.success
+          ? l10n.versionUpdateSuccessTitle
+          : l10n.versionUpdateFailedTitle;
+      final body = res.success
+          ? l10n.versionUpdateSuccessBody(res.targetVersion)
+          : (res.errorMessage != null && res.errorMessage!.isNotEmpty
+              ? l10n.versionUpdateFailedBody(res.targetVersion, res.errorMessage!)
+              : l10n.versionUpdateFailedBodyNoReason(res.targetVersion));
+      showDialog<void>(
+        context: context,
+        builder: (dlgCtx) => AlertDialog(
+          key: const ValueKey<String>('update_result_dialog'),
+          title: Row(
+            children: [
+              Icon(
+                res.success ? Icons.check_circle_outline_rounded : Icons.error_outline_rounded,
+                size: 22,
+                color: res.success
+                    ? const Color(0xFF4ADE80)
+                    : Theme.of(dlgCtx).colorScheme.error,
+              ),
+              const SizedBox(width: 8),
+              Expanded(child: Text(title)),
+            ],
+          ),
+          content: Text(body),
+          actions: [
+            TextButton(
+              key: const ValueKey<String>('update_result_ok_btn'),
+              onPressed: () => Navigator.of(dlgCtx).pop(),
+              child: Text(l10n.okBtn),
+            ),
+          ],
+        ),
+      );
+    });
+  }
+
+  Future<void> _syncOriginalsAndPmCamera() async {
+    if (widget.enableNativeBridge || widget.updateService != null) {
+      unawaited(_checkPendingUpdateResult());
+      unawaited(_updateService.cleanupUpdateCache());
+      unawaited(_checkForAppUpdate());
+    }
+    await _reconcileLegacyCameraCacheItems();
+    await _refreshOriginalAvailability();
+    await _scanAndImportPmCameraPhotos();
+    await _syncMissingLightplateCovers();
+  }
+
+  Future<void> _syncMissingLightplateCovers() async {
+    if (!widget.enableNativeBridge) return;
+    try {
+      await PresetStore.instance.syncMissingAndOutdatedCovers(
+        enableNativeBridge: widget.enableNativeBridge,
+      );
+    } catch (e) {
+      debugPrint('Lightplate cover auto-sync failed: $e');
+    }
+  }
+
+  /// Migrates legacy camera records that mistakenly stored `cache/camera_captures/` paths
+  /// to their real `PMCamera` MediaStore `content://` URIs, and deletes residual cache copies
+  /// so deleted `PMCamera` RAWs are properly detected as missing originals.
+  Future<void> _reconcileLegacyCameraCacheItems() async {
+    if (!Platform.isAndroid || !widget.enableNativeBridge) return;
+    final activeOverrides = ExportQueueService.instance.activeSourceOverrides;
+    final legacyItems = _items.where((it) {
+      return StorageService.isCameraCaptureCachePath(it.sourcePath) ||
+          StorageService.isCameraCaptureCachePath(it.rawMediaUri);
+    }).toList();
+
+    if (legacyItems.isNotEmpty) {
+      final pmUris = await StorageService.instance.scanPmCameraPhotos();
+      final pmByName = <String, String>{};
+      for (final uri in pmUris) {
+        final name = await StorageService.instance.getDisplayName(uri);
+        if (name != null && name.isNotEmpty) {
+          pmByName.putIfAbsent(name.trim().toLowerCase(), () => uri);
+        }
+      }
+
+      var changed = false;
+      final updated = <PhotoLibraryItem>[];
+      for (final it in _items) {
+        final srcIsCache = StorageService.isCameraCaptureCachePath(it.sourcePath);
+        final rawIsCache = StorageService.isCameraCaptureCachePath(it.rawMediaUri);
+        if (!srcIsCache && !rawIsCache) {
+          updated.add(it);
+          continue;
+        }
+        final matchedUri = pmByName[it.displayName.trim().toLowerCase()];
+        if (matchedUri != null) {
+          if (srcIsCache && !activeOverrides.contains(it.sourcePath)) {
+            StorageService.deleteCameraCaptureCacheFile(it.sourcePath);
+          }
+          if (rawIsCache &&
+              it.rawMediaUri != it.sourcePath &&
+              !activeOverrides.contains(it.rawMediaUri)) {
+            StorageService.deleteCameraCaptureCacheFile(it.rawMediaUri);
+          }
+          updated.add(
+            it.copyWith(
+              sourcePath: matchedUri,
+              rawMediaUri: matchedUri,
+            ),
+          );
+          changed = true;
+        } else {
+          // Original was already deleted from PMCamera: purge residual private cache copy
+          // so checkOriginalExists() accurately returns false.
+          if (srcIsCache && !activeOverrides.contains(it.sourcePath)) {
+            StorageService.deleteCameraCaptureCacheFile(it.sourcePath);
+          }
+          if (rawIsCache &&
+              it.rawMediaUri != it.sourcePath &&
+              !activeOverrides.contains(it.rawMediaUri)) {
+            StorageService.deleteCameraCaptureCacheFile(it.rawMediaUri);
+          }
+          updated.add(it);
+        }
+      }
+
+      if (changed) {
+        await LibraryStore.instance.saveAll(updated);
+        if (mounted) {
+          setState(() => _items = updated);
+        }
+      }
+    }
+
+    await StorageService.instance.cleanupCameraCaptureCache(
+      keepPaths: activeOverrides,
+    );
+  }
+
+  static String? _mediaStoreNumericId(String pathOrUri) {
+    if (!pathOrUri.startsWith('content://')) return null;
+    final m = RegExp(r'/(\d+)(?:[?#].*)?$').firstMatch(pathOrUri);
+    return m?.group(1);
+  }
+
+  Future<void> _scanAndImportPmCameraPhotos() async {
+    if (!Platform.isAndroid || !widget.enableNativeBridge || _pmCameraScanBusy) {
+      return;
+    }
+    _pmCameraScanBusy = true;
+    try {
+      if (!_mediaReadPermPrompted) {
+        _mediaReadPermPrompted = true;
+        await StorageService.instance.ensureMediaReadPermission();
+      }
+      final foundUris = await StorageService.instance.scanPmCameraPhotos();
+      if (!mounted || foundUris.isEmpty) return;
+
+      final existingPaths = <String>{};
+      final existingMediaIds = <String>{};
+      final existingActiveNames = <String>{};
+      for (final it in _items) {
+        existingPaths.add(it.sourcePath);
+        final sid = _mediaStoreNumericId(it.sourcePath);
+        if (sid != null) existingMediaIds.add(sid);
+        if (it.rawMediaUri != null && it.rawMediaUri!.isNotEmpty) {
+          existingPaths.add(it.rawMediaUri!);
+          final rid = _mediaStoreNumericId(it.rawMediaUri!);
+          if (rid != null) existingMediaIds.add(rid);
+        }
+        if (!_missingOriginalIds.contains(it.id)) {
+          final normName = it.displayName.trim().toLowerCase();
+          if (normName.isNotEmpty) {
+            existingActiveNames.add(normName);
+          }
+        }
+      }
+
+      final newUris = <String>[];
+      final seenNewNames = <String>{};
+      for (final u in foundUris) {
+        if (existingPaths.contains(u)) continue;
+        final uid = _mediaStoreNumericId(u);
+        if (uid != null && existingMediaIds.contains(uid)) continue;
+        String? uName;
+        if (u.startsWith('content://')) {
+          uName = await StorageService.instance.getDisplayName(u);
+        } else {
+          uName = u.split(RegExp(r'[/\\]')).last;
+        }
+        final normName = uName?.trim().toLowerCase();
+        if (normName != null && normName.isNotEmpty) {
+          if (existingActiveNames.contains(normName)) continue;
+          if (!seenNewNames.add(normName)) continue;
+        }
+        newUris.add(u);
+      }
+      if (newUris.isEmpty) return;
+
+      List<PhotoLibraryItem> updated;
+      try {
+        updated = await _importPathsWithProgress(
+          newUris,
+          binningPreference: _defaultBinning,
+        );
+      } catch (e) {
+        debugPrint('PMCamera progress import fallback: $e');
+        updated = await LibraryStore.instance.importPaths(
+          newUris,
+          binningPreference: _defaultBinning,
+          generateThumbnails: widget.enableNativeBridge,
+        );
+      }
+      if (!mounted) return;
+      setState(() => _items = updated);
+    } catch (e) {
+      debugPrint('PMCamera auto-import failed: $e');
+    } finally {
+      _pmCameraScanBusy = false;
+    }
+  }
+
+  Future<void> _refreshOriginalAvailability() async {
+    final snapshot = List<PhotoLibraryItem>.from(_items);
+    if (snapshot.isEmpty) {
+      if (_missingOriginalIds.isNotEmpty && mounted) {
+        setState(() => _missingOriginalIds.clear());
+      }
+      return;
+    }
+    final nextMissing = <String>{};
+    await Future.wait(
+      snapshot.map((it) async {
+        final ok = await StorageService.instance.checkOriginalExists(it.sourcePath);
+        if (!ok) {
+          nextMissing.add(it.id);
+        }
+      }),
+    );
+    if (!mounted) return;
+    final changed = nextMissing.length != _missingOriginalIds.length ||
+        !nextMissing.containsAll(_missingOriginalIds);
+    if (changed) {
+      setState(() {
+        _missingOriginalIds
+          ..clear()
+          ..addAll(nextMissing);
+      });
+    }
   }
 
   @override
@@ -92,12 +429,19 @@ class _HomePageState extends State<HomePage> {
     if (widget.windowsLightplateDir != oldWidget.windowsLightplateDir) {
       _windowsLightplateDir = widget.windowsLightplateDir;
     }
+    if (widget.cameraSubpreviewFps != null &&
+        widget.cameraSubpreviewFps!.clamp(5, 15) != _cameraSubpreviewFps) {
+      _cameraSubpreviewFps = widget.cameraSubpreviewFps!.clamp(5, 15);
+    }
+    if (widget.swapCameraPreviews != null && widget.swapCameraPreviews != _swapCameraPreviews) {
+      _swapCameraPreviews = widget.swapCameraPreviews!;
+    }
   }
 
   Future<void> _init() async {
     if (widget.initialItems != null) {
       setState(() {
-        _items = List<PhotoLibraryItem>.from(widget.initialItems!);
+        _items = LibraryStore.sortByRecent(widget.initialItems!);
         _loading = false;
       });
     } else {
@@ -120,12 +464,31 @@ class _HomePageState extends State<HomePage> {
     if (widget.enableNativeBridge) {
       _listenSharedIntents();
     }
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) {
+        unawaited(_syncOriginalsAndPmCamera());
+      }
+    });
   }
 
   Future<void> _listenSharedIntents() async {
-    _shareService.listen((uris) {
-      _handleIncomingSharedUris(uris);
-    });
+    _shareService.listen(
+      (uris) {
+        _handleIncomingSharedUris(uris);
+      },
+      onOpenCameraShortcut: () {
+        if (!mounted || _cameraOpen) return;
+        unawaited(_openCamera());
+      },
+    );
+    final openCamera = await _shareService.consumeInitialOpenCamera();
+    if (openCamera && mounted && !_cameraOpen) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted && !_cameraOpen) {
+          unawaited(_openCamera());
+        }
+      });
+    }
     final initial = await _shareService.fetchInitialSharedUris();
     if (initial.isNotEmpty) {
       await _handleIncomingSharedUris(initial);
@@ -138,29 +501,7 @@ class _HomePageState extends State<HomePage> {
 
     late final List<PhotoLibraryItem> updated;
     if (widget.initialItems != null) {
-      final now = DateTime.now().millisecondsSinceEpoch;
-      final list = List<PhotoLibraryItem>.from(_items);
-      for (var i = 0; i < cleaned.length; i++) {
-        final src = cleaned[i];
-        if (list.any((it) => it.sourcePath == src)) continue;
-        final seg = src.split(RegExp(r'[/\\]')).last;
-        list.insert(
-          0,
-          PhotoLibraryItem(
-            id: 'shared_${now}_$i',
-            sourcePath: src,
-            displayName: seg.isEmpty ? 'photo_$i' : seg,
-            importedAtMs: now + i,
-            document: EditDocument.defaults(
-              pixelBinning: _defaultBinning == DefaultBinningPreference.auto12Mp
-                  ? PixelBinningMode.original
-                  : _defaultBinning.resolveForImageSize(0, 0),
-            ),
-            isRaw: LibraryStore.looksLikeRaw(src),
-          ),
-        );
-      }
-      updated = list;
+      updated = await _importTestItemsWithProgress(cleaned);
     } else {
       var binningPref = _defaultBinning;
       if (widget.enableNativeBridge && widget.defaultBinning == null) {
@@ -170,9 +511,10 @@ class _HomePageState extends State<HomePage> {
           setState(() => _defaultBinning = binningPref);
         }
       }
-      updated = await LibraryStore.instance.importPaths(
+      updated = await _importPathsWithProgress(
         cleaned,
         binningPreference: binningPref,
+        allowDuplicates: true,
       );
     }
 
@@ -180,13 +522,6 @@ class _HomePageState extends State<HomePage> {
     setState(() => _items = updated);
 
     if (cleaned.length > 1) {
-      if (widget.enableNativeBridge) {
-        _enqueueThumbnails(
-          cleaned
-              .map((u) => updated.where((it) => it.sourcePath == u).firstOrNull)
-              .whereType<PhotoLibraryItem>(),
-        );
-      }
       Navigator.of(context).popUntil((route) => route.isFirst);
       final l10n = AppLocalizations.of(context);
       if (l10n != null) {
@@ -201,9 +536,8 @@ class _HomePageState extends State<HomePage> {
       (it) => it.sourcePath == cleaned.first,
       orElse: () => updated.first,
     );
-    if (widget.enableNativeBridge) {
-      _enqueueThumbnails([first]);
-    }
+    // Cancel any active EditorPage (or sub-route) before opening the newly shared photo
+    Navigator.of(context).popUntil((route) => route.isFirst);
     await _openPhoto(first);
   }
 
@@ -217,6 +551,9 @@ class _HomePageState extends State<HomePage> {
     'tiff',
     'bmp',
     'webp',
+    'heic',
+    'heif',
+    'hif',
     'arw',
     'dng',
     'cr2',
@@ -266,34 +603,184 @@ class _HomePageState extends State<HomePage> {
     }
 
     if (paths.isEmpty) return;
-    final updated = await LibraryStore.instance.importPaths(
+    final updated = await _importPathsWithProgress(
       paths,
       binningPreference: _defaultBinning,
+      allowDuplicates: true,
     );
     if (!mounted) return;
     setState(() => _items = updated);
-    if (widget.enableNativeBridge) {
-      _enqueueThumbnails(
-        paths
-            .map((p) => updated.where((e) => e.sourcePath == p).firstOrNull)
-            .whereType<PhotoLibraryItem>(),
+  }
+
+  Future<List<PhotoLibraryItem>> _importTestItemsWithProgress(List<String> cleaned) async {
+    final now = DateTime.now().millisecondsSinceEpoch;
+    final list = List<PhotoLibraryItem>.from(_items);
+    final pending = List<String>.from(cleaned);
+    if (pending.length <= 1 || !mounted) {
+      for (var i = 0; i < pending.length; i++) {
+        final src = pending[i];
+        final seg = src.split(RegExp(r'[/\\]')).last;
+        list.insert(
+          0,
+          PhotoLibraryItem(
+            id: 'shared_${now}_$i',
+            sourcePath: src,
+            displayName: seg.isEmpty ? 'photo_$i' : seg,
+            importedAtMs: now + i,
+            document: EditDocument.defaults(
+              pixelBinning: _defaultBinning == DefaultBinningPreference.auto12Mp
+                  ? PixelBinningMode.original
+                  : _defaultBinning.resolveForImageSize(0, 0),
+            ),
+            isRaw: LibraryStore.looksLikeRaw(src),
+          ),
+        );
+      }
+      return list;
+    }
+
+    final nav = Navigator.of(context, rootNavigator: true);
+    final progress = ValueNotifier<({int done, int total, String name})>(
+      (done: 0, total: pending.length, name: ''),
+    );
+    final route = DialogRoute<void>(
+      context: context,
+      barrierDismissible: false,
+      builder: (ctx) => _buildImportProgressDialog(ctx, progress),
+    );
+    final dialogFuture = nav.push(route);
+    try {
+      for (var i = 0; i < pending.length; i++) {
+        final src = pending[i];
+        final seg = src.split(RegExp(r'[/\\]')).last;
+        final name = seg.isEmpty ? 'photo_$i' : seg;
+        progress.value = (done: i, total: pending.length, name: name);
+        await Future<void>.delayed(const Duration(milliseconds: 12));
+        list.insert(
+          0,
+          PhotoLibraryItem(
+            id: 'shared_${now}_$i',
+            sourcePath: src,
+            displayName: name,
+            importedAtMs: now + i,
+            document: EditDocument.defaults(
+              pixelBinning: _defaultBinning == DefaultBinningPreference.auto12Mp
+                  ? PixelBinningMode.original
+                  : _defaultBinning.resolveForImageSize(0, 0),
+            ),
+            isRaw: LibraryStore.looksLikeRaw(src),
+          ),
+        );
+        progress.value = (done: i + 1, total: pending.length, name: name);
+      }
+    } finally {
+      if (route.navigator != null) {
+        nav.removeRoute(route);
+      }
+      await dialogFuture;
+      progress.dispose();
+    }
+    return list;
+  }
+
+  Future<List<PhotoLibraryItem>> _importPathsWithProgress(
+    List<String> paths, {
+    required DefaultBinningPreference binningPreference,
+    bool allowDuplicates = false,
+  }) async {
+    final genThumbs = widget.enableNativeBridge;
+    if (paths.isEmpty || !mounted || (!genThumbs && paths.length <= 1)) {
+      return LibraryStore.instance.importPaths(
+        paths,
+        binningPreference: binningPreference,
+        generateThumbnails: genThumbs,
+        allowDuplicates: allowDuplicates,
       );
     }
+
+    final nav = Navigator.of(context, rootNavigator: true);
+    final progress = ValueNotifier<({int done, int total, String name})>(
+      (done: 0, total: paths.length, name: ''),
+    );
+    final route = DialogRoute<void>(
+      context: context,
+      barrierDismissible: false,
+      builder: (ctx) => _buildImportProgressDialog(ctx, progress),
+    );
+    final dialogFuture = nav.push(route);
+
+    try {
+      return await LibraryStore.instance.importPaths(
+        paths,
+        binningPreference: binningPreference,
+        generateThumbnails: genThumbs,
+        allowDuplicates: allowDuplicates,
+        onProgress: (done, total, currentName) {
+          progress.value = (done: done, total: total, name: currentName);
+        },
+      );
+    } finally {
+      if (route.navigator != null) {
+        nav.removeRoute(route);
+      }
+      await dialogFuture;
+      progress.dispose();
+    }
+  }
+
+  Widget _buildImportProgressDialog(
+    BuildContext ctx,
+    ValueNotifier<({int done, int total, String name})> progress,
+  ) {
+    final l10n = AppLocalizations.of(ctx)!;
+    final theme = Theme.of(ctx);
+    return AlertDialog(
+      key: const ValueKey<String>('home_import_progress_dialog'),
+      title: Text(l10n.importingTitle),
+      content: SizedBox(
+        width: 340,
+        child: ValueListenableBuilder<({int done, int total, String name})>(
+          valueListenable: progress,
+          builder: (_, p, _) {
+            final ratio = p.total > 0 ? (p.done / p.total).clamp(0.0, 1.0) : null;
+            return Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                LinearProgressIndicator(value: ratio),
+                const SizedBox(height: 10),
+                Text(
+                  l10n.importingProgress(p.done, p.total),
+                  style: theme.textTheme.bodyMedium,
+                ),
+                if (p.name.isNotEmpty) ...[
+                  const SizedBox(height: 4),
+                  Text(
+                    p.name,
+                    style: theme.textTheme.bodySmall,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                  ),
+                ],
+              ],
+            );
+          },
+        ),
+      ),
+    );
   }
 
   Future<void> _importReference() async {
     final path = await StorageService.instance.ensureEmbeddedReferencePath();
-    final updated = await LibraryStore.instance.importPaths(
+    final updated = await _importPathsWithProgress(
       [path],
       binningPreference: _defaultBinning,
+      allowDuplicates: true,
     );
     if (!mounted) return;
     setState(() => _items = updated);
     final item = updated.where((e) => e.sourcePath == path).firstOrNull;
     if (item != null) {
-      if (widget.enableNativeBridge) {
-        _enqueueThumbnails([item]);
-      }
       await _openPhoto(item);
     }
   }
@@ -337,9 +824,18 @@ class _HomePageState extends State<HomePage> {
 
   Future<void> _openPhoto(PhotoLibraryItem item) async {
     final l10n = AppLocalizations.of(context)!;
+    await ExportQueueService.instance.waitForItemPrepared(item.id);
+    if (!mounted) return;
+    final latestIdx = _items.indexWhere((e) => e.id == item.id);
+    if (latestIdx >= 0) {
+      item = _items[latestIdx];
+    }
     final exists = await StorageService.instance.checkOriginalExists(item.sourcePath);
     if (!mounted) return;
     if (!exists) {
+      if (!_missingOriginalIds.contains(item.id)) {
+        setState(() => _missingOriginalIds.add(item.id));
+      }
       await showDialog<void>(
         context: context,
         builder: (ctx) => AlertDialog(
@@ -360,6 +856,7 @@ class _HomePageState extends State<HomePage> {
     await Navigator.of(context).push(
       MaterialPageRoute<void>(
         builder: (_) => EditorPage(
+          photoId: item.id,
           photoPath: item.sourcePath,
           photoTitle: item.displayName,
           initialDocument: item.document,
@@ -371,12 +868,18 @@ class _HomePageState extends State<HomePage> {
             savedAnyChange = true;
             final idx = _items.indexWhere((e) => e.id == item.id);
             if (idx >= 0) {
-              _items[idx] = _items[idx].copyWith(document: doc);
+              final nowMs = DateTime.now().millisecondsSinceEpoch;
+              final updatedItem = _items[idx].copyWith(
+                document: doc,
+                lastEditedAtMs: nowMs,
+              );
+              _items[idx] = updatedItem;
+              _items = LibraryStore.sortByRecent(_items);
               if (widget.initialItems == null) {
                 LibraryStore.instance.saveAll(_items);
               }
               if (widget.enableNativeBridge) {
-                _enqueueThumbnails([_items[idx]]);
+                _enqueueThumbnails([updatedItem]);
               }
             }
           },
@@ -388,9 +891,13 @@ class _HomePageState extends State<HomePage> {
     if (savedAnyChange) {
       setState(() {});
     }
+    await _syncOriginalsAndPmCamera();
   }
 
   void _exitSelectionMode() {
+    _slideAutoScrollTimer?.cancel();
+    _slideAnchorIdx = null;
+    _slideBaseSelectedIds = null;
     setState(() {
       _selectionMode = false;
       _selectedIds.clear();
@@ -398,20 +905,35 @@ class _HomePageState extends State<HomePage> {
     });
   }
 
+  void _selectAll() {
+    final copiedId = _clipboard?.sourceItemId;
+    _selectedIds.clear();
+    for (final it in _items) {
+      if (it.id != copiedId) {
+        _selectedIds.add(it.id);
+      }
+    }
+    if (!_selectionMode) {
+      setState(() {
+        _selectionMode = true;
+      });
+    }
+    _selectionVersion.value++;
+  }
+
   void _invertSelection() {
     final copiedId = _clipboard?.sourceItemId;
-    setState(() {
-      final allEligible = _items.map((e) => e.id).where((id) => id != copiedId);
-      final next = <String>{};
-      for (final id in allEligible) {
-        if (!_selectedIds.contains(id)) {
-          next.add(id);
-        }
+    final allEligible = _items.map((e) => e.id).where((id) => id != copiedId);
+    final next = <String>{};
+    for (final id in allEligible) {
+      if (!_selectedIds.contains(id)) {
+        next.add(id);
       }
-      _selectedIds
-        ..clear()
-        ..addAll(next);
-    });
+    }
+    _selectedIds
+      ..clear()
+      ..addAll(next);
+    _selectionVersion.value++;
   }
 
   void _copySelected() {
@@ -436,6 +958,7 @@ class _HomePageState extends State<HomePage> {
     );
     if (sections == null || !mounted) return;
 
+    final nowMs = DateTime.now().millisecondsSinceEpoch;
     final updated = <PhotoLibraryItem>[];
     final changed = <PhotoLibraryItem>[];
     for (final it in _items) {
@@ -445,14 +968,27 @@ class _HomePageState extends State<HomePage> {
           dst: it.document,
           sections: sections,
         );
-        final nextItem = it.copyWith(document: nextDoc);
+        final nextItem = it.copyWith(
+          document: nextDoc,
+          lastEditedAtMs: nowMs + changed.length,
+        );
         updated.add(nextItem);
         changed.add(nextItem);
       } else {
         updated.add(it);
       }
     }
-    setState(() => _items = updated);
+    final sorted = LibraryStore.sortByRecent(updated);
+    _slideAutoScrollTimer?.cancel();
+    _slideAnchorIdx = null;
+    _slideBaseSelectedIds = null;
+    setState(() {
+      _items = sorted;
+      _selectionMode = false;
+      _selectedIds.clear();
+      _clipboard = null;
+      _selectionVersion.value++;
+    });
     if (widget.initialItems == null) {
       await LibraryStore.instance.saveAll(_items);
     }
@@ -478,13 +1014,18 @@ class _HomePageState extends State<HomePage> {
               ? Center(child: Text(l10n.noPresets))
               : ListView.separated(
                   itemCount: presets.length,
-                  separatorBuilder: (_, _) => const Divider(height: 1),
+                  separatorBuilder: (_, _) => const SizedBox(height: 6),
                   itemBuilder: (_, i) {
                     final p = presets[i];
-                    return ListTile(
-                      title: Text(PresetStore.displayName(p, l10n)),
-                      subtitle: Text('${p.layers.length} layers'),
-                      onTap: () => Navigator.of(ctx).pop(p),
+                    return LayoutBuilder(
+                      builder: (ctx, c) => LightplatePreviewCard(
+                        key: ValueKey<String>('home_apply_lp_card_${p.id}'),
+                        preset: p,
+                        selected: false,
+                        width: c.maxWidth,
+                        height: 58,
+                        onTap: () => Navigator.of(ctx).pop(p),
+                      ),
                     );
                   },
                 ),
@@ -499,15 +1040,33 @@ class _HomePageState extends State<HomePage> {
     );
     if (chosen == null || !mounted) return;
 
+    final nowMs = DateTime.now().millisecondsSinceEpoch;
     final updated = <PhotoLibraryItem>[];
     final changed = <PhotoLibraryItem>[];
+    final isStylePreset =
+        chosen.presetKind == FilmPresetKind.style && chosen.spectralInitConfig != null;
+    final appliedLayers = isStylePreset
+        ? synthesizeLayersFromConfig(chosen.spectralInitConfig!, collapsed: true)
+        : chosen.layers.map((l) => l.copyWith(collapsed: true)).toList();
     for (final it in _items) {
       if (_selectedIds.contains(it.id)) {
         final nextItem = it.copyWith(
           document: it.document.copyWith(
-            layers: chosen.layers.map((l) => l.copyWith(collapsed: true)).toList(),
-            imagingInitialized: true,
+            input: chosen.inputLumaCurve != null
+                ? it.document.input.copyWith(
+                    lumaCurve: Curve1D(points: List<CurvePoint>.from(chosen.inputLumaCurve!.points)),
+                  )
+                : it.document.input,
+            print: chosen.dynamicRangeStops != null
+                ? it.document.print.copyWith(
+                    dynamicRangeStops: chosen.dynamicRangeStops,
+                  )
+                : it.document.print,
+            layers: appliedLayers,
+            imagingInitialized: !isStylePreset,
+            spectralInit: isStylePreset ? chosen.spectralInitConfig : it.document.spectralInit,
           ),
+          lastEditedAtMs: nowMs + changed.length,
         );
         updated.add(nextItem);
         changed.add(nextItem);
@@ -515,7 +1074,17 @@ class _HomePageState extends State<HomePage> {
         updated.add(it);
       }
     }
-    setState(() => _items = updated);
+    final sorted = LibraryStore.sortByRecent(updated);
+    _slideAutoScrollTimer?.cancel();
+    _slideAnchorIdx = null;
+    _slideBaseSelectedIds = null;
+    setState(() {
+      _items = sorted;
+      _selectionMode = false;
+      _selectedIds.clear();
+      _clipboard = null;
+      _selectionVersion.value++;
+    });
     if (widget.initialItems == null) {
       await LibraryStore.instance.saveAll(_items);
     }
@@ -526,7 +1095,10 @@ class _HomePageState extends State<HomePage> {
 
   Future<void> _exportSelected() async {
     if (_selectedIds.isEmpty) return;
-    final targets = _items.where((e) => _selectedIds.contains(e.id)).toList();
+    final targets = _items
+        .where((e) => _selectedIds.contains(e.id) && !_missingOriginalIds.contains(e.id))
+        .toList();
+    if (targets.isEmpty) return;
     final exported = await showDialog<bool>(
       context: context,
       builder: (_) => ExportDialog(
@@ -542,6 +1114,26 @@ class _HomePageState extends State<HomePage> {
   Future<void> _deleteSelected() async {
     if (_selectedIds.isEmpty) return;
     if (widget.initialItems != null) {
+      final survivingKeys = <String>{};
+      for (final e in _items) {
+        if (_selectedIds.contains(e.id)) continue;
+        survivingKeys.addAll(LibraryStore.canonicalOriginalKeys(e));
+      }
+      final toDelete = _items.where((e) => _selectedIds.contains(e.id)).toList();
+      final deletedKeys = <String>{};
+      for (final it in toDelete) {
+        if (it.capturedByCamera) {
+          final itemKeys = LibraryStore.canonicalOriginalKeys(it);
+          final target = it.rawMediaUri ?? it.sourcePath;
+          if (target.isNotEmpty &&
+              !itemKeys.any(survivingKeys.contains) &&
+              !itemKeys.any(deletedKeys.contains)) {
+            deletedKeys.addAll(itemKeys);
+            await StorageService.instance.deleteAndroidMediaUri(target);
+          }
+        }
+      }
+      if (!mounted) return;
       setState(() {
         _items.removeWhere((e) => _selectedIds.contains(e.id));
         _selectedIds.clear();
@@ -550,14 +1142,97 @@ class _HomePageState extends State<HomePage> {
       });
       return;
     }
-    final next = await LibraryStore.instance.deleteEditRecords(_selectedIds);
+    final requestedIds = Set<String>.from(_selectedIds);
+    final next = await LibraryStore.instance.deleteEditRecords(requestedIds);
     if (!mounted) return;
+    final remainingIds = next.map((e) => e.id).toSet();
+    final keptCount = requestedIds.where(remainingIds.contains).length;
     setState(() {
       _items = next;
       _selectedIds.clear();
       _selectionMode = false;
       _clipboard = null;
     });
+    if (keptCount > 0) {
+      final isZh = Localizations.localeOf(context).languageCode.toLowerCase().startsWith('zh');
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(
+            isZh
+                ? '有 $keptCount 张 PMCamera 照片未获系统删除授权，已保留在图库中'
+                : '$keptCount PMCamera photo(s) were kept because system delete permission was denied',
+          ),
+        ),
+      );
+    }
+  }
+
+  Future<void> _openCamera() async {
+    if (_cameraOpen) return;
+    _cameraOpen = true;
+    unawaited(SystemChrome.setPreferredOrientations(const [DeviceOrientation.portraitUp]));
+    if (!mounted) {
+      _cameraOpen = false;
+      return;
+    }
+    final latest = _items.isNotEmpty ? _items.first : null;
+    try {
+      await Navigator.of(context).push<void>(
+      PageRouteBuilder<void>(
+        transitionDuration: const Duration(milliseconds: 280),
+        reverseTransitionDuration: const Duration(milliseconds: 240),
+        pageBuilder: (ctx, anim, secAnim) => CameraPage(
+          latestItem: latest,
+          enableNativeCamera: widget.enableNativeCamera,
+          subpreviewFps: _cameraSubpreviewFps,
+          swapPreviews: _swapCameraPreviews,
+          onSubpreviewFpsChanged: (fps) {
+            final clamped = fps.clamp(5, 15);
+            if (mounted) setState(() => _cameraSubpreviewFps = clamped);
+            widget.onCameraSubpreviewFpsChanged?.call(clamped);
+          },
+          onSwapPreviewsChanged: (swap) {
+            if (mounted) setState(() => _swapCameraPreviews = swap);
+            widget.onSwapCameraPreviewsChanged?.call(swap);
+          },
+          onPhotoCaptured: (captured) {
+            if (!mounted) return;
+            setState(() {
+              final idx = _items.indexWhere((e) => e.id == captured.id);
+              if (idx >= 0) {
+                _items[idx] = captured;
+              } else {
+                _items = LibraryStore.sortByRecent([captured, ..._items]);
+              }
+            });
+          },
+        ),
+        transitionsBuilder: (ctx, anim, secAnim, child) {
+          final curved = CurvedAnimation(
+            parent: anim,
+            curve: Curves.easeOutCubic,
+            reverseCurve: Curves.easeInCubic,
+          );
+          return SlideTransition(
+            position: Tween<Offset>(
+              begin: const Offset(0.0, 1.0),
+              end: Offset.zero,
+            ).animate(curved),
+            child: child,
+          );
+        },
+      ),
+    );
+    } finally {
+      _cameraOpen = false;
+    }
+    await SystemChrome.setPreferredOrientations(const []);
+    if (!mounted) return;
+    if (widget.enableNativeCamera && Platform.isAndroid) {
+      await Future<void>.delayed(const Duration(milliseconds: 350));
+      if (!mounted) return;
+    }
+    await _syncOriginalsAndPmCamera();
   }
 
   void _openSettingsDialog() {
@@ -579,15 +1254,13 @@ class _HomePageState extends State<HomePage> {
                 Text(l10n.themeModeLabel),
                 const SizedBox(height: 8),
                 SegmentedButton<ThemeMode>(
+                  key: const ValueKey<String>('settings_theme_mode_segmented'),
                   segments: [
+                    ButtonSegment(value: ThemeMode.system, label: Text(l10n.themeSystem)),
                     ButtonSegment(value: ThemeMode.light, label: Text(l10n.themeLight)),
                     ButtonSegment(value: ThemeMode.dark, label: Text(l10n.themeDark)),
                   ],
-                  selected: {
-                    Theme.of(context).brightness == Brightness.dark
-                        ? ThemeMode.dark
-                        : ThemeMode.light,
-                  },
+                  selected: {widget.themeMode},
                   onSelectionChanged: (sel) {
                     widget.onThemeChanged(sel.first);
                     Navigator.of(ctx).pop();
@@ -652,6 +1325,7 @@ class _HomePageState extends State<HomePage> {
                 const SizedBox(height: 8),
                 DropdownButtonFormField<DefaultBinningPreference>(
                   key: const ValueKey<String>('settings_default_binning_dropdown'),
+                  isExpanded: true,
                   initialValue: _defaultBinning,
                   items: [
                     DropdownMenuItem(
@@ -699,7 +1373,7 @@ class _HomePageState extends State<HomePage> {
                         Text(l10n.windowsLightplateDirLabel),
                         const SizedBox(height: 6),
                         FutureBuilder<String>(
-                          future: StorageService.instance.resolveWindowsLightplateDir(
+                          future: StorageService.instance.resolveWindowsExportDir(
                             _windowsLightplateDir,
                           ),
                           builder: (_, snap) {
@@ -722,6 +1396,12 @@ class _HomePageState extends State<HomePage> {
                                 if (picked == null || picked.trim().isEmpty) return;
                                 setState(() => _windowsLightplateDir = picked);
                                 widget.onWindowsLightplateDirChanged?.call(picked);
+                                final savedExp = await ExportService.instance.loadSavedSettings();
+                                await ExportService.instance.saveSettings(
+                                  (savedExp ?? const ExportSettings()).copyWith(
+                                    windowsOutputDir: picked,
+                                  ),
+                                );
                                 if (sbCtx.mounted) setSbState(() {});
                               },
                               child: Text(l10n.exportChangeFolder),
@@ -730,9 +1410,17 @@ class _HomePageState extends State<HomePage> {
                               const SizedBox(width: 8),
                               TextButton(
                                 key: const ValueKey<String>('settings_reset_lightplate_dir_btn'),
-                                onPressed: () {
+                                onPressed: () async {
                                   setState(() => _windowsLightplateDir = null);
                                   widget.onWindowsLightplateDirChanged?.call(null);
+                                  final defDir = await StorageService.instance
+                                      .resolveWindowsExportDir(null);
+                                  final savedExp = await ExportService.instance.loadSavedSettings();
+                                  await ExportService.instance.saveSettings(
+                                    (savedExp ?? const ExportSettings()).copyWith(
+                                      windowsOutputDir: defDir,
+                                    ),
+                                  );
                                   if (sbCtx.mounted) setSbState(() {});
                                 },
                                 child: Text(l10n.windowsLightplateDirReset),
@@ -745,8 +1433,54 @@ class _HomePageState extends State<HomePage> {
                   ),
                 ],
                 const SizedBox(height: 16),
-                Text(l10n.engineVersionLabel, style: Theme.of(ctx).textTheme.bodySmall),
-                Text(version, style: Theme.of(ctx).textTheme.bodyMedium),
+                ListenableBuilder(
+                  listenable: _updateService,
+                  builder: (vCtx, _) {
+                    final status = _updateService.status;
+                    final statusLabel = switch (status) {
+                      UpdateCheckStatus.upToDate => l10n.versionStatusUpToDate,
+                      UpdateCheckStatus.updateAvailable => l10n.versionStatusUpdateAvailable,
+                      UpdateCheckStatus.connectionFailed => l10n.versionStatusConnectionFailed,
+                      UpdateCheckStatus.idle => null,
+                    };
+                    final statusColor = switch (status) {
+                      UpdateCheckStatus.updateAvailable => const Color(0xFF00E676),
+                      UpdateCheckStatus.connectionFailed => Theme.of(vCtx).colorScheme.error,
+                      _ => Theme.of(vCtx).textTheme.bodySmall?.color,
+                    };
+                    return Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(l10n.engineVersionLabel, style: Theme.of(vCtx).textTheme.bodySmall),
+                        const SizedBox(height: 4),
+                        Row(
+                          children: [
+                            Expanded(
+                              child: Text(version, style: Theme.of(vCtx).textTheme.bodyMedium),
+                            ),
+                            OutlinedButton(
+                              key: const ValueKey<String>('settings_version_select_btn'),
+                              style: OutlinedButton.styleFrom(
+                                visualDensity: VisualDensity.compact,
+                                padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+                              ),
+                              onPressed: () => _openVersionSelectorDialog(vCtx, version),
+                              child: Text(l10n.versionSelectBtn),
+                            ),
+                          ],
+                        ),
+                        if (statusLabel != null) ...[
+                          const SizedBox(height: 2),
+                          Text(
+                            statusLabel,
+                            key: const ValueKey<String>('settings_version_status_text'),
+                            style: Theme.of(vCtx).textTheme.bodySmall?.copyWith(color: statusColor),
+                          ),
+                        ],
+                      ],
+                    );
+                  },
+                ),
                 const SizedBox(height: 8),
                 Text(l10n.gpuBackendLabel, style: Theme.of(ctx).textTheme.bodySmall),
                 Text(gpu, style: Theme.of(ctx).textTheme.bodyMedium),
@@ -764,46 +1498,382 @@ class _HomePageState extends State<HomePage> {
     );
   }
 
+  void _openVersionSelectorDialog(BuildContext parentCtx, String currentVersion) {
+    final l10n = AppLocalizations.of(parentCtx)!;
+    if (_updateService.status == UpdateCheckStatus.idle ||
+        _updateService.status == UpdateCheckStatus.connectionFailed) {
+      unawaited(_checkForAppUpdate(force: true));
+    }
+    showDialog<void>(
+      context: parentCtx,
+      builder: (dlgCtx) => AlertDialog(
+        title: Text(l10n.versionSelectTitle),
+        content: SizedBox(
+          width: 340,
+          child: ListenableBuilder(
+            listenable: _updateService,
+            builder: (listCtx, _) {
+              final releases = _updateService.releases;
+              final downloadingVer = _updateService.downloadingVersion;
+              final progress = _updateService.downloadProgress;
+              final normCur = AppUpdateService.normalizeVersion(currentVersion) ??
+                  _updateService.currentVersion;
+
+              if (_updateService.isChecking && releases.isEmpty) {
+                return const SizedBox(
+                  height: 100,
+                  child: Center(child: CircularProgressIndicator()),
+                );
+              }
+              if (releases.isEmpty) {
+                return Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Text(
+                      _updateService.status == UpdateCheckStatus.connectionFailed
+                          ? l10n.versionStatusConnectionFailed
+                          : l10n.versionEmptyList,
+                      style: Theme.of(listCtx).textTheme.bodyMedium,
+                    ),
+                    const SizedBox(height: 12),
+                    OutlinedButton(
+                      key: const ValueKey<String>('version_selector_retry_btn'),
+                      onPressed: _updateService.isChecking
+                          ? null
+                          : () => unawaited(_checkForAppUpdate(force: true)),
+                      child: Text(l10n.versionRetryBtn),
+                    ),
+                  ],
+                );
+              }
+
+              return ConstrainedBox(
+                constraints: const BoxConstraints(maxHeight: 340),
+                child: ListView.separated(
+                  shrinkWrap: true,
+                  itemCount: releases.length,
+                  separatorBuilder: (_, _) => const Divider(height: 1),
+                  itemBuilder: (itemCtx, idx) {
+                    final rel = releases[idx];
+                    final isNewer = AppUpdateService.compareSemver(rel.version, normCur) > 0;
+                    final isCurrent = AppUpdateService.compareSemver(rel.version, normCur) == 0;
+                    final isThisDownloading = downloadingVer == rel.version;
+                    final pct = (progress.clamp(0.0, 1.0) * 100).round();
+
+                    return InkWell(
+                      key: ValueKey<String>('version_item_${rel.version}'),
+                      borderRadius: BorderRadius.circular(8),
+                      onTap: () => _openVersionDetailDialog(
+                        dlgCtx,
+                        rel,
+                        isCurrent: isCurrent,
+                      ),
+                      child: Padding(
+                        padding: const EdgeInsets.symmetric(vertical: 10, horizontal: 4),
+                        child: Row(
+                          children: [
+                            SizedBox(
+                              width: 22,
+                              child: Center(
+                                child: isNewer
+                                    ? GlowDotAsset.green(
+                                        key: ValueKey<String>('version_newer_dot_${rel.version}'),
+                                        coreSize: 7.0,
+                                        glowSize: 18.0,
+                                      )
+                                    : const SizedBox.shrink(),
+                              ),
+                            ),
+                            const SizedBox(width: 4),
+                            Expanded(
+                              child: Row(
+                                children: [
+                                  Text(
+                                    rel.version,
+                                    style: Theme.of(itemCtx).textTheme.bodyMedium?.copyWith(
+                                          fontWeight: FontWeight.w600,
+                                        ),
+                                  ),
+                                  if (isCurrent) ...[
+                                    const SizedBox(width: 6),
+                                    Text(
+                                      '(${l10n.versionCurrentTag})',
+                                      style: Theme.of(itemCtx).textTheme.bodySmall,
+                                    ),
+                                  ],
+                                ],
+                              ),
+                            ),
+                            if (isThisDownloading) ...[
+                              Text(
+                                '$pct%',
+                                style: Theme.of(itemCtx).textTheme.bodySmall?.copyWith(
+                                      fontWeight: FontWeight.w700,
+                                      color: Theme.of(itemCtx).colorScheme.primary,
+                                      fontFeatures: const [FontFeature.tabularFigures()],
+                                    ),
+                              ),
+                              const SizedBox(width: 4),
+                            ],
+                            Icon(
+                              Icons.chevron_right_rounded,
+                              size: 18,
+                              color: Theme.of(itemCtx).textTheme.bodySmall?.color,
+                            ),
+                          ],
+                        ),
+                      ),
+                    );
+                  },
+                ),
+              );
+            },
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(dlgCtx).pop(),
+            child: Text(l10n.okBtn),
+          ),
+        ],
+      ),
+    );
+  }
+
+  void _openVersionDetailDialog(
+    BuildContext parentCtx,
+    ReleaseVersionInfo rel, {
+    required bool isCurrent,
+  }) {
+    final l10n = AppLocalizations.of(parentCtx)!;
+    final showSubtitle = rel.title.isNotEmpty &&
+        rel.title != rel.version &&
+        rel.title != rel.tagName &&
+        rel.title != 'v${rel.version}';
+    final notesText = rel.releaseNotes.isNotEmpty
+        ? rel.releaseNotes
+        : l10n.versionReleaseNotesEmpty;
+
+    showDialog<void>(
+      context: parentCtx,
+      builder: (detailCtx) {
+        final theme = Theme.of(detailCtx);
+        return AlertDialog(
+          key: ValueKey<String>('version_detail_dialog_${rel.version}'),
+          title: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Row(
+                children: [
+                  Text(
+                    rel.version,
+                    style: theme.textTheme.titleMedium?.copyWith(
+                      fontWeight: FontWeight.w700,
+                    ),
+                  ),
+                  if (isCurrent) ...[
+                    const SizedBox(width: 8),
+                    Text(
+                      '(${l10n.versionCurrentTag})',
+                      style: theme.textTheme.bodySmall,
+                    ),
+                  ],
+                ],
+              ),
+              if (showSubtitle) ...[
+                const SizedBox(height: 4),
+                Text(
+                  rel.title,
+                  style: theme.textTheme.bodySmall,
+                ),
+              ],
+            ],
+          ),
+          content: SizedBox(
+            width: 340,
+            child: ConstrainedBox(
+              constraints: const BoxConstraints(maxHeight: 280),
+              child: SingleChildScrollView(
+                child: Text(
+                  notesText,
+                  key: ValueKey<String>('version_detail_notes_${rel.version}'),
+                  style: theme.textTheme.bodyMedium?.copyWith(height: 1.45),
+                ),
+              ),
+            ),
+          ),
+          actions: [
+            ListenableBuilder(
+              listenable: _updateService,
+              builder: (btnCtx, _) {
+                final downloadingVer = _updateService.downloadingVersion;
+                final isThisDownloading = downloadingVer == rel.version;
+                final canStart = downloadingVer == null;
+                final progress = _updateService.downloadProgress;
+                return Row(
+                  mainAxisAlignment: MainAxisAlignment.end,
+                  children: [
+                    _VersionDownloadButton(
+                      key: ValueKey<String>('version_download_btn_${rel.version}'),
+                      label: l10n.versionDownloadBtn,
+                      downloading: isThisDownloading,
+                      progress: isThisDownloading ? progress : 0.0,
+                      enabled: canStart,
+                      onPressed: () async {
+                        final ok = await _updateService.downloadAndInstall(rel);
+                        if (!ok && mounted) {
+                          ScaffoldMessenger.of(context).showSnackBar(
+                            SnackBar(content: Text(l10n.versionDownloadFailed)),
+                          );
+                        }
+                      },
+                    ),
+                    const SizedBox(width: 10),
+                    Tooltip(
+                      message: l10n.versionCancelTooltip,
+                      child: ClipRRect(
+                        borderRadius: BorderRadius.circular(8),
+                        child: Material(
+                          color: Colors.transparent,
+                          child: InkWell(
+                            key: const ValueKey<String>('version_detail_cancel_btn'),
+                            onTap: () => Navigator.of(detailCtx).pop(),
+                            child: Container(
+                              width: 32,
+                              height: 32,
+                              decoration: BoxDecoration(
+                                borderRadius: BorderRadius.circular(8),
+                                border: Border.all(
+                                  color: theme.dividerColor.withValues(alpha: 0.9),
+                                  width: 1.0,
+                                ),
+                              ),
+                              child: Icon(
+                                Icons.close_rounded,
+                                size: 17,
+                                color: theme.colorScheme.onSurface,
+                              ),
+                            ),
+                          ),
+                        ),
+                      ),
+                    ),
+                  ],
+                );
+              },
+            ),
+          ],
+        );
+      },
+    );
+  }
+
   Widget _buildTopIconBtn({
     required Key key,
     required IconData icon,
     required String tooltip,
     required VoidCallback? onPressed,
-    bool filled = false,
+    double size = 34,
+    double iconSize = 18,
+    bool showCenterGreenDot = false,
   }) {
     final theme = Theme.of(context);
-    if (filled) {
-      return Tooltip(
-        message: tooltip,
-        child: FilledButton(
-          key: key,
-          onPressed: onPressed,
-          style: FilledButton.styleFrom(
-            minimumSize: const Size(36, 34),
-            padding: const EdgeInsets.symmetric(horizontal: 10),
-            shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(8)),
-          ),
-          child: Icon(icon, size: 18),
-        ),
-      );
-    }
+    final enabled = onPressed != null;
+    final borderColor = enabled
+        ? theme.dividerColor.withValues(alpha: 0.85)
+        : theme.disabledColor.withValues(alpha: 0.28);
+    final fgColor = enabled ? theme.iconTheme.color : theme.disabledColor;
     return Tooltip(
       message: tooltip,
-      child: OutlinedButton(
-        key: key,
-        onPressed: onPressed,
-        style: OutlinedButton.styleFrom(
-          minimumSize: const Size(36, 34),
-          padding: const EdgeInsets.symmetric(horizontal: 10),
-          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(8)),
-        ),
-        child: Icon(
-          icon,
-          size: 18,
-          color: onPressed == null ? theme.disabledColor : null,
+      child: Material(
+        color: Colors.transparent,
+        child: InkWell(
+          key: key,
+          onTap: onPressed,
+          borderRadius: BorderRadius.circular(8),
+          child: Container(
+            width: size,
+            height: size,
+            alignment: Alignment.center,
+            decoration: BoxDecoration(
+              color: Colors.transparent,
+              borderRadius: BorderRadius.circular(8),
+              border: Border.all(color: borderColor, width: 1.0),
+            ),
+            child: showCenterGreenDot
+                ? Stack(
+                    alignment: Alignment.center,
+                    children: [
+                      Icon(icon, size: iconSize, color: fgColor),
+                      const GlowDotAsset.green(
+                        key: ValueKey<String>('home_settings_update_dot'),
+                        coreSize: 4.5,
+                        glowSize: 13.0,
+                      ),
+                    ],
+                  )
+                : Icon(icon, size: iconSize, color: fgColor),
+          ),
         ),
       ),
     );
+  }
+
+  Widget _buildTopTextBtn({
+    required Key key,
+    IconData? icon,
+    required String label,
+    String? tooltip,
+    required VoidCallback? onPressed,
+  }) {
+    final theme = Theme.of(context);
+    final enabled = onPressed != null;
+    final borderColor = enabled
+        ? theme.dividerColor.withValues(alpha: 0.85)
+        : theme.disabledColor.withValues(alpha: 0.28);
+    final fgColor = enabled
+        ? (theme.iconTheme.color ?? theme.colorScheme.onSurface)
+        : theme.disabledColor;
+    final btn = Material(
+      color: Colors.transparent,
+      child: InkWell(
+        key: key,
+        onTap: onPressed,
+        borderRadius: BorderRadius.circular(8),
+        child: Container(
+          height: 34,
+          padding: const EdgeInsets.symmetric(horizontal: 10),
+          alignment: Alignment.center,
+          decoration: BoxDecoration(
+            color: Colors.transparent,
+            borderRadius: BorderRadius.circular(8),
+            border: Border.all(color: borderColor, width: 1.0),
+          ),
+          child: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              if (icon != null) ...[
+                Icon(icon, size: 18, color: fgColor),
+                const SizedBox(width: 6),
+              ],
+              Text(
+                label,
+                style: TextStyle(
+                  fontSize: 13,
+                  fontWeight: FontWeight.w500,
+                  color: fgColor,
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+    if (tooltip != null && tooltip.isNotEmpty) {
+      return Tooltip(message: tooltip, child: btn);
+    }
+    return btn;
   }
 
   @override
@@ -820,249 +1890,519 @@ class _HomePageState extends State<HomePage> {
       },
       child: Scaffold(
         body: SafeArea(
-          child: Padding(
-            padding: const EdgeInsets.all(20),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: [
-                Row(
-                  crossAxisAlignment: CrossAxisAlignment.center,
-                  children: [
-                    Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        Text('光子流星~', style: theme.textTheme.headlineSmall),
-                        Text('Photon Meteor by github.com/Garland677', style: theme.textTheme.bodySmall),
-                      ],
-                    ),
-                    const SizedBox(width: 12),
-                    Expanded(
-                      child: Align(
-                        alignment: Alignment.centerRight,
-                        child: SingleChildScrollView(
-                          scrollDirection: Axis.horizontal,
-                          child: Row(
-                            mainAxisSize: MainAxisSize.min,
-                            children: [
-                              if (_selectionMode) ...[
-                                Text(
-                                  l10n.selectedCount(_selectedIds.length),
-                                  style: theme.textTheme.bodyMedium,
-                                ),
-                                const SizedBox(width: 8),
-                                OutlinedButton(
-                                  onPressed: _selectedIds.length == 1 ? _copySelected : null,
-                                  child: Text(l10n.copyEdits),
-                                ),
-                                const SizedBox(width: 6),
-                                OutlinedButton(
-                                  onPressed: (_clipboard != null && _selectedIds.isNotEmpty)
-                                      ? _pasteToSelected
-                                      : null,
-                                  child: Text(l10n.pasteEdits),
-                                ),
-                                const SizedBox(width: 6),
-                                OutlinedButton(
-                                  onPressed: _selectedIds.isNotEmpty ? _exportSelected : null,
-                                  child: Text(l10n.exportBtn),
-                                ),
-                                const SizedBox(width: 6),
-                                _buildTopIconBtn(
-                                  key: const ValueKey<String>('home_apply_film_btn'),
-                                  icon: Icons.photo_filter_outlined,
-                                  tooltip: l10n.applyFilm,
-                                  onPressed:
-                                      _selectedIds.isNotEmpty ? _applyFilmPresetToSelected : null,
-                                ),
-                                const SizedBox(width: 6),
-                                TwoTapConfirmIconButton(
-                                  key: const ValueKey<String>('home_delete_edits_btn'),
-                                  icon: Icons.delete_outline,
-                                  tooltip: l10n.deleteEdits,
-                                  armedTooltip: l10n.deleteConfirmHint,
-                                  enabled: _selectedIds.isNotEmpty,
-                                  resetToken: _selectedIds.length ^ (_selectionMode ? 1 : 0),
-                                  onConfirmed: _deleteSelected,
-                                ),
-                                const SizedBox(width: 6),
-                                _buildTopIconBtn(
-                                  key: const ValueKey<String>('home_invert_selection_btn'),
-                                  icon: Icons.flip_to_back_outlined,
-                                  tooltip: l10n.invertSelection,
-                                  onPressed: _items.isNotEmpty ? _invertSelection : null,
-                                ),
-                                const SizedBox(width: 6),
-                                _buildTopIconBtn(
-                                  key: const ValueKey<String>('home_exit_selection_btn'),
-                                  icon: Icons.arrow_back,
-                                  tooltip: l10n.cancelSelect,
-                                  filled: true,
-                                  onPressed: _exitSelectionMode,
-                                ),
-                              ] else ...[
-                                GestureDetector(
-                                  onLongPress: Platform.isAndroid
-                                      ? () => _importPhotos(forceFilePicker: true)
-                                      : null,
-                                  child: FilledButton.icon(
-                                    key: const ValueKey<String>('home_import_photos_btn'),
-                                    onPressed: () => _importPhotos(),
-                                    icon: const Icon(Icons.add_photo_alternate_outlined, size: 18),
-                                    label: Text(l10n.openFileBtn),
+          child: LayoutBuilder(
+            builder: (context, constraints) {
+              final isPortrait = constraints.maxWidth <= constraints.maxHeight;
+              final btnSize = isPortrait ? 31.0 : 34.0;
+              final btnIconSize = isPortrait ? 17.0 : 18.0;
+              final btnGap = isPortrait ? 3.0 : 6.0;
+
+              final selectionToolbar = SizedBox(
+                key: const ValueKey<String>('home_toolbar_slot'),
+                height: 34,
+                child: _selectionMode
+                    ? ValueListenableBuilder<int>(
+                        valueListenable: _selectionVersion,
+                        builder: (context, _, _) => Row(
+                          crossAxisAlignment: CrossAxisAlignment.center,
+                          children: [
+                            // Left-aligned actions: Copy, Paste, Lightplate, Export
+                            _buildTopIconBtn(
+                              key: const ValueKey<String>('home_copy_edits_btn'),
+                              icon: Icons.content_copy_outlined,
+                              tooltip: l10n.copyEdits,
+                              onPressed: _selectedIds.length == 1 ? _copySelected : null,
+                              size: btnSize,
+                              iconSize: btnIconSize,
+                            ),
+                            SizedBox(width: btnGap),
+                            _buildTopIconBtn(
+                              key: const ValueKey<String>('home_paste_edits_btn'),
+                              icon: Icons.content_paste_outlined,
+                              tooltip: l10n.pasteEdits,
+                              onPressed: (_clipboard != null && _selectedIds.isNotEmpty)
+                                  ? _pasteToSelected
+                                  : null,
+                              size: btnSize,
+                              iconSize: btnIconSize,
+                            ),
+                            SizedBox(width: btnGap),
+                            _buildTopIconBtn(
+                              key: const ValueKey<String>('home_apply_film_btn'),
+                              icon: Icons.photo_filter_outlined,
+                              tooltip: l10n.applyFilm,
+                              onPressed: _selectedIds.isNotEmpty ? _applyFilmPresetToSelected : null,
+                              size: btnSize,
+                              iconSize: btnIconSize,
+                            ),
+                            SizedBox(width: btnGap),
+                            _buildTopIconBtn(
+                              key: const ValueKey<String>('home_export_selected_btn'),
+                              icon: Icons.ios_share_outlined,
+                              tooltip: l10n.exportBtn,
+                              onPressed: _selectedIds.isNotEmpty ? _exportSelected : null,
+                              size: btnSize,
+                              iconSize: btnIconSize,
+                            ),
+                            // Centered selection count
+                            Expanded(
+                              child: Center(
+                                child: Padding(
+                                  padding: const EdgeInsets.symmetric(horizontal: 4),
+                                  child: FittedBox(
+                                    fit: BoxFit.scaleDown,
+                                    child: Text(
+                                      l10n.selectedCount(_selectedIds.length),
+                                      maxLines: 1,
+                                      style: (isPortrait
+                                              ? theme.textTheme.bodySmall
+                                              : theme.textTheme.bodyMedium)
+                                          ?.copyWith(fontWeight: FontWeight.w500),
+                                    ),
                                   ),
                                 ),
-                                const SizedBox(width: 8),
-                                OutlinedButton(
-                                  key: const ValueKey<String>('home_import_ref_btn'),
-                                  onPressed: _importReference,
-                                  child: Text(l10n.openSampleRiceBtn),
-                                ),
-                              ],
-                            ],
+                              ),
+                            ),
+                            // Right-aligned actions: Delete, Select All, Invert, Cancel (X)
+                            TwoTapConfirmIconButton(
+                              key: const ValueKey<String>('home_delete_edits_btn'),
+                              icon: Icons.delete_outline,
+                              tooltip: l10n.deleteEdits,
+                              armedTooltip: l10n.deleteConfirmHint,
+                              enabled: _selectedIds.isNotEmpty,
+                              resetToken: _selectedIds.length ^ (_selectionMode ? 1 : 0),
+                              onConfirmed: _deleteSelected,
+                              size: btnSize,
+                              iconSize: btnIconSize,
+                            ),
+                            SizedBox(width: btnGap),
+                            _buildTopIconBtn(
+                              key: const ValueKey<String>('home_select_all_btn'),
+                              icon: Icons.select_all_outlined,
+                              tooltip: l10n.selectAll,
+                              onPressed: _items.isNotEmpty ? _selectAll : null,
+                              size: btnSize,
+                              iconSize: btnIconSize,
+                            ),
+                            SizedBox(width: btnGap),
+                            _buildTopIconBtn(
+                              key: const ValueKey<String>('home_invert_selection_btn'),
+                              icon: Icons.flip_to_back_outlined,
+                              tooltip: l10n.invertSelection,
+                              onPressed: _items.isNotEmpty ? _invertSelection : null,
+                              size: btnSize,
+                              iconSize: btnIconSize,
+                            ),
+                            SizedBox(width: btnGap),
+                            _buildTopIconBtn(
+                              key: const ValueKey<String>('home_exit_selection_btn'),
+                              icon: Icons.close,
+                              tooltip: l10n.cancelSelect,
+                              onPressed: _exitSelectionMode,
+                              size: btnSize,
+                              iconSize: btnIconSize,
+                            ),
+                          ],
+                        ),
+                      )
+                    : const SizedBox.shrink(),
+              );
+
+              final titleColumn = Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Text('光子流星~', style: theme.textTheme.headlineSmall),
+                  Text('Photon Meteor by github.com/Garland677', style: theme.textTheme.bodySmall),
+                ],
+              );
+
+              return Padding(
+                padding: EdgeInsets.all(isPortrait ? 14 : 20),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    // Static title bar: title on left, Settings button only on right
+                    Row(
+                      crossAxisAlignment: CrossAxisAlignment.center,
+                      children: [
+                        Expanded(child: titleColumn),
+                        ListenableBuilder(
+                          listenable: _updateService,
+                          builder: (ctx, _) => _buildTopIconBtn(
+                            key: const ValueKey<String>('home_settings_btn'),
+                            tooltip: l10n.settings,
+                            icon: Icons.settings_outlined,
+                            showCenterGreenDot: _updateService.hasNewerVersion,
+                            onPressed: _openSettingsDialog,
                           ),
+                        ),
+                      ],
+                    ),
+                    const SizedBox(height: 10),
+                    // Always-reserved toolbar slot prevents grid vertical jump on multi-select toggle
+                    selectionToolbar,
+                    SizedBox(height: isPortrait ? 10 : 12),
+                    Expanded(
+                      child: _loading
+                          ? const Center(child: CircularProgressIndicator())
+                          : _items.isEmpty
+                              ? _buildEmptyState(l10n, theme)
+                              : _buildPhotoGrid(l10n, theme, isPortrait: isPortrait),
+                    ),
+                    // Bottom split bar: Photos (left) | Reference (right), shown on both Android & Windows
+                    const SizedBox(height: 10),
+                    SizedBox(
+                      key: const ValueKey<String>('home_import_bar'),
+                      height: 46,
+                      child: BrushedMetalSurface(
+                        borderRadius: BorderRadius.circular(10),
+                        child: Row(
+                          children: [
+                            Expanded(
+                              child: AppLongPressDetector(
+                                enableRightClickHold: false,
+                                behavior: HitTestBehavior.translucent,
+                                onLongPress: Platform.isAndroid
+                                    ? () => _importPhotos(forceFilePicker: true)
+                                    : null,
+                                child: Material(
+                                  color: Colors.transparent,
+                                  child: InkWell(
+                                    key: const ValueKey<String>('home_import_photos_btn'),
+                                    onTap: () => _importPhotos(),
+                                    borderRadius: const BorderRadius.horizontal(left: Radius.circular(10)),
+                                    child: Center(
+                                      child: Row(
+                                        mainAxisSize: MainAxisSize.min,
+                                        children: [
+                                          Icon(
+                                            Icons.add_photo_alternate_outlined,
+                                            size: 19,
+                                            color: theme.colorScheme.onSurface,
+                                          ),
+                                          const SizedBox(width: 6),
+                                          Text(
+                                            l10n.openFileBtn,
+                                            style: theme.textTheme.labelLarge?.copyWith(
+                                              color: theme.colorScheme.onSurface,
+                                            ),
+                                          ),
+                                        ],
+                                      ),
+                                    ),
+                                  ),
+                                ),
+                              ),
+                            ),
+                            Container(
+                              width: 1,
+                              height: 22,
+                              color: theme.dividerColor.withValues(alpha: 0.65),
+                            ),
+                            Expanded(
+                              child: Material(
+                                color: Colors.transparent,
+                                child: InkWell(
+                                  key: const ValueKey<String>('home_import_ref_btn'),
+                                  onTap: _importReference,
+                                  borderRadius: const BorderRadius.horizontal(right: Radius.circular(10)),
+                                  child: Center(
+                                    child: Row(
+                                      mainAxisSize: MainAxisSize.min,
+                                      children: [
+                                        Icon(
+                                          Icons.auto_awesome_outlined,
+                                          size: 18,
+                                          color: theme.colorScheme.onSurface,
+                                        ),
+                                        const SizedBox(width: 6),
+                                        Text(
+                                          l10n.openSampleRiceBtn,
+                                          style: theme.textTheme.labelLarge?.copyWith(
+                                            color: theme.colorScheme.onSurface,
+                                          ),
+                                        ),
+                                      ],
+                                    ),
+                                  ),
+                                ),
+                              ),
+                            ),
+                          ],
                         ),
                       ),
                     ),
-                    if (!_selectionMode) ...[
-                      const SizedBox(width: 4),
-                      IconButton(
-                        key: const ValueKey<String>('home_settings_btn'),
-                        tooltip: l10n.settings,
-                        icon: const Icon(Icons.settings_outlined),
-                        onPressed: _openSettingsDialog,
+                    if (widget.showCameraBarOverride ?? Platform.isAndroid) ...[
+                      const SizedBox(height: 10),
+                      SizedBox(
+                        key: const ValueKey<String>('home_camera_bar'),
+                        height: 46,
+                        child: Material(
+                          color: Colors.transparent,
+                          child: InkWell(
+                            key: const ValueKey<String>('home_camera_launch_btn'),
+                            onTap: _openCamera,
+                            borderRadius: BorderRadius.circular(10),
+                            child: BrushedMetalSurface(
+                              borderRadius: BorderRadius.circular(10),
+                              child: Center(
+                                child: Icon(
+                                  Icons.photo_camera_outlined,
+                                  size: 22,
+                                  color: theme.colorScheme.onSurface,
+                                ),
+                              ),
+                            ),
+                          ),
+                        ),
                       ),
                     ],
                   ],
                 ),
-                const SizedBox(height: 16),
-                Expanded(
-                  child: _loading
-                      ? const Center(child: CircularProgressIndicator())
-                      : _items.isEmpty
-                          ? _buildEmptyState(l10n, theme)
-                          : _buildPhotoGrid(l10n, theme),
-                ),
-              ],
-            ),
+              );
+            },
           ),
         ),
       ),
     );
   }
 
+  int? _hitTestGridIndex(Offset globalPos) {
+    if (_items.isEmpty) return null;
+    final gridCtx = _gridViewportKey.currentContext;
+    if (gridCtx == null) return null;
+    final gridBox = gridCtx.findRenderObject() as RenderBox?;
+    if (gridBox == null || !gridBox.hasSize || !gridBox.attached) return null;
+    final width = gridBox.size.width;
+    final maxCrossAxisExtent = _gridIsPortrait ? 220.0 : 260.0;
+    const spacing = 12.0;
+    final crossAxisCount = math.max(1, (width / (maxCrossAxisExtent + spacing)).ceil());
+    final usableWidth = math.max(0.0, width - spacing * (crossAxisCount - 1));
+    final tileSize = usableWidth / crossAxisCount;
+    if (tileSize <= 0) return null;
+    final stride = tileSize + spacing;
+    final local = gridBox.globalToLocal(globalPos);
+    final scrollOffset = _gridScrollCtrl.hasClients ? _gridScrollCtrl.offset : 0.0;
+    final contentY = local.dy + scrollOffset;
+
+    final col = (local.dx / stride).floor().clamp(0, crossAxisCount - 1);
+    final maxRow = (_items.length - 1) ~/ crossAxisCount;
+    final row = (contentY / stride).floor().clamp(0, maxRow);
+    var idx = row * crossAxisCount + col;
+    if (idx >= _items.length) {
+      idx = _items.length - 1;
+    }
+
+    final cellRow = idx ~/ crossAxisCount;
+    final cellCol = idx % crossAxisCount;
+    final rect = Rect.fromLTWH(cellCol * stride, cellRow * stride, tileSize, tileSize);
+    final cx = local.dx.clamp(rect.left, rect.right);
+    final cy = contentY.clamp(rect.top, rect.bottom);
+    final dx = local.dx - cx;
+    final dy = contentY - cy;
+    return (dx * dx + dy * dy) <= 72.0 * 72.0 ? idx : null;
+  }
+
+  void _applySlideRangeToIndex(int targetIdx) {
+    final anchor = _slideAnchorIdx;
+    final base = _slideBaseSelectedIds;
+    if (anchor == null || base == null) return;
+    final copiedId = _clipboard?.sourceItemId;
+    final lo = math.min(anchor, targetIdx).clamp(0, _items.length - 1);
+    final hi = math.max(anchor, targetIdx).clamp(0, _items.length - 1);
+    final next = Set<String>.from(base);
+    for (var i = lo; i <= hi; i++) {
+      final id = _items[i].id;
+      if (id == copiedId) continue;
+      if (_slideSelectValue) {
+        next.add(id);
+      } else {
+        next.remove(id);
+      }
+    }
+    if (next.length != _selectedIds.length || !next.containsAll(_selectedIds)) {
+      _selectedIds
+        ..clear()
+        ..addAll(next);
+      _selectionVersion.value++;
+    }
+  }
+
+  void _startSlideSelection(int idx, PhotoLibraryItem item) {
+    final isCopySource = _selectionMode && _clipboard?.sourceItemId == item.id;
+    if (isCopySource) return;
+    if (!_selectionMode) {
+      _clipboard = null;
+      HapticFeedback.heavyImpact();
+    }
+    final shouldSelect = _selectionMode ? !_selectedIds.contains(item.id) : true;
+    _slideAnchorIdx = idx;
+    _slideBaseSelectedIds = Set<String>.from(_selectedIds);
+    _slideSelectValue = shouldSelect;
+    setState(() {
+      _selectionMode = true;
+    });
+    _applySlideRangeToIndex(idx);
+    _slideAutoScrollTimer?.cancel();
+    _slideAutoScrollTimer = Timer.periodic(
+      const Duration(milliseconds: 16),
+      (_) => _tickSlideAutoScroll(),
+    );
+  }
+
+  void _updateSlideSelection(Offset globalPos) {
+    if (_slideAnchorIdx == null) return;
+    _lastSlideGlobalPos = globalPos;
+    final hitIdx = _hitTestGridIndex(globalPos);
+    if (hitIdx != null) {
+      _applySlideRangeToIndex(hitIdx);
+    }
+  }
+
+  void _endSlideSelection() {
+    _slideAutoScrollTimer?.cancel();
+    _slideAutoScrollTimer = null;
+    _slideAnchorIdx = null;
+    _slideBaseSelectedIds = null;
+    _lastSlideGlobalPos = null;
+  }
+
+  void _tickSlideAutoScroll() {
+    if (_slideAnchorIdx == null || _lastSlideGlobalPos == null || !_gridScrollCtrl.hasClients) {
+      return;
+    }
+    final gridCtx = _gridViewportKey.currentContext;
+    if (gridCtx == null) return;
+    final gridBox = gridCtx.findRenderObject() as RenderBox?;
+    if (gridBox == null || !gridBox.hasSize || !gridBox.attached) return;
+    final gridRect = gridBox.localToGlobal(Offset.zero) & gridBox.size;
+    final gy = _lastSlideGlobalPos!.dy;
+    const edgeZone = 56.0;
+    double delta = 0.0;
+    if (gy < gridRect.top + edgeZone) {
+      final ratio = ((gridRect.top + edgeZone) - gy) / edgeZone;
+      delta = -8.0 * ratio.clamp(0.15, 1.5);
+    } else if (gy > gridRect.bottom - edgeZone) {
+      final ratio = (gy - (gridRect.bottom - edgeZone)) / edgeZone;
+      delta = 8.0 * ratio.clamp(0.15, 1.5);
+    }
+    if (delta.abs() > 0.01) {
+      final pos = _gridScrollCtrl.position;
+      final next = (pos.pixels + delta).clamp(pos.minScrollExtent, pos.maxScrollExtent);
+      if ((next - pos.pixels).abs() > 0.1) {
+        _gridScrollCtrl.jumpTo(next);
+        final hitIdx = _hitTestGridIndex(_lastSlideGlobalPos!);
+        if (hitIdx != null) {
+          _applySlideRangeToIndex(hitIdx);
+        }
+      }
+    }
+  }
+
   Widget _buildEmptyState(AppLocalizations l10n, ThemeData theme) {
     return Center(
-      child: Column(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          Icon(Icons.photo_library_outlined, size: 54, color: theme.colorScheme.primary),
-          const SizedBox(height: 12),
-          Text(l10n.libraryEmptyTitle, style: theme.textTheme.titleMedium),
-          const SizedBox(height: 6),
-          Text(l10n.libraryEmptySubtitle, style: theme.textTheme.bodySmall),
-        ],
+      child: Text(
+        l10n.libraryEmptyTitle,
+        style: theme.textTheme.bodyMedium?.copyWith(
+          color: theme.textTheme.bodySmall?.color?.withValues(alpha: 0.72),
+        ),
       ),
     );
   }
 
-  Widget _buildPhotoGrid(AppLocalizations l10n, ThemeData theme) {
-    return GridView.builder(
-      gridDelegate: const SliverGridDelegateWithMaxCrossAxisExtent(
-        maxCrossAxisExtent: 240,
-        mainAxisSpacing: 12,
-        crossAxisSpacing: 12,
-        childAspectRatio: 1.25,
-      ),
-      itemCount: _items.length,
-      itemBuilder: (context, idx) {
-        final item = _items[idx];
-        final isSel = _selectedIds.contains(item.id);
-        final isCopySource = _selectionMode && _clipboard?.sourceItemId == item.id;
-        final thumbExists = item.thumbnailPath != null && File(item.thumbnailPath!).existsSync();
+  Widget _buildPhotoGrid(
+    AppLocalizations l10n,
+    ThemeData theme, {
+    required bool isPortrait,
+  }) {
+    _gridIsPortrait = isPortrait;
+    final dpr = MediaQuery.devicePixelRatioOf(context);
+    final maxCrossAxisExtent = isPortrait ? 220.0 : 260.0;
 
-        return GestureDetector(
-          onTap: () {
-            if (_selectionMode) {
-              if (isCopySource) return;
-              setState(() {
-                if (isSel) {
-                  _selectedIds.remove(item.id);
-                } else {
-                  _selectedIds.add(item.id);
-                }
-              });
-            } else {
-              _openPhoto(item);
-            }
-          },
-          onLongPress: () {
-            if (isCopySource) return;
-            if (!_selectionMode) {
-              HapticFeedback.heavyImpact();
-            }
-            setState(() {
-              _selectionMode = true;
-              _selectedIds.add(item.id);
-            });
-          },
-          child: Opacity(
-            opacity: isCopySource ? 0.38 : 1.0,
-            child: Card(
-              elevation: 0,
-              clipBehavior: Clip.antiAlias,
-              shape: RoundedRectangleBorder(
-                borderRadius: BorderRadius.circular(10),
-                side: BorderSide(
-                  color: isSel ? theme.colorScheme.primary : theme.dividerColor,
-                  width: isSel ? 2.2 : 1.0,
-                ),
-              ),
+    return LayoutBuilder(
+      builder: (context, gridConstraints) {
+        const spacing = 12.0;
+        final crossAxisCount = math.max(
+          1,
+          (gridConstraints.maxWidth / (maxCrossAxisExtent + spacing)).ceil(),
+        );
+        final usableWidth = math.max(
+          0.0,
+          gridConstraints.maxWidth - spacing * (crossAxisCount - 1),
+        );
+        final tileSize = usableWidth / crossAxisCount;
+        final decodeWidth = (tileSize * dpr).ceil().clamp(160, 720);
+
+        return GridView.builder(
+          key: _gridViewportKey,
+          controller: _gridScrollCtrl,
+          gridDelegate: SliverGridDelegateWithMaxCrossAxisExtent(
+            maxCrossAxisExtent: maxCrossAxisExtent,
+            mainAxisSpacing: spacing,
+            crossAxisSpacing: spacing,
+            childAspectRatio: 1.0,
+          ),
+          itemCount: _items.length,
+          itemBuilder: (context, idx) {
+            final item = _items[idx];
+            final isCopySource = _selectionMode && _clipboard?.sourceItemId == item.id;
+            final isMissing = _missingOriginalIds.contains(item.id);
+            final thumbPath = item.thumbnailPath;
+
+            final placeholder = Container(
+              color: theme.colorScheme.surfaceContainerHighest.withValues(alpha: 0.35),
+              child: const Icon(Icons.image_outlined, size: 36),
+            );
+
+            final staticContent = RepaintBoundary(
               child: Stack(
                 fit: StackFit.expand,
                 children: [
-                  if (thumbExists)
-                    Image.file(
-                      File(item.thumbnailPath!),
-                      key: ValueKey<String>(item.thumbnailPath!),
-                      fit: BoxFit.cover,
+                  if (thumbPath != null && thumbPath.isNotEmpty)
+                    Padding(
+                      padding: const EdgeInsets.all(6),
+                      child: Center(
+                        child: ClipRRect(
+                          borderRadius: BorderRadius.circular(4),
+                          child: Image.file(
+                            File(thumbPath),
+                            key: ValueKey<String>(thumbPath),
+                            cacheWidth: decodeWidth,
+                            gaplessPlayback: true,
+                            filterQuality: FilterQuality.low,
+                            fit: BoxFit.contain,
+                            errorBuilder: (_, _, _) => placeholder,
+                          ),
+                        ),
+                      ),
                     )
                   else
-                    Container(
-                      color: theme.colorScheme.surfaceContainerHighest.withValues(alpha: 0.4),
-                      child: const Icon(Icons.image_outlined, size: 36),
+                    placeholder,
+                  if (item.isRaw)
+                    Positioned(
+                      key: ValueKey<String>('home_raw_dot_${item.id}'),
+                      left: 8,
+                      bottom: 8,
+                      child: const GlowDotAsset.green(coreSize: 8.0, glowSize: 28.0),
                     ),
                   Positioned(
-                    left: 0,
-                    right: 0,
-                    bottom: 0,
-                    child: Container(
-                      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 5),
-                      color: Colors.black.withValues(alpha: 0.45),
-                      child: Row(
-                        children: [
-                          if (item.isRaw)
-                            Container(
-                              margin: const EdgeInsets.only(right: 6),
-                              padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 1),
-                              decoration: BoxDecoration(
-                                color: theme.colorScheme.primary.withValues(alpha: 0.85),
-                                borderRadius: BorderRadius.circular(3),
-                              ),
-                              child: const Text(
-                                'RAW',
-                                style: TextStyle(fontSize: 9, color: Colors.white),
-                              ),
-                            ),
-                          Expanded(
-                            child: Text(
-                              item.displayName,
-                              style: const TextStyle(fontSize: 11, color: Color(0xFFE0E4EA)),
-                              overflow: TextOverflow.ellipsis,
-                            ),
-                          ),
-                        ],
-                      ),
+                    right: 8,
+                    bottom: 8,
+                    child: ValueListenableBuilder<Set<String>>(
+                      valueListenable: ExportQueueService.instance.pendingItemIds,
+                      builder: (context, pendingIds, _) {
+                        final inQueue = pendingIds.contains(item.id);
+                        if (!inQueue && !item.capturedByCamera) {
+                          return const SizedBox.shrink();
+                        }
+                        return KeyedSubtree(
+                          key: ValueKey<String>('home_camera_dot_${item.id}'),
+                          child: inQueue
+                              ? const BreathingGlowDot.red(coreSize: 8.0, glowSize: 28.0)
+                              : const GlowDotAsset.red(coreSize: 8.0, glowSize: 28.0),
+                        );
+                      },
                     ),
                   ),
                   if (isCopySource)
@@ -1077,32 +2417,173 @@ class _HomePageState extends State<HomePage> {
                         ),
                         child: Text(
                           l10n.sourcePhotoBadge,
-                          style: const TextStyle(fontSize: 10, color: Color(0xFFE0E4EA)),
-                        ),
-                      ),
-                    ),
-                  if (_selectionMode && !isCopySource)
-                    Positioned(
-                      top: 6,
-                      right: 6,
-                      child: CircleAvatar(
-                        radius: 12,
-                        backgroundColor: isSel
-                            ? theme.colorScheme.primary
-                            : Colors.black.withValues(alpha: 0.55),
-                        child: Icon(
-                          isSel ? Icons.check : Icons.circle_outlined,
-                          size: 14,
-                          color: const Color(0xFFE0E4EA),
+                          style: const TextStyle(fontSize: 10, color: Color(0xFFE4E4E4)),
                         ),
                       ),
                     ),
                 ],
               ),
-            ),
-          ),
+            );
+
+            return AppLongPressDetector(
+              key: ValueKey<String>('home_photo_detector_${item.id}'),
+              onTap: () {
+                if (_selectionMode) {
+                  if (isCopySource) return;
+                  if (_selectedIds.contains(item.id)) {
+                    _selectedIds.remove(item.id);
+                  } else {
+                    _selectedIds.add(item.id);
+                  }
+                  _selectionVersion.value++;
+                } else {
+                  _openPhoto(item);
+                }
+              },
+              onLongPress: () => _startSlideSelection(idx, item),
+              onLongPressMoveUpdate: _updateSlideSelection,
+              onLongPressEnd: _endSlideSelection,
+              onLongPressCancel: _endSlideSelection,
+              child: Opacity(
+                key: ValueKey<String>('home_photo_opacity_${item.id}'),
+                opacity: isCopySource ? 0.38 : (isMissing ? 0.42 : 1.0),
+                child: ValueListenableBuilder<int>(
+                  valueListenable: _selectionVersion,
+                  child: staticContent,
+                  builder: (context, _, child) {
+                    final isSel = _selectedIds.contains(item.id);
+                    return Card(
+                      key: ValueKey<String>('home_photo_card_${item.id}'),
+                      elevation: 0,
+                      clipBehavior: Clip.antiAlias,
+                      color: theme.colorScheme.surfaceContainerHighest.withValues(alpha: 0.22),
+                      shape: RoundedRectangleBorder(
+                        borderRadius: BorderRadius.circular(6),
+                        side: BorderSide(
+                          color: isSel ? theme.colorScheme.primary : theme.dividerColor,
+                          width: isSel ? 2.2 : 1.0,
+                        ),
+                      ),
+                      child: Stack(
+                        fit: StackFit.expand,
+                        children: [
+                          ?child,
+                          if (_selectionMode && !isCopySource)
+                            Positioned(
+                              top: 6,
+                              right: 6,
+                              child: CircleAvatar(
+                                radius: 12,
+                                backgroundColor: isSel
+                                    ? theme.colorScheme.primary
+                                    : Colors.black.withValues(alpha: 0.55),
+                                child: Icon(
+                                  isSel ? Icons.check : Icons.circle_outlined,
+                                  size: 14,
+                                  color: const Color(0xFFE4E4E4),
+                                ),
+                              ),
+                            ),
+                        ],
+                      ),
+                    );
+                  },
+                ),
+              ),
+            );
+          },
         );
       },
+    );
+  }
+}
+
+class _VersionDownloadButton extends StatelessWidget {
+  const _VersionDownloadButton({
+    super.key,
+    required this.label,
+    required this.downloading,
+    required this.progress,
+    required this.enabled,
+    required this.onPressed,
+  });
+
+  final String label;
+  final bool downloading;
+  final double progress;
+  final bool enabled;
+  final VoidCallback onPressed;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final fillColor = theme.colorScheme.primary.withValues(alpha: 0.38);
+    final borderColor = downloading
+        ? theme.colorScheme.primary
+        : enabled
+            ? theme.dividerColor.withValues(alpha: 0.9)
+            : theme.disabledColor.withValues(alpha: 0.35);
+    final fgColor = (enabled || downloading)
+        ? theme.colorScheme.onSurface
+        : theme.disabledColor;
+    final pct = (progress.clamp(0.0, 1.0) * 100).round();
+
+    return ClipRRect(
+      borderRadius: BorderRadius.circular(8),
+      child: Material(
+        color: Colors.transparent,
+        child: InkWell(
+          onTap: enabled ? onPressed : null,
+          child: Container(
+            width: 72,
+            height: 32,
+            decoration: BoxDecoration(
+              borderRadius: BorderRadius.circular(8),
+              border: Border.all(color: borderColor, width: downloading ? 1.2 : 1.0),
+            ),
+            child: Stack(
+              fit: StackFit.expand,
+              children: [
+                if (downloading)
+                  Align(
+                    alignment: Alignment.bottomCenter,
+                    child: FractionallySizedBox(
+                      key: const ValueKey<String>('version_download_progress_fill'),
+                      widthFactor: 1.0,
+                      heightFactor: progress.clamp(0.0, 1.0),
+                      child: ColoredBox(color: fillColor),
+                    ),
+                  ),
+                Center(
+                  child: downloading
+                      ? Text(
+                          '$pct%',
+                          style: theme.textTheme.bodySmall?.copyWith(
+                            fontWeight: FontWeight.w700,
+                            color: fgColor,
+                            fontFeatures: const [FontFeature.tabularFigures()],
+                          ),
+                        )
+                      : Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            Icon(Icons.download_rounded, size: 15, color: fgColor),
+                            const SizedBox(width: 3),
+                            Text(
+                              label,
+                              style: theme.textTheme.bodySmall?.copyWith(
+                                fontWeight: FontWeight.w600,
+                                color: fgColor,
+                              ),
+                            ),
+                          ],
+                        ),
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
     );
   }
 }

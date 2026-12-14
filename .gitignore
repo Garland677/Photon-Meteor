@@ -52,3 +52,6 @@ Reference/*.RW2
 *.iml
 Thumbs.db
 .DS_Store
+
+# Local incremental development patches (never commit or push)
+/*.patch

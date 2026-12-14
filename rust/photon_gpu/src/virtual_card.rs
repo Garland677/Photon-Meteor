@@ -1,7 +1,7 @@
-use photon_core::curve::{evaluate_curve, ExtrapolationMode};
+use photon_core::curve::{evaluate_circular_hue_curve, evaluate_curve, ExtrapolationMode};
 use photon_core::schema::{EditDocument, LayerKind};
 use photon_core::spectral::{
-    band_wavelength, evaluate_sources_response, rec2020_to_spectrum, sample_visible_hue_spectrum,
+    band_wavelength, evaluate_sources_base_response, evaluate_sources_response, rec2020_to_spectrum, sample_visible_hue_spectrum,
     soften_emission_spectrum, spectral_basis, spectrum_to_rec2020, NUM_BANDS,
 };
 
@@ -43,9 +43,10 @@ pub fn compute_virtual_grey_card_gain(doc: &EditDocument) -> f32 {
         }
         match &layer.kind {
             LayerKind::Chromogenic(ch) => {
+                let base_resp = evaluate_sources_base_response(&ch.sources);
                 let resp = evaluate_sources_response(&ch.sources);
                 let ref_e: f32 =
-                    (0..NUM_BANDS).map(|b| resp[b] * basis.d65[b]).sum::<f32>() * 0.5;
+                    (0..NUM_BANDS).map(|b| base_resp[b] * basis.d65[b]).sum::<f32>() * 0.5;
                 chromo_ref_energy.push(ref_e.max(1e-6));
                 chromo_resp[idx] = Some(resp);
             }
@@ -188,11 +189,7 @@ pub fn compute_virtual_grey_card_gain(doc: &EditDocument) -> f32 {
         let eff_ca = ch.effective_curve_a();
         let log_emit = evaluate_curve(&eff_ca, log_e_eff, ExtrapolationMode::Tangent);
         let eff_cb = ch.effective_curve_b();
-        let hue_norm = evaluate_curve(
-            &eff_cb,
-            log_e_eff,
-            ExtrapolationMode::HorizontalClamp { min: 0.0, max: 1.0 },
-        );
+        let hue_norm = evaluate_circular_hue_curve(&eff_cb, log_e_eff);
 
         let target_spec = sample_visible_hue_spectrum(hue_norm);
         let final_spec = soften_emission_spectrum(&target_spec, ch.output_softness);

@@ -1361,15 +1361,320 @@ fn mat3_from_slice(s: &[f32]) -> Option<[[f32; 3]; 3]> {
     ])
 }
 
+/// DNG 1.4/1.6 camera color calibration profile parsed from TIFF IFD0.
+#[derive(Debug, Clone)]
+pub struct DngColorProfile {
+    pub cm1: [[f32; 3]; 3],
+    pub cm2: Option<[[f32; 3]; 3]>,
+    pub cc1: [[f32; 3]; 3],
+    pub cc2: [[f32; 3]; 3],
+    pub analog_balance: [f32; 3],
+    pub fm1: Option<[[f32; 3]; 3]>,
+    pub fm2: Option<[[f32; 3]; 3]>,
+    pub ill1_kelvin: Option<f32>,
+    pub ill2_kelvin: Option<f32>,
+}
+
+fn exif_light_source_kelvin(code: u32) -> Option<f32> {
+    match code {
+        1 => Some(5500.0),  // Daylight
+        2 => Some(4200.0),  // Fluorescent
+        3 | 17 => Some(2856.0), // Tungsten / Standard light A
+        4 => Some(5500.0),  // Flash
+        9 => Some(5500.0),  // Fine weather
+        10 => Some(6504.0), // Cloudy weather
+        11 => Some(7500.0), // Shade
+        12 => Some(6500.0), // Daylight fluorescent (D 5700 - 7100K)
+        13 => Some(5000.0), // Day white fluorescent (N 4600 - 5400K)
+        14 => Some(4150.0), // Cool white fluorescent (W 3900 - 4500K)
+        15 => Some(3450.0), // White fluorescent (WW 3200 - 3700K)
+        18 => Some(4874.0), // Standard light B
+        19 => Some(6774.0), // Standard light C
+        20 => Some(5500.0), // D55
+        21 => Some(6504.0), // D65
+        22 => Some(7500.0), // D75
+        23 => Some(5000.0), // D50
+        24 => Some(3200.0), // ISO studio tungsten
+        _ => None,
+    }
+}
+
+fn mccamy_cct_from_xyz(xyz: [f32; 3]) -> Option<f32> {
+    let sum = xyz[0] + xyz[1] + xyz[2];
+    if !sum.is_finite() || sum <= 1e-6 {
+        return None;
+    }
+    let x = (xyz[0] / sum) as f64;
+    let y = (xyz[1] / sum) as f64;
+    let denom = 0.1858 - y;
+    if denom.abs() < 1e-6 {
+        return None;
+    }
+    let n = (x - 0.3320) / denom;
+    let cct = 449.0 * n * n * n + 3525.0 * n * n + 6823.3 * n + 5520.33;
+    if cct.is_finite() {
+        Some((cct as f32).clamp(1800.0, 15000.0))
+    } else {
+        None
+    }
+}
+
+/// Computes the exact Bradford chromatic adaptation matrix from source white XYZ to destination white XYZ.
+fn bradford_cat(src_xyz: [f32; 3], dst_xyz: [f32; 3]) -> [[f32; 3]; 3] {
+    const M_BFD: [[f32; 3]; 3] = [
+        [0.8951000, 0.2664000, -0.1614000],
+        [-0.7502000, 1.7135000, 0.0367000],
+        [0.0389000, -0.0685000, 1.0296000],
+    ];
+    const M_BFD_INV: [[f32; 3]; 3] = [
+        [0.9869929, -0.1470543, 0.1599627],
+        [0.4323053, 0.5183603, 0.0492912],
+        [-0.0085287, 0.0400428, 0.9684867],
+    ];
+    let src_cone = mul_mat3(&M_BFD, src_xyz);
+    let dst_cone = mul_mat3(&M_BFD, dst_xyz);
+    if src_cone.iter().any(|&v| !v.is_finite() || v.abs() < 1e-5)
+        || dst_cone.iter().any(|&v| !v.is_finite() || v.abs() < 1e-5)
+    {
+        return [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+    }
+    let scale = [
+        [dst_cone[0] / src_cone[0], 0.0, 0.0],
+        [0.0, dst_cone[1] / src_cone[1], 0.0],
+        [0.0, 0.0, dst_cone[2] / src_cone[2]],
+    ];
+    combine_mat3(&M_BFD_INV, &combine_mat3(&scale, &M_BFD))
+}
+
+fn diag_mat3(d: [f32; 3]) -> [[f32; 3]; 3] {
+    [[d[0], 0.0, 0.0], [0.0, d[1], 0.0], [0.0, 0.0, d[2]]]
+}
+
+/// DNG 1.4/1.6 Chapter 6 canonical solver returning the 3x3 matrix mapping already-white-balanced
+/// linear camera RGB (`cam_wb = diag(1 / as_shot_neutral) * cam_raw`) to Linear Rec.2020 (D65).
+pub fn solve_dng_spec_wb_cam_to_rec2020(
+    profile: &DngColorProfile,
+    as_shot_neutral: [f32; 3],
+) -> Option<[[f32; 3]; 3]> {
+    if as_shot_neutral.iter().any(|&v| !v.is_finite() || v <= 1e-5) {
+        return None;
+    }
+    let ab = diag_mat3(profile.analog_balance);
+
+    // 1. Determine dual-illuminant interpolation weight `w` in [0, 1] (0 => ill1, 1 => ill2)
+    // using reciprocal-temperature (mired) iteration per DNG 1.6 Chapter 6.
+    let w_blend = if let Some(cm2) = profile.cm2 {
+        match (profile.ill1_kelvin, profile.ill2_kelvin) {
+            (Some(t1), Some(t2)) if (t2 - t1).abs() >= 50.0 => {
+                let inv_t1 = 1.0 / t1;
+                let inv_t2 = 1.0 / t2;
+                let inv_span = inv_t2 - inv_t1;
+                let mut w = 0.5_f32;
+                for _ in 0..6 {
+                    let cm = lerp_mat3(&profile.cm1, &cm2, w);
+                    let cc = lerp_mat3(&profile.cc1, &profile.cc2, w);
+                    let xyz_to_cam = combine_mat3(&ab, &combine_mat3(&cc, &cm));
+                    let Some(cam_to_xyz) = invert_3x3(xyz_to_cam) else {
+                        break;
+                    };
+                    let xyz = mul_mat3(&cam_to_xyz, as_shot_neutral);
+                    let Some(cct) = mccamy_cct_from_xyz(xyz) else {
+                        break;
+                    };
+                    let next_w = ((1.0 / cct - inv_t1) / inv_span).clamp(0.0, 1.0);
+                    if (next_w - w).abs() < 1e-4 {
+                        w = next_w;
+                        break;
+                    }
+                    w = next_w;
+                }
+                w
+            }
+            _ => {
+                // Fallback heuristic if CalibrationIlluminant tags are missing
+                let rb_ratio = (as_shot_neutral[0] / as_shot_neutral[2]).clamp(0.3, 3.0);
+                ((1.55 - rb_ratio) / 0.85).clamp(0.0, 1.0)
+            }
+        }
+    } else {
+        0.0
+    };
+
+    const D50_XYZ: [f32; 3] = [0.96422, 1.00000, 0.82521];
+    const D65_XYZ: [f32; 3] = [0.95047, 1.00000, 1.08883];
+    let bradford_d50_to_d65 = bradford_cat(D50_XYZ, D65_XYZ);
+
+    let cc = lerp_mat3(&profile.cc1, &profile.cc2, w_blend);
+    let ab_cc = combine_mat3(&ab, &cc);
+    let diag_neutral = diag_mat3(as_shot_neutral);
+
+    // 2. Path A: ForwardMatrix1/2 available (standard on Android Camera2 DNGs & Adobe profiles).
+    // CameraToXYZ_D50 = FM * diag(1 / ReferenceNeutral) * inv(AB * CC),
+    // where ReferenceNeutral = inv(AB * CC) * CameraNeutral.
+    // Acting on white-balanced cam_wb (where cam_raw = diag(CameraNeutral) * cam_wb):
+    // M_wb_to_XYZ_D50 = FM * diag(1 / ReferenceNeutral) * inv(AB * CC) * diag(CameraNeutral).
+    if let Some(f1) = profile.fm1 {
+        let fm = if let Some(f2) = profile.fm2 {
+            lerp_mat3(&f1, &f2, w_blend)
+        } else {
+            f1
+        };
+        if let Some(inv_ab_cc) = invert_3x3(ab_cc) {
+            let ref_neutral = mul_mat3(&inv_ab_cc, as_shot_neutral);
+            if ref_neutral.iter().all(|&v| v.is_finite() && v > 1e-5) {
+                let d_inv = diag_mat3([
+                    1.0 / ref_neutral[0],
+                    1.0 / ref_neutral[1],
+                    1.0 / ref_neutral[2],
+                ]);
+                let wb_to_xyz_d50 = combine_mat3(
+                    &fm,
+                    &combine_mat3(&d_inv, &combine_mat3(&inv_ab_cc, &diag_neutral)),
+                );
+                let wb_to_xyz_d65 = combine_mat3(&bradford_d50_to_d65, &wb_to_xyz_d50);
+                let mut m = combine_mat3(&XYZ_TO_REC2020, &wb_to_xyz_d65);
+                let w_resp = mul_mat3(&m, [1.0, 1.0, 1.0]);
+                for r in 0..3 {
+                    let s = if w_resp[r].abs() > 1e-4 { 1.0 / w_resp[r] } else { 1.0 };
+                    for c in 0..3 {
+                        m[r][c] *= s;
+                    }
+                }
+                return Some(m);
+            }
+        }
+    }
+
+    // 3. Path B: No ForwardMatrix -> invert (AB * CC * CM) and apply Bradford CAT
+    // from the solved scene white point XYZ_white to D65_XYZ.
+    let cm = if let Some(c2) = profile.cm2 {
+        lerp_mat3(&profile.cm1, &c2, w_blend)
+    } else {
+        profile.cm1
+    };
+    let xyz_to_cam = combine_mat3(&ab_cc, &cm);
+    let cam_to_xyz_scene = invert_3x3(xyz_to_cam)?;
+    let raw_white_xyz = mul_mat3(&cam_to_xyz_scene, as_shot_neutral);
+    let scene_white_xyz = if raw_white_xyz[1].is_finite() && raw_white_xyz[1] > 1e-5 {
+        [
+            raw_white_xyz[0] / raw_white_xyz[1],
+            1.0,
+            raw_white_xyz[2] / raw_white_xyz[1],
+        ]
+    } else {
+        D50_XYZ
+    };
+    let cat = bradford_cat(scene_white_xyz, D65_XYZ);
+    let wb_to_xyz_d65 = combine_mat3(&cat, &combine_mat3(&cam_to_xyz_scene, &diag_neutral));
+    let mut m = combine_mat3(&XYZ_TO_REC2020, &wb_to_xyz_d65);
+    let w_resp = mul_mat3(&m, [1.0, 1.0, 1.0]);
+    for r in 0..3 {
+        let s = if w_resp[r].abs() > 1e-4 { 1.0 / w_resp[r] } else { 1.0 };
+        for c in 0..3 {
+            m[r][c] *= s;
+        }
+    }
+    Some(m)
+}
+
+/// Reads DNG IFD0 color tags directly from disk and computes the canonical DNG 1.4/1.6
+/// white-balanced camera-to-Linear-Rec.2020 matrix for uncompressed/standard DNG files.
+pub fn try_compute_dng_spec_cam_to_rec2020(path: &Path, wb: [f32; 4]) -> Option<[[f32; 3]; 3]> {
+    let mut file = File::open(path).ok()?;
+    let hdr = read_bytes_at(&mut file, 0, 8)?;
+    let endian = match &hdr[0..2] {
+        b"II" => Endian::Little,
+        b"MM" => Endian::Big,
+        _ => return None,
+    };
+    if endian.u16(&hdr, 2)? != 42 {
+        return None;
+    }
+    let ifd0_off = endian.u32(&hdr, 4)? as u64;
+    let (ifd0, _) = read_ifd_from_file(&mut file, ifd0_off, endian)?;
+
+    let is_dng_tag = find_tag(&ifd0, 0xC612).is_some();
+    let is_dng_ext = path
+        .extension()
+        .and_then(|s| s.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("dng"));
+    if !is_dng_tag && !is_dng_ext {
+        return None;
+    }
+
+    let cm1 = find_tag(&ifd0, 0xC621)
+        .map(|t| read_tag_f32s_from_file(&mut file, t, endian))
+        .and_then(|v| mat3_from_slice(&v))?;
+    let cm2 = find_tag(&ifd0, 0xC622)
+        .map(|t| read_tag_f32s_from_file(&mut file, t, endian))
+        .and_then(|v| mat3_from_slice(&v));
+    let fm1 = find_tag(&ifd0, 0xC714)
+        .map(|t| read_tag_f32s_from_file(&mut file, t, endian))
+        .and_then(|v| mat3_from_slice(&v));
+    let fm2 = find_tag(&ifd0, 0xC715)
+        .map(|t| read_tag_f32s_from_file(&mut file, t, endian))
+        .and_then(|v| mat3_from_slice(&v));
+    let id3 = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+    let cc1 = find_tag(&ifd0, 0xC623)
+        .map(|t| read_tag_f32s_from_file(&mut file, t, endian))
+        .and_then(|v| mat3_from_slice(&v))
+        .unwrap_or(id3);
+    let cc2 = find_tag(&ifd0, 0xC624)
+        .map(|t| read_tag_f32s_from_file(&mut file, t, endian))
+        .and_then(|v| mat3_from_slice(&v))
+        .unwrap_or(cc1);
+    let analog_balance = find_tag(&ifd0, 0xC627)
+        .map(|t| read_tag_f32s_from_file(&mut file, t, endian))
+        .filter(|v| v.len() >= 3 && v[0..3].iter().all(|&x| x.is_finite() && x > 1e-4))
+        .map(|v| [v[0], v[1], v[2]])
+        .unwrap_or([1.0, 1.0, 1.0]);
+    let ill1_kelvin = find_tag(&ifd0, 0xC65A)
+        .map(|t| read_tag_u32s_from_file(&mut file, t, endian))
+        .and_then(|v| v.first().copied())
+        .and_then(exif_light_source_kelvin);
+    let ill2_kelvin = find_tag(&ifd0, 0xC65B)
+        .map(|t| read_tag_u32s_from_file(&mut file, t, endian))
+        .and_then(|v| v.first().copied())
+        .and_then(exif_light_source_kelvin);
+
+    let as_shot_neutral = find_tag(&ifd0, 0xC628)
+        .map(|t| read_tag_f32s_from_file(&mut file, t, endian))
+        .filter(|v| v.len() >= 3 && v[0..3].iter().all(|&x| x.is_finite() && x > 1e-4))
+        .map(|v| [v[0], v[1], v[2]])
+        .unwrap_or_else(|| {
+            [
+                1.0 / wb[0].max(1e-4),
+                1.0 / wb[1].max(1e-4),
+                1.0 / wb[2].max(1e-4),
+            ]
+        });
+
+    let profile = DngColorProfile {
+        cm1,
+        cm2,
+        cc1,
+        cc2,
+        analog_balance,
+        fm1,
+        fm2,
+        ill1_kelvin,
+        ill2_kelvin,
+    };
+    solve_dng_spec_wb_cam_to_rec2020(&profile, as_shot_neutral)
+}
+
 fn compute_dng_cam_to_rec2020(
     header: &[u8],
     ifd0: &[(u16, TiffTagVal)],
     endian: Endian,
     as_shot_neutral: &[f32],
 ) -> [[f32; 3]; 3] {
-    let cm1 = find_tag(ifd0, 0xC621)
+    let Some(cm1) = find_tag(ifd0, 0xC621)
         .map(|t| read_tag_f32s(header, t, endian))
-        .and_then(|v| mat3_from_slice(&v));
+        .and_then(|v| mat3_from_slice(&v))
+    else {
+        return [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+    };
     let cm2 = find_tag(ifd0, 0xC622)
         .map(|t| read_tag_f32s(header, t, endian))
         .and_then(|v| mat3_from_slice(&v));
@@ -1379,86 +1684,47 @@ fn compute_dng_cam_to_rec2020(
     let fm2 = find_tag(ifd0, 0xC715)
         .map(|t| read_tag_f32s(header, t, endian))
         .and_then(|v| mat3_from_slice(&v));
+    let id3 = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
     let cc1 = find_tag(ifd0, 0xC623)
         .map(|t| read_tag_f32s(header, t, endian))
         .and_then(|v| mat3_from_slice(&v))
-        .unwrap_or([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]);
+        .unwrap_or(id3);
     let cc2 = find_tag(ifd0, 0xC624)
         .map(|t| read_tag_f32s(header, t, endian))
         .and_then(|v| mat3_from_slice(&v))
         .unwrap_or(cc1);
+    let analog_balance = find_tag(ifd0, 0xC627)
+        .map(|t| read_tag_f32s(header, t, endian))
+        .filter(|v| v.len() >= 3 && v[0..3].iter().all(|&x| x.is_finite() && x > 1e-4))
+        .map(|v| [v[0], v[1], v[2]])
+        .unwrap_or([1.0, 1.0, 1.0]);
+    let ill1_kelvin = find_tag(ifd0, 0xC65A)
+        .map(|t| read_tag_u32s(header, t, endian))
+        .and_then(|v| v.first().copied())
+        .and_then(exif_light_source_kelvin);
+    let ill2_kelvin = find_tag(ifd0, 0xC65B)
+        .map(|t| read_tag_u32s(header, t, endian))
+        .and_then(|v| v.first().copied())
+        .and_then(exif_light_source_kelvin);
 
-    // Pick weight t in [0, 1] between illuminant 1 (typically D65=21) and illuminant 2 (typically StdA=17)
-    // using R/B ratio heuristic when both matrices exist.
-    let rb_ratio = (as_shot_neutral[0] / as_shot_neutral[2]).clamp(0.3, 3.0);
-    let t_blend = if cm2.is_some() || fm2.is_some() {
-        // At D65 AsShotNeutral[0]/AsShotNeutral[2] ~ 1.5..1.8; at StdA ~ 0.6..0.9
-        ((1.55 - rb_ratio) / 0.85).clamp(0.0, 1.0)
-    } else {
-        0.0
-    };
-
-    // Bradford chromatic adaptation D50 -> D65
-    const BRADFORD_D50_TO_D65: [[f32; 3]; 3] = [
-        [0.9555766, -0.0230393, 0.0631636],
-        [-0.0282895, 1.0099416, 0.0210077],
-        [0.0122982, -0.0204830, 1.3299098],
+    let neutral = [
+        as_shot_neutral.first().copied().unwrap_or(1.0),
+        as_shot_neutral.get(1).copied().unwrap_or(1.0),
+        as_shot_neutral.get(2).copied().unwrap_or(1.0),
     ];
-
-    if let Some(f1) = fm1 {
-        let fm = if let Some(f2) = fm2 {
-            lerp_mat3(&f1, &f2, t_blend)
-        } else {
-            f1
-        };
-        let cc = lerp_mat3(&cc1, &cc2, t_blend);
-        let inv_cc = invert_3x3(cc).unwrap_or([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]);
-        let cam_to_xyz_d50 = combine_mat3(&fm, &inv_cc);
-        let cam_to_xyz_d65 = combine_mat3(&BRADFORD_D50_TO_D65, &cam_to_xyz_d50);
-        let mut m = combine_mat3(&XYZ_TO_REC2020, &cam_to_xyz_d65);
-        // Normalize neutral white [1,1,1] -> [1,1,1]
-        let w = mul_mat3(&m, [1.0, 1.0, 1.0]);
-        for r in 0..3 {
-            let s = if w[r].abs() > 1e-4 { 1.0 / w[r] } else { 1.0 };
-            for c in 0..3 {
-                m[r][c] *= s;
-            }
-        }
-        return m;
-    }
-
-    if let Some(c1) = cm1 {
-        let cm = if let Some(c2) = cm2 {
-            lerp_mat3(&c1, &c2, t_blend)
-        } else {
-            c1
-        };
-        let cc = lerp_mat3(&cc1, &cc2, t_blend);
-        let xyz_to_cam = combine_mat3(&cc, &cm);
-        if let Some(mut cam_to_xyz_d50) = invert_3x3(xyz_to_cam) {
-            const D50_XYZ: [f32; 3] = [0.96422, 1.00000, 0.82521];
-            let cam_neutral = mul_mat3(&xyz_to_cam, D50_XYZ);
-            if cam_neutral.iter().all(|&v| v.is_finite() && v > 1e-4) {
-                for row in &mut cam_to_xyz_d50 {
-                    for col in 0..3 {
-                        row[col] *= cam_neutral[col];
-                    }
-                }
-            }
-            let cam_to_xyz_d65 = combine_mat3(&BRADFORD_D50_TO_D65, &cam_to_xyz_d50);
-            let mut m = combine_mat3(&XYZ_TO_REC2020, &cam_to_xyz_d65);
-            let w = mul_mat3(&m, [1.0, 1.0, 1.0]);
-            for r in 0..3 {
-                let s = if w[r].abs() > 1e-4 { 1.0 / w[r] } else { 1.0 };
-                for c in 0..3 {
-                    m[r][c] *= s;
-                }
-            }
-            return m;
-        }
-    }
-
-    [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]
+    let profile = DngColorProfile {
+        cm1,
+        cm2,
+        cc1,
+        cc2,
+        analog_balance,
+        fm1,
+        fm2,
+        ill1_kelvin,
+        ill2_kelvin,
+    };
+    solve_dng_spec_wb_cam_to_rec2020(&profile, neutral)
+        .unwrap_or([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]])
 }
 
 fn lerp_mat3(a: &[[f32; 3]; 3], b: &[[f32; 3]; 3], t: f32) -> [[f32; 3]; 3] {

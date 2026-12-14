@@ -344,7 +344,7 @@ abstract class AppLocalizations {
   /// No description provided for @lumaCurve.
   ///
   /// In en, this message translates to:
-  /// **'Luminance Curve'**
+  /// **'Energy Curve'**
   String get lumaCurve;
 
   /// No description provided for @totalSourceCoverage.
@@ -530,8 +530,26 @@ abstract class AppLocalizations {
   /// No description provided for @vDirTolerance.
   ///
   /// In en, this message translates to:
-  /// **'Chroma Tolerance'**
+  /// **'D-Chroma Tolerance'**
   String get vDirTolerance;
+
+  /// No description provided for @textureActivation.
+  ///
+  /// In en, this message translates to:
+  /// **'Texture Activation'**
+  String get textureActivation;
+
+  /// No description provided for @textureControl.
+  ///
+  /// In en, this message translates to:
+  /// **'Texture Control'**
+  String get textureControl;
+
+  /// No description provided for @sensitivityCurve.
+  ///
+  /// In en, this message translates to:
+  /// **'Sensitivity Curve'**
+  String get sensitivityCurve;
 
   /// No description provided for @curveA.
   ///
@@ -761,6 +779,24 @@ abstract class AppLocalizations {
   /// **'Film'**
   String get presetHighContrastFilmName;
 
+  /// No description provided for @presetTomatoSoupName.
+  ///
+  /// In en, this message translates to:
+  /// **'Tomato soup'**
+  String get presetTomatoSoupName;
+
+  /// No description provided for @presetGlassRoomName.
+  ///
+  /// In en, this message translates to:
+  /// **'Glass Room'**
+  String get presetGlassRoomName;
+
+  /// No description provided for @presetIndikaName.
+  ///
+  /// In en, this message translates to:
+  /// **'Indika'**
+  String get presetIndikaName;
+
   /// No description provided for @filmModalTitle.
   ///
   /// In en, this message translates to:
@@ -824,7 +860,7 @@ abstract class AppLocalizations {
   /// No description provided for @libraryEmptyTitle.
   ///
   /// In en, this message translates to:
-  /// **'No photos imported yet'**
+  /// **'No photos yet'**
   String get libraryEmptyTitle;
 
   /// No description provided for @libraryEmptySubtitle.
@@ -1109,6 +1145,12 @@ abstract class AppLocalizations {
   /// **'Saved lightplate to {dest}'**
   String presetExportSuccessMsg(String dest);
 
+  /// No description provided for @presetExportFileFailedMsg.
+  ///
+  /// In en, this message translates to:
+  /// **'Saved in app, but failed to export lightplate file: {reason}'**
+  String presetExportFileFailedMsg(String reason);
+
   /// No description provided for @pixelBinningLabel.
   ///
   /// In en, this message translates to:
@@ -1124,19 +1166,19 @@ abstract class AppLocalizations {
   /// No description provided for @pixelBinning2x2.
   ///
   /// In en, this message translates to:
-  /// **'2×2'**
+  /// **'1/4'**
   String get pixelBinning2x2;
 
   /// No description provided for @pixelBinning3x3.
   ///
   /// In en, this message translates to:
-  /// **'3×3'**
+  /// **'1/9'**
   String get pixelBinning3x3;
 
   /// No description provided for @pixelBinning4x4.
   ///
   /// In en, this message translates to:
-  /// **'4×4'**
+  /// **'1/16'**
   String get pixelBinning4x4;
 
   /// No description provided for @defaultBinningLabel.
@@ -1148,7 +1190,7 @@ abstract class AppLocalizations {
   /// No description provided for @defaultBinningAuto12Mp.
   ///
   /// In en, this message translates to:
-  /// **'Auto (2×2 for ≥12MP)'**
+  /// **'Auto (1/4 for >12.5MP)'**
   String get defaultBinningAuto12Mp;
 
   /// No description provided for @defaultBinningHint.
@@ -1174,6 +1216,30 @@ abstract class AppLocalizations {
   /// In en, this message translates to:
   /// **'Assemble'**
   String get generateLightplateBtn;
+
+  /// No description provided for @assembleLightplateTitle.
+  ///
+  /// In en, this message translates to:
+  /// **'Assemble Lightplate'**
+  String get assembleLightplateTitle;
+
+  /// No description provided for @assembleLightplatePrompt.
+  ///
+  /// In en, this message translates to:
+  /// **'Adjust lightplate details further. You cannot return to the pre-assembly state except by undoing.'**
+  String get assembleLightplatePrompt;
+
+  /// No description provided for @clearTemporaryLightplates.
+  ///
+  /// In en, this message translates to:
+  /// **'Clear Temporary Lightplates'**
+  String get clearTemporaryLightplates;
+
+  /// No description provided for @clearTemporaryLightplatesConfirmHint.
+  ///
+  /// In en, this message translates to:
+  /// **'Tap again to clear all'**
+  String get clearTemporaryLightplatesConfirmHint;
 
   /// No description provided for @spectralPointSense.
   ///
@@ -1238,7 +1304,7 @@ abstract class AppLocalizations {
   /// No description provided for @windowsLightplateDirLabel.
   ///
   /// In en, this message translates to:
-  /// **'Lightplate Save Folder'**
+  /// **'Export Folder'**
   String get windowsLightplateDirLabel;
 
   /// No description provided for @windowsLightplateDirReset.
@@ -1246,6 +1312,246 @@ abstract class AppLocalizations {
   /// In en, this message translates to:
   /// **'Reset Default'**
   String get windowsLightplateDirReset;
+
+  /// No description provided for @curveSnapLabel.
+  ///
+  /// In en, this message translates to:
+  /// **'Snap'**
+  String get curveSnapLabel;
+
+  /// No description provided for @residualLightBadge.
+  ///
+  /// In en, this message translates to:
+  /// **'Residual · {layerName}'**
+  String residualLightBadge(String layerName);
+
+  /// No description provided for @residualBottomBadge.
+  ///
+  /// In en, this message translates to:
+  /// **'Transmitted Residual Light'**
+  String get residualBottomBadge;
+
+  /// No description provided for @themeSystem.
+  ///
+  /// In en, this message translates to:
+  /// **'System'**
+  String get themeSystem;
+
+  /// No description provided for @selectAll.
+  ///
+  /// In en, this message translates to:
+  /// **'Select All'**
+  String get selectAll;
+
+  /// No description provided for @importingTitle.
+  ///
+  /// In en, this message translates to:
+  /// **'Importing'**
+  String get importingTitle;
+
+  /// No description provided for @importingProgress.
+  ///
+  /// In en, this message translates to:
+  /// **'Importing {done} / {total}'**
+  String importingProgress(int done, int total);
+
+  /// No description provided for @presetPreviewSourceLabel.
+  ///
+  /// In en, this message translates to:
+  /// **'Cover Preview'**
+  String get presetPreviewSourceLabel;
+
+  /// No description provided for @presetPreviewReference.
+  ///
+  /// In en, this message translates to:
+  /// **'Reference'**
+  String get presetPreviewReference;
+
+  /// No description provided for @presetPreviewCurrentPhoto.
+  ///
+  /// In en, this message translates to:
+  /// **'Current Photo'**
+  String get presetPreviewCurrentPhoto;
+
+  /// No description provided for @presetInvalidPngError.
+  ///
+  /// In en, this message translates to:
+  /// **'This PNG image does not contain lightplate data'**
+  String get presetInvalidPngError;
+
+  /// No description provided for @exportQueueNotificationTitle.
+  ///
+  /// In en, this message translates to:
+  /// **'Photon Meteor Exporting'**
+  String get exportQueueNotificationTitle;
+
+  /// No description provided for @exportQueueNotificationBody.
+  ///
+  /// In en, this message translates to:
+  /// **'{count} remaining to export'**
+  String exportQueueNotificationBody(int count);
+
+  /// No description provided for @exportQueuedMsg.
+  ///
+  /// In en, this message translates to:
+  /// **'Queued {count} photo(s) for background export'**
+  String exportQueuedMsg(int count);
+
+  /// No description provided for @cameraPermissionDenied.
+  ///
+  /// In en, this message translates to:
+  /// **'Camera permission is required'**
+  String get cameraPermissionDenied;
+
+  /// No description provided for @cameraExportSettingsTitle.
+  ///
+  /// In en, this message translates to:
+  /// **'Camera Export Settings'**
+  String get cameraExportSettingsTitle;
+
+  /// No description provided for @cameraButtonTooltip.
+  ///
+  /// In en, this message translates to:
+  /// **'Camera'**
+  String get cameraButtonTooltip;
+
+  /// No description provided for @versionSelectBtn.
+  ///
+  /// In en, this message translates to:
+  /// **'Select Version'**
+  String get versionSelectBtn;
+
+  /// No description provided for @versionSelectTitle.
+  ///
+  /// In en, this message translates to:
+  /// **'Select Version'**
+  String get versionSelectTitle;
+
+  /// No description provided for @versionStatusUpToDate.
+  ///
+  /// In en, this message translates to:
+  /// **'Up to date'**
+  String get versionStatusUpToDate;
+
+  /// No description provided for @versionStatusUpdateAvailable.
+  ///
+  /// In en, this message translates to:
+  /// **'Update available'**
+  String get versionStatusUpdateAvailable;
+
+  /// No description provided for @versionStatusConnectionFailed.
+  ///
+  /// In en, this message translates to:
+  /// **'Unable to connect to GitHub'**
+  String get versionStatusConnectionFailed;
+
+  /// No description provided for @versionDownloadBtn.
+  ///
+  /// In en, this message translates to:
+  /// **'Download'**
+  String get versionDownloadBtn;
+
+  /// No description provided for @versionCurrentTag.
+  ///
+  /// In en, this message translates to:
+  /// **'Current'**
+  String get versionCurrentTag;
+
+  /// No description provided for @versionRetryBtn.
+  ///
+  /// In en, this message translates to:
+  /// **'Retry'**
+  String get versionRetryBtn;
+
+  /// No description provided for @versionEmptyList.
+  ///
+  /// In en, this message translates to:
+  /// **'No releases available'**
+  String get versionEmptyList;
+
+  /// No description provided for @versionDownloadFailed.
+  ///
+  /// In en, this message translates to:
+  /// **'Download or update failed'**
+  String get versionDownloadFailed;
+
+  /// No description provided for @cameraExportPixelsLabel.
+  ///
+  /// In en, this message translates to:
+  /// **'Export Pixels'**
+  String get cameraExportPixelsLabel;
+
+  /// No description provided for @cameraExportPixelsNone.
+  ///
+  /// In en, this message translates to:
+  /// **'None'**
+  String get cameraExportPixelsNone;
+
+  /// No description provided for @cameraExportPixelsHalf.
+  ///
+  /// In en, this message translates to:
+  /// **'Half'**
+  String get cameraExportPixelsHalf;
+
+  /// No description provided for @cameraExportPixelsFull.
+  ///
+  /// In en, this message translates to:
+  /// **'Full'**
+  String get cameraExportPixelsFull;
+
+  /// No description provided for @cameraSettingsResetLabel.
+  ///
+  /// In en, this message translates to:
+  /// **'Reset camera settings'**
+  String get cameraSettingsResetLabel;
+
+  /// No description provided for @cameraFlashNoHardware.
+  ///
+  /// In en, this message translates to:
+  /// **'Flash is not available on this lens'**
+  String get cameraFlashNoHardware;
+
+  /// No description provided for @versionReleaseNotesEmpty.
+  ///
+  /// In en, this message translates to:
+  /// **'No release notes provided'**
+  String get versionReleaseNotesEmpty;
+
+  /// No description provided for @versionCancelTooltip.
+  ///
+  /// In en, this message translates to:
+  /// **'Cancel'**
+  String get versionCancelTooltip;
+
+  /// No description provided for @versionUpdateSuccessTitle.
+  ///
+  /// In en, this message translates to:
+  /// **'Update Successful'**
+  String get versionUpdateSuccessTitle;
+
+  /// No description provided for @versionUpdateSuccessBody.
+  ///
+  /// In en, this message translates to:
+  /// **'Successfully updated to version {version}'**
+  String versionUpdateSuccessBody(String version);
+
+  /// No description provided for @versionUpdateFailedTitle.
+  ///
+  /// In en, this message translates to:
+  /// **'Update Failed'**
+  String get versionUpdateFailedTitle;
+
+  /// No description provided for @versionUpdateFailedBody.
+  ///
+  /// In en, this message translates to:
+  /// **'Failed to update to version {version}: {reason}'**
+  String versionUpdateFailedBody(String version, String reason);
+
+  /// No description provided for @versionUpdateFailedBodyNoReason.
+  ///
+  /// In en, this message translates to:
+  /// **'Failed to update to version {version}. Please try again later.'**
+  String versionUpdateFailedBodyNoReason(String version);
 }
 
 class _AppLocalizationsDelegate

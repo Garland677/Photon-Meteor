@@ -10,10 +10,14 @@ class FilmPresetDialog extends StatefulWidget {
     super.key,
     required this.currentLayers,
     required this.onApplyLayers,
+    this.currentInputLumaCurve,
+    this.currentDynamicRangeStops,
   });
 
   final List<LayerItem> currentLayers;
   final ValueChanged<List<LayerItem>> onApplyLayers;
+  final Curve1D? currentInputLumaCurve;
+  final double? currentDynamicRangeStops;
 
   @override
   State<FilmPresetDialog> createState() => _FilmPresetDialogState();
@@ -66,6 +70,8 @@ class _FilmPresetDialogState extends State<FilmPresetDialog> {
     final updated = await PresetStore.instance.saveAndExportPreset(
       name: name,
       layers: widget.currentLayers,
+      inputLumaCurve: widget.currentInputLumaCurve,
+      dynamicRangeStops: widget.currentDynamicRangeStops,
       exportFilePath: outPath,
     );
     if (!mounted) return;

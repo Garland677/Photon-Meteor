@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<shortcuts xmlns:android="http://schemas.android.com/apk/res/android">
+    <shortcut
+        android:shortcutId="open_camera"
+        android:enabled="true"
+        android:icon="@drawable/ic_shortcut_camera"
+        android:shortcutShortLabel="@string/shortcut_camera_short"
+        android:shortcutLongLabel="@string/shortcut_camera_long">
+        <intent
+            android:action="com.photonmeteor.photon_meteor.ACTION_OPEN_CAMERA"
+            android:targetPackage="com.photonmeteor.photon_meteor"
+            android:targetClass="com.photonmeteor.photon_meteor.MainActivity" />
+    </shortcut>
+</shortcuts>

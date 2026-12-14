@@ -4,6 +4,7 @@ import 'dart:io';
 import 'package:path_provider/path_provider.dart';
 
 import '../models/edit_document.dart';
+import 'app_settings_store.dart';
 import 'library_store.dart';
 import 'photon_bridge.dart';
 import 'storage_service.dart';
@@ -28,7 +29,7 @@ enum ExportFormat {
 class ExportSettings {
   const ExportSettings({
     this.format = ExportFormat.jpeg,
-    this.quality = 92,
+    this.quality = 97,
     this.keepMetadata = true,
     this.keepGps = false,
     this.colorSpace = OutputColorSpace.sRgb,
@@ -70,7 +71,7 @@ class ExportSettings {
 
   factory ExportSettings.fromJson(Map<String, dynamic> json) => ExportSettings(
         format: ExportFormat.fromWire(json['format'] as String?),
-        quality: ((json['quality'] as num?)?.toInt() ?? 92).clamp(10, 100),
+        quality: ((json['quality'] as num?)?.toInt() ?? 97).clamp(10, 100),
         keepMetadata: json['keep_metadata'] as bool? ?? true,
         keepGps: json['keep_gps'] as bool? ?? false,
         colorSpace: OutputColorSpace.fromWire(json['color_space'] as String?),
@@ -90,7 +91,15 @@ class ExportService {
   ExportService._();
   static final ExportService instance = ExportService._();
 
+  static const ExportSettings defaultCameraSettings = ExportSettings(
+    format: ExportFormat.ultraHdrJpeg,
+    quality: 97,
+    keepMetadata: true,
+    keepGps: true,
+  );
+
   ExportSettings? _cachedSettings;
+  ExportSettings? _cachedCameraSettings;
 
   Future<File> _settingsFile() async {
     final docDir = await getApplicationDocumentsDirectory();
@@ -147,14 +156,56 @@ class ExportService {
     } catch (_) {}
   }
 
+  Future<File> _cameraSettingsFile() async {
+    final docDir = await getApplicationDocumentsDirectory();
+    final folder = Directory('${docDir.path}${Platform.pathSeparator}photon_meteor');
+    if (!folder.existsSync()) {
+      folder.createSync(recursive: true);
+    }
+    return File('${folder.path}${Platform.pathSeparator}camera_export_settings.json');
+  }
+
+  Future<ExportSettings> loadCameraSettings({File? overrideFile}) async {
+    if (overrideFile == null && _cachedCameraSettings != null) {
+      return _cachedCameraSettings!;
+    }
+    try {
+      final file = overrideFile ?? await _cameraSettingsFile();
+      if (!file.existsSync()) return defaultCameraSettings;
+      final decoded = jsonDecode(file.readAsStringSync()) as Map<String, dynamic>;
+      final parsed = ExportSettings.fromJson(decoded);
+      if (overrideFile == null) {
+        _cachedCameraSettings = parsed;
+      }
+      return parsed;
+    } catch (_) {
+      return defaultCameraSettings;
+    }
+  }
+
+  Future<void> saveCameraSettings(ExportSettings settings, {File? overrideFile}) async {
+    if (overrideFile == null) {
+      _cachedCameraSettings = settings;
+    }
+    try {
+      final file = overrideFile ?? await _cameraSettingsFile();
+      if (!file.parent.existsSync()) {
+        file.parent.createSync(recursive: true);
+      }
+      file.writeAsStringSync(jsonEncode(settings.toJson()), flush: true);
+    } catch (_) {}
+  }
+
   Future<String> exportSingle({
     required PhotoLibraryItem item,
     required ExportSettings settings,
+    String? readableSourceOverride,
   }) async {
-    final readableSrc = await StorageService.instance.resolveReadablePath(item.sourcePath);
+    final readableSrc = (readableSourceOverride != null && File(readableSourceOverride).existsSync())
+        ? readableSourceOverride
+        : await StorageService.instance.resolveReadablePath(item.sourcePath);
     final baseName = _stripExt(item.displayName);
-    final stamp = DateTime.now().millisecondsSinceEpoch;
-    final outFileName = '${baseName}_pm_$stamp.${settings.format.ext}';
+    final ext = settings.format.ext;
 
     final docJson = item.document.toJsonString();
     final optsJson = settings.toOptionsJson(
@@ -162,8 +213,10 @@ class ExportService {
     );
 
     if (Platform.isAndroid) {
+      final outFileName = '$baseName.$ext';
       final tmpDir = await getTemporaryDirectory();
-      final tmpPath = '${tmpDir.path}${Platform.pathSeparator}$outFileName';
+      final tmpPath =
+          '${tmpDir.path}${Platform.pathSeparator}exp_${DateTime.now().microsecondsSinceEpoch}.$ext';
       final res = await PhotonWorker.instance.exportPhoto(
         srcPath: readableSrc,
         docJson: docJson,
@@ -177,10 +230,14 @@ class ExportService {
         tempPath: tmpPath,
         fileName: outFileName,
         mimeType: settings.format.mimeType,
+        dateTakenMs: item.importedAtMs > 0 ? item.importedAtMs : null,
       );
     } else {
       final dir = settings.windowsOutputDir ??
-          await StorageService.instance.defaultPicturesPhotonMeteorDir();
+          await StorageService.instance.resolveWindowsExportDir(
+            (await AppSettingsStore.instance.load()).windowsLightplateDir,
+          );
+      final outFileName = resolveUniqueFileName(dir, baseName, ext);
       final outPath = '$dir${Platform.pathSeparator}$outFileName';
       final res = await PhotonWorker.instance.exportPhoto(
         srcPath: readableSrc,
@@ -199,5 +256,23 @@ class ExportService {
     final idx = name.lastIndexOf('.');
     if (idx <= 0) return name;
     return name.substring(0, idx);
+  }
+
+  /// Keeps original filename (`name.ext`); if a file with that name already exists in [dirPath],
+  /// appends ` (1)`, ` (2)`, etc. (`name (1).ext`).
+  static String resolveUniqueFileName(String dirPath, String baseName, String ext) {
+    final cleanBase = baseName.trim().isEmpty ? 'photo' : baseName.trim();
+    var candidate = '$cleanBase.$ext';
+    if (!File('$dirPath${Platform.pathSeparator}$candidate').existsSync()) {
+      return candidate;
+    }
+    var index = 1;
+    while (true) {
+      candidate = '$cleanBase ($index).$ext';
+      if (!File('$dirPath${Platform.pathSeparator}$candidate').existsSync()) {
+        return candidate;
+      }
+      index++;
+    }
   }
 }

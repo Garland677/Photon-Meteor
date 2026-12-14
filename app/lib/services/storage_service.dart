@@ -69,28 +69,262 @@ class StorageService {
   }
 
   /// Checks whether the original file/URI still exists and is readable.
+  /// Strictly verifies the real original source (never falls back to temporary cache).
   Future<bool> checkOriginalExists(String sourcePath) async {
     if (sourcePath.startsWith('content://')) {
       if (!Platform.isAndroid) return false;
       try {
         final ok = await _channel.invokeMethod<bool>('checkUriExists', {'uri': sourcePath});
-        if (ok == true) return true;
-      } catch (_) {}
-      return (await _findExistingCachedUriFile(sourcePath)) != null;
+        return ok == true;
+      } catch (_) {
+        return false;
+      }
     }
     return File(sourcePath).existsSync();
   }
 
-  /// Resolves a readable local path for Rust decoding without creating permanent gallery copies.
-  /// For content:// URIs on Android, streams to a temporary cache file (preserving extension) during decode/export.
-  Future<String> resolveReadablePath(String sourcePath) async {
+  /// Queries relative folder path (e.g. `Pictures/Photon Meteor/PMCamera/`) for an Android content:// URI.
+  Future<String?> getUriRelativePath(String sourcePath) async {
     if (!sourcePath.startsWith('content://')) {
       return sourcePath;
+    }
+    if (!Platform.isAndroid) return null;
+    try {
+      final rel = await _channel.invokeMethod<String>('getUriRelativePath', {'uri': sourcePath});
+      if (rel != null && rel.trim().isNotEmpty) {
+        return rel.trim();
+      }
+    } catch (_) {}
+    return null;
+  }
+
+  /// Returns true when [path] points to the private temporary `cache/camera_captures/` directory
+  /// rather than a real user-facing original (such as a `PMCamera` MediaStore content:// URI).
+  static bool isCameraCaptureCachePath(String? path) {
+    if (path == null || path.isEmpty || path.startsWith('content://')) {
+      return false;
+    }
+    final norm = path.replaceAll('\\', '/').toLowerCase();
+    return norm.contains('/camera_captures/');
+  }
+
+  /// Safely removes a single temporary file inside `cache/camera_captures/`.
+  static void deleteCameraCaptureCacheFile(String? path) {
+    if (!isCameraCaptureCachePath(path)) return;
+    try {
+      final f = File(path!);
+      if (f.existsSync()) {
+        f.deleteSync();
+      }
+    } catch (_) {}
+  }
+
+  /// Purges orphaned files inside `cache/camera_captures/` except any paths in [keepPaths]
+  /// (e.g., files currently in use by an active background export task).
+  Future<void> cleanupCameraCaptureCache({
+    Set<String> keepPaths = const <String>{},
+    Duration minAge = const Duration(seconds: 60),
+  }) async {
+    if (!Platform.isAndroid) return;
+    try {
+      final cacheDir = await getTemporaryDirectory();
+      final capDir = Directory('${cacheDir.path}${Platform.pathSeparator}camera_captures');
+      if (!await capDir.exists()) return;
+      final normalizedKeep = keepPaths
+          .where((p) => p.isNotEmpty)
+          .map((p) => p.replaceAll('\\', '/'))
+          .toSet();
+      final now = DateTime.now();
+      await for (final entity in capDir.list()) {
+        if (entity is! File) continue;
+        final norm = entity.path.replaceAll('\\', '/');
+        if (normalizedKeep.contains(norm)) continue;
+        if (minAge > Duration.zero) {
+          try {
+            final modified = await entity.lastModified();
+            if (now.difference(modified) < minAge) {
+              continue;
+            }
+          } catch (_) {}
+        }
+        try {
+          await entity.delete();
+        } catch (_) {}
+      }
+    } catch (_) {}
+  }
+
+  /// Pure path check for whether a path/URI belongs to `Photon Meteor/PMCamera`.
+  static bool pathLooksLikePmCamera(String? rawPath) {
+    if (rawPath == null || rawPath.isEmpty) return false;
+    var norm = rawPath.replaceAll('\\', '/');
+    try {
+      norm = Uri.decodeFull(norm);
+    } catch (_) {}
+    final lower = norm.toLowerCase();
+    return lower.contains('photon meteor/pmcamera') ||
+        lower.contains('/pmcamera/') ||
+        lower.endsWith('/pmcamera');
+  }
+
+  /// Requests Android READ_MEDIA_IMAGES (API 33+) / READ_EXTERNAL_STORAGE (API <=32)
+  /// so MediaStore queries can see all photos in `Pictures/Photon Meteor/PMCamera`.
+  Future<bool> ensureMediaReadPermission() async {
+    if (!Platform.isAndroid) return true;
+    try {
+      final ok = await _channel.invokeMethod<bool>('ensureMediaReadPermission');
+      return ok ?? false;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  /// Scans Android MediaStore for image/RAW URIs inside any `PMCamera` folder.
+  Future<List<String>> scanPmCameraPhotos() async {
+    if (!Platform.isAndroid) return const <String>[];
+    try {
+      final list = await _channel.invokeListMethod<String>('scanPmCameraPhotos');
+      if (list == null) return const <String>[];
+      return list.map((e) => e.trim()).where((e) => e.isNotEmpty).toList();
+    } catch (_) {
+      return const <String>[];
+    }
+  }
+
+  /// Checks whether the imported original resides inside `Pictures/Photon Meteor/PMCamera`.
+  Future<bool> isInPmCameraFolder(String sourcePath) async {
+    if (pathLooksLikePmCamera(sourcePath)) return true;
+    if (sourcePath.startsWith('content://') && Platform.isAndroid) {
+      final rel = await getUriRelativePath(sourcePath);
+      return pathLooksLikePmCamera(rel);
+    }
+    return false;
+  }
+
+  /// Resolves a picker/document URI or file path for a PMCamera photo back to its canonical
+  /// MediaStore `content://media/external/...` URI when available.
+  Future<String?> resolveCanonicalPmCameraUri(String displayName) async {
+    if (!Platform.isAndroid || displayName.trim().isEmpty) return null;
+    try {
+      final uri = await _channel.invokeMethod<String>(
+        'resolveCanonicalPmCameraUri',
+        {'displayName': displayName.trim()},
+      );
+      if (uri != null && uri.trim().isNotEmpty) return uri.trim();
+    } catch (_) {}
+    return null;
+  }
+
+  static bool _isHeicExtension(String path) {
+    final lower = path.toLowerCase();
+    return lower.endsWith('.heic') || lower.endsWith('.heif') || lower.endsWith('.hif');
+  }
+
+  static bool _isHeicMagic(String localPath) {
+    try {
+      final f = File(localPath);
+      if (!f.existsSync()) return false;
+      final raf = f.openSync(mode: FileMode.read);
+      try {
+        final hdr = raf.readSync(16);
+        if (hdr.length < 12) return false;
+        // ISO BMFF box: bytes 4..8 == 'ftyp', bytes 8..12 == brand
+        if (hdr[4] == 0x66 && hdr[5] == 0x74 && hdr[6] == 0x79 && hdr[7] == 0x70) {
+          final brand = String.fromCharCodes(hdr.sublist(8, 12)).toLowerCase();
+          return brand == 'heic' ||
+              brand == 'heix' ||
+              brand == 'hevc' ||
+              brand == 'hevx' ||
+              brand == 'mif1' ||
+              brand == 'msf1';
+        }
+      } finally {
+        raf.closeSync();
+      }
+    } catch (_) {}
+    return false;
+  }
+
+  /// Transparently decodes a local HEIC/HEIF file into a cached lossless PNG via the platform's
+  /// native decoder (Android ImageDecoder / Windows WIC), returning the PNG path for Rust.
+  Future<String> decodeHeicIfNeeded(String localPath) async {
+    if (!_isHeicExtension(localPath) && !_isHeicMagic(localPath)) {
+      return localPath;
+    }
+    if (!Platform.isAndroid && !Platform.isWindows) {
+      return localPath;
+    }
+    final inflightKey = 'heic::$localPath';
+    final inflight = _inflightMaterialize[inflightKey];
+    if (inflight != null) return inflight;
+
+    final future = _decodeHeicSerialized(localPath);
+    _inflightMaterialize[inflightKey] = future;
+    try {
+      return await future;
+    } finally {
+      _inflightMaterialize.remove(inflightKey);
+    }
+  }
+
+  Future<String> _decodeHeicSerialized(String localPath) async {
+    final srcFile = File(localPath);
+    final stat = srcFile.existsSync() ? srcFile.statSync() : null;
+    final sig = '${localPath}_${stat?.size ?? 0}_${stat?.modified.millisecondsSinceEpoch ?? 0}';
+    final cacheDir = await getTemporaryDirectory();
+    final heicDir = Directory('${cacheDir.path}${Platform.pathSeparator}heic_cache');
+    if (!await heicDir.exists()) {
+      await heicDir.create(recursive: true);
+    }
+    final destPng = '${heicDir.path}${Platform.pathSeparator}heic_${_stableHashHex(sig)}.png';
+    final destFile = File(destPng);
+    if (destFile.existsSync() && destFile.lengthSync() > 0) {
+      return destPng;
+    }
+    final decoded = await _channel.invokeMethod<String>('decodeHeicToPng', {
+      'srcPath': localPath,
+      'destPath': destPng,
+    });
+    if (decoded != null && File(decoded).existsSync() && File(decoded).lengthSync() > 0) {
+      return decoded;
+    }
+    throw const FileSystemException('Failed to decode HEIC/HEIF image');
+  }
+
+  /// Resolves a readable local path for Rust decoding without creating permanent gallery copies.
+  /// For content:// URIs on Android, streams to a temporary cache file (preserving extension) during decode/export.
+  /// HEIC/HEIF files are transparently decoded via native platform codecs to cached lossless PNG.
+  /// Deletes any materialized `uri_read` cache copy for [sourcePath] so subsequent reads
+  /// (e.g. opening in EditorPage after multi-frame HDR DNG merge overwrites MediaStore) always
+  /// fetch the fresh merged RAW bytes instead of a stale pre-merge copy.
+  Future<void> invalidateCachedUri(String sourcePath) async {
+    if (!sourcePath.startsWith('content://')) return;
+    try {
+      final cacheDir = await getTemporaryDirectory();
+      final tempDir = Directory('${cacheDir.path}${Platform.pathSeparator}uri_read');
+      if (!await tempDir.exists()) return;
+      final prefix = 'src_${_stableHashHex(sourcePath)}';
+      await for (final ent in tempDir.list()) {
+        if (ent is File) {
+          final base = ent.path.split(Platform.pathSeparator).last;
+          if (base.startsWith(prefix)) {
+            try {
+              await ent.delete();
+            } catch (_) {}
+          }
+        }
+      }
+    } catch (_) {}
+  }
+
+  Future<String> resolveReadablePath(String sourcePath) async {
+    if (!sourcePath.startsWith('content://')) {
+      return decodeHeicIfNeeded(sourcePath);
     }
     final inflight = _inflightMaterialize[sourcePath];
     if (inflight != null) return inflight;
 
-    final future = _resolveContentUriSerialized(sourcePath);
+    final future = _resolveContentUriSerialized(sourcePath).then(decodeHeicIfNeeded);
     _inflightMaterialize[sourcePath] = future;
     try {
       return await future;
@@ -147,16 +381,51 @@ class StorageService {
     required String tempPath,
     required String fileName,
     required String mimeType,
+    String? subDir,
+    int? dateTakenMs,
   }) async {
     final saved = await _channel.invokeMethod<String>('saveToPictures', {
       'tempPath': tempPath,
       'fileName': fileName,
       'mimeType': mimeType,
+      if (subDir != null && subDir.isNotEmpty) 'subDir': subDir,
+      if (dateTakenMs != null && dateTakenMs > 0) 'dateTakenMs': dateTakenMs,
     });
-    return saved ?? 'Pictures/Photon Meteor/$fileName';
+    if (saved != null && saved.isNotEmpty) return saved;
+    if (subDir != null && subDir.isNotEmpty) {
+      return 'Pictures/Photon Meteor/$subDir/$fileName';
+    }
+    return 'Pictures/Photon Meteor/$fileName';
   }
 
-  /// Auto-saves an exported `.pm` packaged lightplate to Android `Download/Photon Meteor/Lightplates/`.
+  /// Saves a packaged `.png` lightplate into Android `Pictures/Photon Meteor/Lightplates/`
+  /// via the proven MediaStore.Images pipeline (zero storage permissions needed on Android 10+).
+  Future<String> saveLightplatePngToAndroidPictures({
+    required String fileName,
+    required Uint8List pngBytes,
+  }) async {
+    final tempDir = await getTemporaryDirectory();
+    final tmpPath =
+        '${tempDir.path}${Platform.pathSeparator}lp_${DateTime.now().microsecondsSinceEpoch}.png';
+    final tmpFile = File(tmpPath);
+    await tmpFile.writeAsBytes(pngBytes, flush: true);
+    try {
+      return await saveExportedToPictures(
+        tempPath: tmpPath,
+        fileName: fileName,
+        mimeType: 'image/png',
+        subDir: 'Lightplates',
+      );
+    } finally {
+      if (await tmpFile.exists()) {
+        try {
+          await tmpFile.delete();
+        } catch (_) {}
+      }
+    }
+  }
+
+  /// Auto-saves a legacy `.pm` packaged lightplate to Android `Download/Photon Meteor/Lightplates/`.
   Future<String> savePresetToAndroidDownloads({
     required String fileName,
     required String content,
@@ -168,35 +437,8 @@ class StorageService {
     return saved ?? 'Download/Photon Meteor/Lightplates/$fileName';
   }
 
-  /// Default Windows directory for saving exported `.pm` lightplate presets: system Downloads folder.
-  Future<String> defaultWindowsLightplateDir() async {
-    try {
-      final dl = await getDownloadsDirectory();
-      if (dl != null) {
-        if (!await dl.exists()) {
-          await dl.create(recursive: true);
-        }
-        return dl.path;
-      }
-    } catch (_) {}
-    final home = Platform.environment['USERPROFILE'] ?? '';
-    if (home.isNotEmpty) {
-      final dl = Directory('$home${Platform.pathSeparator}Downloads');
-      if (!await dl.exists()) {
-        await dl.create(recursive: true);
-      }
-      return dl.path;
-    }
-    final docs = await getApplicationDocumentsDirectory();
-    if (!await docs.exists()) {
-      await docs.create(recursive: true);
-    }
-    return docs.path;
-  }
-
-  /// Resolves the active Windows directory for saving `.pm` lightplate presets, falling back
-  /// to [defaultWindowsLightplateDir] when [configuredDir] is empty or unavailable.
-  Future<String> resolveWindowsLightplateDir(String? configuredDir) async {
+  /// Resolves the unified Windows export directory (`Pictures\Photon Meteor` by default).
+  Future<String> resolveWindowsExportDir(String? configuredDir) async {
     final trimmed = configuredDir?.trim();
     if (trimmed != null && trimmed.isNotEmpty) {
       try {
@@ -207,7 +449,46 @@ class StorageService {
         return dir.path;
       } catch (_) {}
     }
-    return defaultWindowsLightplateDir();
+    try {
+      final base = await defaultPicturesPhotonMeteorDir();
+      if (base.isNotEmpty && base != 'Pictures/Photon Meteor') {
+        return base;
+      }
+    } catch (_) {}
+    final docs = await getApplicationDocumentsDirectory();
+    final fallback = Directory('${docs.path}${Platform.pathSeparator}Photon Meteor');
+    if (!await fallback.exists()) {
+      await fallback.create(recursive: true);
+    }
+    return fallback.path;
+  }
+
+  /// Default Windows directory for saving exported `.png` lightplate presets:
+  /// `<ExportDir>/Lightplates` (default `Pictures\Photon Meteor\Lightplates`).
+  Future<String> defaultWindowsLightplateDir() async {
+    final base = await resolveWindowsExportDir(null);
+    final lpDir = Directory('$base${Platform.pathSeparator}Lightplates');
+    if (!await lpDir.exists()) {
+      await lpDir.create(recursive: true);
+    }
+    return lpDir.path;
+  }
+
+  /// Resolves the active Windows directory for saving `.png` lightplate presets as a `Lightplates`
+  /// subfolder inside the unified export folder ([configuredDir] or `Pictures\Photon Meteor`).
+  Future<String> resolveWindowsLightplateDir(String? configuredDir) async {
+    final base = await resolveWindowsExportDir(configuredDir);
+    final norm = base.replaceAll(RegExp(r'[/\\]+$'), '');
+    final lower = norm.toLowerCase();
+    final targetPath = (lower.endsWith('${Platform.pathSeparator}lightplates') ||
+            lower.endsWith('/lightplates'))
+        ? norm
+        : '$norm${Platform.pathSeparator}Lightplates';
+    final dir = Directory(targetPath);
+    if (!await dir.exists()) {
+      await dir.create(recursive: true);
+    }
+    return dir.path;
   }
 
   /// Launches Android's official Photo Picker (`ACTION_PICK_IMAGES`).
@@ -222,6 +503,10 @@ class StorageService {
     }
   }
 
+  /// Bump whenever `assets/reference/standard.png` is replaced so all reference-based
+  /// lightplate covers (including all built-in lightplates) automatically regenerate.
+  static const int kEmbeddedReferenceVersion = 1;
+
   /// Ensures the embedded reference image (`assets/reference/standard.png`) is extracted to app
   /// documents directory and returns its readable absolute path.
   Future<String> ensureEmbeddedReferencePath() async {
@@ -233,11 +518,77 @@ class StorageService {
       await refDir.create(recursive: true);
     }
     final outFile = File('${refDir.path}${Platform.pathSeparator}standard.png');
+    final verFile = File('${refDir.path}${Platform.pathSeparator}standard.version');
+    int? storedVer;
+    try {
+      if (await verFile.exists()) {
+        storedVer = int.tryParse((await verFile.readAsString()).trim());
+      }
+    } catch (_) {}
     final data = await rootBundle.load('assets/reference/standard.png');
     final bytes = data.buffer.asUint8List(data.offsetInBytes, data.lengthInBytes);
-    if (!await outFile.exists() || await outFile.length() != bytes.length) {
+    if (!await outFile.exists() ||
+        await outFile.length() != bytes.length ||
+        storedVer != kEmbeddedReferenceVersion) {
       await outFile.writeAsBytes(bytes, flush: true);
+      try {
+        await verFile.writeAsString('$kEmbeddedReferenceVersion', flush: true);
+      } catch (_) {}
     }
     return outFile.path;
+  }
+
+  /// Batch-deletes MediaStore URIs or local files in PMCamera.
+  /// On Android 11+, merges any non-owned URIs into a single system MediaStore.createDeleteRequest prompt.
+  /// Returns the subset of original input strings whose backing files are confirmed deleted (or already absent).
+  Future<Set<String>> deleteAndroidMediaUris(List<String> urisOrPaths) async {
+    final cleaned = urisOrPaths.map((e) => e.trim()).where((e) => e.isNotEmpty).toList();
+    if (cleaned.isEmpty) return const <String>{};
+    if (Platform.isAndroid) {
+      try {
+        final res = await _channel.invokeListMethod<String>(
+          'deleteMediaUris',
+          {'uris': cleaned},
+        );
+        if (res != null) {
+          return res.toSet();
+        }
+      } catch (_) {}
+      return const <String>{};
+    }
+    final deleted = <String>{};
+    for (final p in cleaned) {
+      try {
+        final f = File(p);
+        if (!f.existsSync()) {
+          deleted.add(p);
+        } else {
+          f.deleteSync();
+          deleted.add(p);
+        }
+      } catch (_) {}
+    }
+    return deleted;
+  }
+
+  /// Deletes a MediaStore URI or local file created by Photon Meteor (e.g., camera-captured DNG).
+  Future<bool> deleteAndroidMediaUri(String uriOrPath) async {
+    if (uriOrPath.isEmpty) return false;
+    if (Platform.isAndroid && uriOrPath.startsWith('content://')) {
+      try {
+        final ok = await _channel.invokeMethod<bool>('deleteMediaUri', {'uri': uriOrPath});
+        return ok ?? false;
+      } catch (_) {
+        return false;
+      }
+    }
+    try {
+      final f = File(uriOrPath);
+      if (f.existsSync()) {
+        f.deleteSync();
+        return true;
+      }
+    } catch (_) {}
+    return false;
   }
 }

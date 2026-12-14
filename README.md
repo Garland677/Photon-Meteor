@@ -1,9 +1,9 @@
 <div align="center">
   <img src="docs/assets/icon.png" alt="Photon Meteor Icon" width="96" />
   <h1>Photon Meteor (光子流星)</h1>
-  <p><strong>Forward Physical-Spectral Photo Grading Pipeline for Android &amp; Windows</strong></p>
+  <p><strong>Forward Physical-Spectral Photo Grading Pipeline &amp; RAW Camera for Android &amp; Windows</strong></p>
   <p>
-    <img alt="Version" src="https://img.shields.io/badge/version-1.0.0-blue.svg" />
+    <img alt="Version" src="https://img.shields.io/badge/version-1.2.2-blue.svg" />
     <img alt="License" src="https://img.shields.io/badge/License-CC%20BY--NC--SA%204.0-lightgrey.svg" />
     <img alt="Platforms" src="https://img.shields.io/badge/Platforms-Android%20(arm64)%20%7C%20Windows%20(x64)-success.svg" />
   </p>
@@ -15,114 +15,153 @@
 ---
 <img width="3840" height="2112" alt="2026-12-07_00-20-41" src="https://github.com/user-attachments/assets/723b9f36-af3e-4667-81fa-bbc685bb4765" />
 
-## 1. Design Philosophy & Lightplate Pipeline
-
-### Acknowledgments & Spectral Upsampling Foundation
-Photon Meteor gratefully acknowledges **SpektraFilm** for inspiring its RGB-to-spectrum upsampling approach. In the **Restore** stage, input images (RAW/DNG or SDR) are decoded and linearized into wide-gamut Linear Rec.2020. Each pixel is then upsampled into a continuous 32-band physical spectrum spanning **380–780 nm** (via Mallett–Yuksel smooth partition-of-unity basis functions combined with non-negative wide-gamut Rec.2020 convex blending under CIE D65).
+## 1. Design Philosophy, Lightplate Pipeline & Acknowledgments
 
 ### The Lightplate Paradigm: Virtual Laser → Virtual Ideal Sensor
 Unlike conventional film-emulation tools, **Photon Meteor is NOT a film stock simulator**:
 - It does **not** rely on real film stock densitometry measurements, silver-halide **grain**, **negatives**, **enlargers**, **photographic paper**, or **scanner** emulation.
 - Instead, its core **Lightplate (光片层)** performs forward photochemical spectral propagation directly in the digital domain:
-  1. **Top-Down Spectral Penetration**: Incident 32-band light enters from the top of the user-assembled layer stack and passes sequentially through **Filter Layers** and **Chromogenic Layers**.
-  2. **Absorption, Stray-Light Screening & Inhibition**: Each layer absorbs energy within its configured source bands, screens out-of-band stray light, and triggers intra-layer / inter-layer photochemical inhibition (including **V-DIR** chromatic directional inhibition).
-  3. **Virtual Laser Emission → Virtual Sensor Capture**: Rather than forming negative dye density to be printed onto paper, each chromogenic layer immediately converts its inhibited latent excitation into pure digital emission via **Curve A** (intensity) and **Curve B** (output wavelength hue)—conceptually acting as a **virtual laser** illuminating a **virtual ideal sensor**.
-
-This yields a clean, grain-free, fully modular **Lightplate rendering pipeline** that achieves film-like tonal roll-off, rich color separation, and highlight halation/glow without negative-to-positive physical losses.
+  1. **Continuous 32-Band Spectral Reconstruction**: Input images (`RAW/DNG`, `HEIC/HEIF`, `JPG/PNG/TIFF`, or multi-frame `Camera2 HDR RAW`) are decoded and linearized into wide-gamut Linear Rec.2020. Each pixel is upsampled into a continuous 32-band spectrum spanning **380–780 nm** via a precomputed **32×32×32 maximum-smoothness convex-QP direct-reflectance LUT** (using exact bilinear Duffy chromaticity mapping under CIE D65), eliminating sRGB boundary cliffs and chroma speckling.
+  2. **Top-Down Spectral Penetration**: Incident 32-band light enters from the top of the user-assembled stack and passes sequentially through **Filter Layers** and **Chromogenic Layers**, modulated by per-source **Sensitivity Curves** and **Energy Curve**.
+  3. **Absorption, Stray-Light Screening & Inhibition**: Each layer absorbs energy within its configured source bands, screens out-of-band stray light, and triggers intra-layer / inter-layer photochemical inhibition (including **V-DIR** directional inhibition and 6-band self-guided spatial-frequency **Texture Activation**).
+  4. **Virtual Laser Emission → Virtual Ideal Sensor**: Rather than forming negative dye density to be printed onto paper, each chromogenic layer immediately converts its inhibited latent excitation into pure digital emission via **Curve A** (intensity) and **Curve B** (closed-loop visible hue)—conceptually acting as a **virtual laser** illuminating a **virtual ideal sensor** with **3–32 EV Dynamic Range** AgX-inspired display rendering.
 
 ```mermaid
 flowchart TD
-    A["Input Image (RAW / DNG / JPG / PNG)"] --> B["Restore Stage (Linear Rec.2020, WB, Binning, Highlights/Shadows, Luma Curve)"]
-    B --> C["32-Band Spectral Upsampling (380-780 nm, Inspired by SpektraFilm)"]
-    C --> D["Lightplate Stack (Top-Down Penetration)"]
-    subgraph D ["Imaging Stage: Modular Lightplate"]
+    A["Input (RAW / DNG / HEIC / JPG / PNG or Android Camera2 HDR RAW)"] --> B["Restore Stage (Linear Rec.2020, Bradford WB, Anti-Aliased Binning, 2D Guided Highlights/Shadows)"]
+    B --> C["32-Band Spectral Upsampling (380-780 nm, 32x32x32 Max-Smoothness Direct-Reflectance LUT)"]
+    C --> D["Imaging Stage: Modular Lightplate & Style Stack (PNG Cover Packaged)"]
+    subgraph D ["Imaging Stage: Lightplate & Style Tools"]
         direction TB
-        D1["Filter Layer (Spectral Absorption Curve, Scattering, Reflection)"]
-        D2["Chromogenic Layer (Wavelengths W, Absorption, Stray-Light Screening)"]
-        D3["Photochemical Inhibition (Self / Adjacent / Cross / V-DIR)"]
-        D4["Virtual Laser Output (Curve A Intensity + Curve B Hue + Softness + Gain)"]
-        D1 --> D2 --> D3 --> D4
+        D0["Lightplate Global (Energy Curve, 3-32 EV Dynamic Range, Style Tools Stack)"]
+        D1["Filter Layer (Filter Absorption Curve, 4-Level Moffat Scattering, Reflection)"]
+        D2["Chromogenic Layer (Sources W, Sensitivity Curve, Absorption, Stray-Light Screening)"]
+        D3["Photochemical Inhibition (Self / Adjacent / Cross, V-DIR, 6-Band Texture Activation)"]
+        D4["Virtual Laser Output (Merged A/B Dual Curves, Output Softness, Gain 0-4.0)"]
+        D0 --> D1 --> D2 --> D3 --> D4
     end
     D --> E["Additive Virtual Laser Rec.2020 Signal"]
-    E --> F["Virtual Ideal Sensor - Projection Stage (Auto Exposure, Dynamic Range, Crop/Distortion, Color Space)"]
-    F --> G["Final Output (PNG / TIFF / JPG / Ultra HDR GainMap / JIF)"]
+    E --> F["Virtual Ideal Sensor - Projection Stage (Auto Exposure, Projection EV, Crop/Distortion, Color Space)"]
+    F --> G["Background Export Queue (JPG / PNG / 8 & 16-bit TIFF / Ultra HDR GainMap JPG)"]
 ```
+
+### Built-in Lightplate Presets (v1.2.2)
+Photon Meteor ships with 5 built-in Style-type lightplates ready for grading and live Camera2 preview:
+- **Natural (`自然`)**: Neutral, color-accurate spectral baseline.
+- **Film (`胶片`)**: Classic balanced contrast and restrained inter-layer chromatic inhibition.
+- **Tomato soup (`番茄汤`)**: Warm, vibrant, present-tense tonality with gently lifted blacks.
+- **Indika (`印蒂卡`)**: Cool, austere snow-world baseline paired with restrained warm skin-tone contrast.
+- **Glass Room (`玻璃房`)**: Clean, transparent, crystalline light transmission with faithful clarity.
+
+### Acknowledgments & Scientific References
+Photon Meteor builds upon established research across spectral rendering, burst photography, image filtering, and color science (all compute kernels and pipelines are independently implemented in Rust/WGSL/Dart):
+- **Open-Source & Color Engineering Inspiration**:
+  - **SpektraFilm / `agx-emulsion`**: Inspired Photon Meteor's RGB-to-spectrum upsampling concept and inter-layer DIR inhibition architecture.
+  - **AgX Display Rendering Transform** (Troy Sobotka et al.): Gamut-preserving inset/outset matrix and smooth highlight roll-off in the Virtual Ideal Sensor stage.
+- **Spectral Upsampling & Colorimetry**:
+  - **W. Jakob & J. Hanika (2019)**, *"A Low-Dimensional Function Space for Efficient Spectral Upsampling"*, *Computer Graphics Forum (Eurographics)* — Foundation for smooth wide-gamut spectral upsampling.
+  - **I. Mallett & C. Yuksel (2019)**, *"Spectral Primary Decomposition for Rendering with sRGB Reflectance"*, *EGSR 2019* — Smooth partition-of-unity spectral reflectance decomposition reference.
+  - **B. Kang et al. (2002)** & **K. M. Lam (1985, Bradford CAT)** — Planckian locus estimation and chromatic adaptation transform in Linear Rec.2020.
+  - **CIE 1931 2° / CIE D65** & **CIE 1976 L\*** — Spectral projection, white-point locus intersection eyedropper, and perceptually uniform slider track visualization.
+- **Burst HDR RAW Merging & Bayer Demosaicing**:
+  - **S. W. Hasinoff et al. (2016)**, *"Burst Photography for High Dynamic Range and Low-Light Imaging on Mobile Cameras"*, *ACM Transactions on Graphics (SIGGRAPH Asia 2016)* (HDR+) — Multi-frame Bayer RAW pyramid alignment and 8×8 frequency-domain DCT Wiener fusion pipeline in the Android Camera2 HDR mode.
+  - **H. S. Malvar, L. He & R. Cutler (2004)**, *"High-Quality Linear Interpolation for Demosaicing of Bayer-Patterned Color Images"*, *IEEE ICASSP 2004* & **J. F. Hamilton & J. E. Adams (1997)** — Edge-directed, anti-ringing 5×5 Bayer RAW demosaicing.
+  - **D. P. Mitchell & A. N. Netravali (1988)**, *"Reconstruction Filters in Computer-Graphics"*, *ACM SIGGRAPH 1988* — Separable anti-aliased linear spatial binning (`1/4`, `1/9`, `1/16`) during RAW decode.
+- **Edge-Aware Filtering, Spatial Frequency & Optical Scattering**:
+  - **K. He, J. Sun & X. Tang (2010 / 2013)**, *"Guided Image Filtering"*, *ECCV 2010 / IEEE TPAMI 2013* — Edge-preserving 2D guided base-detail separation for halo-free Highlights/Shadows recovery and the 6-band fast self-guided pyramid powering **Texture Activation**.
+  - **A. F. J. Moffat (1969)**, *"A Theoretical Investigation of Focal Stellar Images in the Photographic Emulsion"*, *Astronomy & Astrophysics* — Heavy-tailed 4-level multiscale optical scattering PSF in Filter Layers.
+- **Curve Mathematics & HDR Encoding**:
+  - **E. Catmull & R. Rom (1974)** / **F. N. Fritsch & R. E. Carlson (1980)** — Mirror-symmetric monotone cubic Hermite splines across all curve editors, plus **Ramer–Douglas–Peucker (1972 / 1973)** curve simplification when assembling Style stacks into editable control points.
+  - **ISO/IEC 21496-1 & Google Ultra HDR v1** — Pure-Rust lossless Ultra HDR GainMap JPG encoding.
 
 ---
 
 ## 2. Editor UI Terminology Reference
 
-The Photon Meteor editor workspace divides the entire physical-spectral workflow into three main tabs on the right panel: **Restore**, **Imaging**, and **Projection**.
+Photon Meteor features a responsive **landscape and portrait** workspace, achromatic brushed-metal themes (**System / Light / Dark**), **CIE L\* real-time physical slider visualizations**, unified **300 ms long-press** (equivalent to right-click on desktop), drag-away / right-click gesture cancellation, **Side-by-Side (SBS)** comparison, and a **2× corner loupe eyedropper**. The right/bottom grading panel is organized into **Restore**, **Imaging**, and **Projection**.
 
 ### 2.1 Restore (`还原`)
 Prepares the raw physical light field before it enters the Lightplate stack.
 
 | Term | Meaning |
 | :--- | :--- |
-| **Exposure Metering (`光强测光`)** | Controls initial linear light calibration before Restore adjustments: **Average Metering (`平均测光`)** auto-normalizes scene luminance; **Original (`原始光强`)** preserves raw decoded exposure. |
+| **Exposure Metering (`光强测光`)** | Controls initial linear light calibration: **Average Metering (`平均测光`)** auto-normalizes scene luminance; **Original (`原始光强`)** preserves raw decoded exposure. |
 | **Light Intensity (EV) (`光强 (EV)`)** | Linear exposure compensation (`-8.0` to `+8.0 EV`) applied to the incident light field. |
-| **Temperature (`色温`)** | Warm/cool white balance shift along the Planckian/chromatic axis (`-100` to `+100`). |
+| **Temperature (`色温`)** | Warm/cool white balance shift along the Planckian/Bradford axis (`-100` to `+100`). |
 | **Tint (`色调`)** | Green/magenta white balance shift perpendicular to Temperature (`-100` to `+100`). |
-| **Highlights (`高光补偿`)** | Edge-preserving highlight recovery/compression using 2D guided base-detail separation to prevent halo artifacts. |
+| **Highlights (`高光补偿`)** | Halo-free, edge-preserving highlight recovery/compression using 2D guided base-detail separation. |
 | **Shadows (`阴影补偿`)** | Edge-preserving shadow lift/compression in the linear domain. |
-| **Pixel Binning (`像素合并`)** | Bayer/sensor spatial binning during RAW decode (`Orig`, `2×2`, `3×3`, `4×4`), trading spatial resolution for significantly cleaner deep-shadow chroma noise. |
-| **Luminance Curve (`明度曲线`)** | Custom 1D exposure-to-exposure (`EV -> EV`) PCHIP spline applied to input luminance before spectral upsampling. |
+| **Pixel Binning (`像素合并`)** | Anti-aliased Mitchell–Netravali Bayer binning during RAW decode (`Orig`, `1/4`, `1/9`, `1/16`), with optional automatic `1/4` binning for `>12.5 MP` photos, trading spatial resolution for cleaner deep-shadow chroma noise. |
 
 ### 2.2 Imaging (`成像`)
-Defines how incident spectra interact with the Lightplate layers and emit virtual laser signals.
+Defines how incident spectra interact with the Lightplate stack, global lightplate curves, Style tools, and virtual laser emission. *(Since v1.2.0, **Energy Curve** and **Dynamic Range** reside in Imaging and are packaged directly inside lightplates.)*
 
-#### A. Full-Spectrum Lightplate Setup (`全光谱自适应初始化`) & Lightplate Management
+#### A. Full-Spectrum Setup (`全光谱自适应初始化`), Style Tools & Packaged Lightplates
 | Term | Meaning |
 | :--- | :--- |
-| **Style (`风格`)** | Initialization baseline when assembling a new Lightplate: **Film (`胶片`)** applies S-curve contrast and inter-layer inhibition; **Natural (`自然`)** produces neutral, color-accurate emission. |
-| **Sense Point (`感色点`)** | Primary spectral anchor (`380–780 nm`) that spawns a Chromogenic Layer in the assembled Lightplate. |
-| **Sense Points Order (`感色点排序`)** | Defines top-to-bottom penetration order of chromogenic layers; upper layers absorb light before lower layers receive it. |
-| **Exclude Point / Excluded Bands (`排斥点 / 排斥波段`)** | Marks unwanted spectral bands on the spectrum wheel so neighboring Sense Points narrow their Voronoi tolerance and exclude those wavelengths. |
-| **Wavelength / Tolerance (`波长 / 容差`)** | Center wavelength (`nm`) and relative bandwidth weight of each keypoint on the setup spectrum bar. |
-| **Assemble (`拼装`)** | Converts the wheel keypoints into an editable stack of Chromogenic Layers. |
-| **Total Source Coverage (`总来源波长覆盖`)** | Top summary bar showing the combined spectral coverage of all visible Chromogenic Layers. |
-| **Temporary / Packaged Lightplates (`临时光片 / 封装光片 .pm`)** | **Temporary** snapshots keep quick in-session Lightplate states; **Packaged (`.pm`)** saves/imports portable JSON Lightplate presets across photos and devices. |
+| **Sense / Style Sub-Tabs (`感光 / 风格`)** | Before assembling into individual layers, switch between **Sense** (spectral band anchors & excludes) and **Style** (high-level unified Style cards). |
+| **Sense Point / Excluded Bands (`感色点 / 排斥波段`)** | Spectral anchors (`380–780 nm`) dragged along a linear spectrum ribbon in top-down penetration order; **Exclude** markers notch out unwanted bands and split adjacent sense regions without forcing full-spectrum coverage, preserving cleaner band separation. |
+| **Assemble (`拼装`)** | Converts the Sense & Style stack into an editable stack of Chromogenic Layers (fitting 129-point stacked curves into clean draggable control points). |
+| **Total Source Coverage (`总来源波长覆盖`)** | Persistent spectral bar showing the true absorption utilization of all visible Chromogenic Layers. |
+| **Energy Curve (`能量曲线`)** | Global `EV -> EV` PCHIP energy curve applied prior to spectral upsampling (defaults to 3 control points; packaged with the lightplate). |
+| **Dynamic Range (EV) (`宽容度 (档位)`)** | Controls highlight shoulder roll-off and contrast latitude (`3.0–32.0 EV`, default `11.0 EV`) of the Virtual Ideal Sensor; packaged with the lightplate. |
+| **Style Cards (`风格0`, `风格1`, …)** | Unified fast-grading cards prior to assembly (long-press the eye icon to preview up to that card):<br>• **Eyedropper (`吸管工具`)**: Samples wavelength & luminance EV directly from the unstyled sensitized render via a 2× loupe.<br>• **Wavelength (`波长选择`)**: Composite range slider with toggleable asymmetric left/right tolerances & softness.<br>• **Purify Strength (`纯化强度`)**: Cooperatively optimizes absorption and stray-light tolerance under D65 white-balance lock.<br>• **Vividness / Fade Control (`显色控制 / 褪色控制`)**: Dual sliders (strength + color bias) regulating inter-layer and self-inhibition with optional hue pull.<br>• **Texture Control (`纹理控制`)**: Frequency-selective texture curve driving underlying Chromogenic **Texture Activation** at the chosen wavelength.<br>• **Luminance (`明度选择`)**: Asymmetric range slider dynamically anchored to the photo's real EV span.<br>• **Color Enhance (`色彩增强`)**: Luminance-preserving complementary color boost/attenuation.<br>• **Color Warp (`色彩扭曲`)**: Circular hue rotation (`-180°` to `+180°`) free of rainbow wrap banding. |
+| **Temporary / Packaged Lightplates** | **Temporary** snapshots save in-session states; **Packaged Lightplates** distinguish **Style-type** (un-assembled Sense + Style stack) and **Imaging-type** (assembled layer stack), embedding lossless metadata into **PNG files with customizable cover previews** (backward-compatible with `.pm` files) stored under `Lightplates/`. |
 
 #### B. Chromogenic Layer (`显色层`)
 | Term | Meaning |
 | :--- | :--- |
-| **Source Wavelengths (W) (`来源波长 (W)`)** | One or more target spectral bands (`Wavelength nm`, `Tolerance nm`, `Softness`) to which this layer responds. |
-| **Eyedropper (`吸管取色`)** | Displays the **actual incident light arriving at this layer** (after upper layers have absorbed their share) so you can tap/drag on the image to pick a precise `W` wavelength. |
-| **Absorption (`吸收率`)** | Fraction of matched incident energy absorbed into this layer's latent excitation (`0.0–1.0`), reducing what passes to layers below. |
-| **Stray Light Tolerance (`杂光容差`)** | Spectral bandwidth margin (shown by the amber bar beneath `W`) used to distinguish pure target light from off-band stray light. |
-| **Stray Light Permeability (`杂光透性`)** | Controls how strongly out-of-band stray light bypasses absorption (`1.0` = stray light passes cleanly through without contaminating this layer). |
-| **Inhibition Tolerance (`抑制容差`)** | Threshold sensitivity controlling how easily accumulated excitation triggers photochemical suppression. |
-| **Self Inhibition (`本层抑制`)** | Suppresses this layer's own emission in high-excitation areas to tame over-saturation or highlight clipping. |
-| **Adjacent Inhibition (`邻层抑制`)** | Inhibits neighboring layers above/below in the stack when **V-DIR** is off. |
-| **Cross Inhibition (`跨层抑制`)** | Inhibits non-adjacent distant layers in the stack when **V-DIR** is off. |
-| **V-DIR (`显色抑制开关`)** | **Visual Directional Inhibition**: When enabled, replaces fixed Adjacent/Cross sliders with unified directional **Chroma Inhibition (`显色抑制`)** and **Chroma Tolerance (`显色容差`)** driven by layer spectral distance and gain. |
-| **Curve A — Intensity (`曲线 A：光强输出`)** | `EV -> EV` emission transfer curve shaping contrast and tonal response of this layer's virtual laser output. |
-| **Curve B — Output Color (`曲线 B：输出颜色`)** | `EV -> Hue` curve mapping excitation intensity to output spectral hue (`380–780 nm` + magenta loop), enabling split-toning or highlight hue shifts per layer. |
-| **Output Wavelength Softness (`输出波长柔性`)** | Controls spectral purity vs. broad pastel softness of the emitted virtual laser color (inside Curve B editor). |
-| **Gain (`增益`)** | Output emission multiplier (`0.0–2.0`) for the layer's virtual laser signal. |
+| **Source Wavelengths (W) (`来源波长 (W)`)** | One or more target spectral bands (`Wavelength nm`, asymmetric `Tolerance nm`, `Softness`) plus a per-source **Sensitivity Curve (`感光曲线`)** shaping spectral response across the band. |
+| **Eyedropper & Residual Preview (`吸管取色 / 长按眼睛看余光`)** | Eyedropper shows the **incident light arriving at this layer**; long-pressing a layer's eye icon previews **Residual Light (`余光`)** transmitted through that layer in real time. |
+| **Absorption (`吸收率`)** | Fraction of matched incident energy absorbed into this layer's latent excitation (`0.0–1.0`). |
+| **Stray Light Tolerance / Permeability (`杂光容差 / 杂光透性`)** | Spectral margin (amber bar) and bypass ratio (`0.0–1.0`) controlling how out-of-band stray light passes cleanly to lower layers. |
+| **Inhibition Tolerance (`抑制容差`)** | Threshold sensitivity controlling how easily excitation triggers photochemical suppression. |
+| **Self / Adjacent / Cross Inhibition (`本层 / 邻层 / 跨层抑制`)** | Suppresses high-excitation output within the same layer, neighboring layers, or non-adjacent distant layers (when V-DIR is off). |
+| **V-DIR (`显色抑制开关`)** | **Visual Directional Inhibition**: Replaces fixed Adjacent/Cross sliders with unified **Chroma Inhibition (`显色抑制`)** and **D-Chroma Tolerance (`D显色容差`)** driven by output hue distance and gain. |
+| **Texture Activation (`纹理激活`)** | 6-band log-spaced spatial-frequency curve (`y < 1.0` releases self-layer inhibitor; `y > 1.0` releases V-DIR inter-layer inhibitor) powered by a fast self-guided pyramid. |
+| **Merged A/B Dual Curves (`A/B 合并双曲线编辑器`)** | Edits **Curve A (Intensity, `EV -> EV`)** and **Curve B (Output Color, `EV -> Hue` full closed visible loop)** in one overlay with optional X-axis **Snap (`吸附`)** and 3 default control points. |
+| **Output Wavelength Softness (`输出波长柔性`)** | Controls spectral purity vs. broad pastel softness of emitted virtual laser light (inside Curve B editor). |
+| **Gain (`增益`)** | Output emission multiplier (`0.0–4.0`) for the layer's virtual laser signal. |
 
 #### C. Filter Layer (`滤镜层`)
 | Term | Meaning |
 | :--- | :--- |
-| **Filter Absorption Curve (`滤色吸收曲线`)** | `Wavelength -> Attenuation` curve (`380–780 nm`) acting as an optical color filter at its position in the stack. |
-| **Scattering (`散射`)** | Physically inspired Moffat-kernel optical bloom/halation applied at this optical plane without blurring fine edges. |
-| **Reflection (`反射`)** | Simulates internal optical back-reflection flare across the filter plane. |
+| **Filter Absorption Curve (`滤色吸收曲线`)** | `Wavelength -> Attenuation` curve (`380–780 nm`) acting as a pure optical color filter. |
+| **Scattering (`散射`)** | 4-level heavy-tailed Moffat optical bloom/halation without blurring fine edges. |
+| **Reflection (`反射`)** | Internal optical back-reflection flare across the filter plane. |
 
 ### 2.3 Projection (`投影`)
-Models the **Virtual Ideal Sensor** capturing the combined virtual laser output.
+Models the **Virtual Ideal Sensor** geometry, exposure trim, color encoding, and queued export.
 
 | Term | Meaning |
 | :--- | :--- |
-| **Auto Exposure Calibration (`自动曝光标定`)** | **Follow Restore (`沿用还原`)** inherits Restore metering; **Mid-Grey Perceptual (`中灰感知`)** calibrates exposure via a virtual 18% grey card solver; **Average Metering (`平均测光`)** normalizes mean frame energy. |
-| **Projection Exposure (EV) (`投影曝光 (EV)`)** | Virtual sensor exposure trim (`-5.0` to `+5.0 EV`) applied prior to display tone-mapping. |
-| **Dynamic Range (EV) (`宽容度 (档位)`)** | Controls highlight shoulder roll-off and contrast latitude (`6.0–16.0 EV`) of the neutral-anchored display rendering transform. |
+| **Auto Exposure Calibration (`自动曝光标定`)** | **Follow Restore (`沿用还原`)**, **Mid-Grey Perceptual (`中灰感知`)** (virtual 18% grey card solver), or **Average Metering (`平均测光`)**. |
+| **Projection Exposure (EV) (`投影曝光 (EV)`)** | Virtual sensor exposure trim (`-5.0` to `+5.0 EV`). |
 | **Crop & Orientation (`裁切与方向旋转`)** | Interactive free/aspect-locked **Crop (`裁切`)**, arbitrary **Rotation (`旋转角度`)**, and quick **Rotate Left/Right 90° (`左旋/右旋 90°`)**. |
-| **Distortion Correction (`畸变矫正强度`)** | Applies radial/tangential lens distortion correction (`0.0–1.0`) when embedded camera distortion metadata (e.g., Sony/DNG opcode profiles) is detected. |
-| **Output Color Space (`输出色彩空间`)** | Selects final encoding primaries & gamut for preview and export: **sRGB**, **Display P3**, or **Rec.2020**. |
+| **Distortion Correction (`畸变矫正强度`)** | Radial/tangential lens distortion correction (`0.0–1.0`) from embedded camera profiles (Sony ARW `0x7037` & Adobe DNG `WarpRectilinear`). |
+| **Output Color Space (`输出色彩空间`)** | Selects final primaries for preview and export: **sRGB**, **Display P3**, or **Rec.2020**. |
+| **Background Export Queue (`后台导出队列`)** | Non-blocking queued export (with Android progress notification) to **JPG**, **PNG**, **8-bit / 16-bit TIFF**, and **Ultra HDR GainMap JPG**, with independent **EXIF** and **GPS** preservation toggles. |
 
 ---
 
-## 3. Build & Self-Packaging
+## 3. Android Pro Camera, Library & In-App Updates
+
+### Android Camera2 RAW Camera
+- **Live Lightplate Sub-Preview & Spectral Ribbon**: Shoot RAW with real-time Lightplate rendering, adjust Style lightplate parameters directly via the live spectral ribbon, click the sub-preview to toggle **left/right-handed layout**, and **long-press any lightplate card** to set it as the camera default.
+- **Full Manual & Flash Controls**: Multi-lens switching, exact **Shutter / ISO / EV** exposure linkage, **split AF/AE lock** (tap for temporary lock, long-press for permanent lock), dedicated **Flash button** (pre-meters AF/AE before capture; tap main preview to re-meter), and hardware volume-key shutter.
+- **Multi-Frame Burst HDR Merging**: Powered by an independent Rust implementation of **Hasinoff et al. (SIGGRAPH Asia 2016)** pyramid alignment + 8×8 DCT fusion for extended dynamic range and clean shadows.
+- **Export Pixels & Camera Reset**: Choose **None / Half / Full** automatic post-capture export resolution (disable auto-export for maximum burst speed), or reset camera settings to defaults while preserving lens calibration profiles.
+- **Auto Lens Calibration & Diagnostics**: Built-in **Lens Calibration** tool (`LensCalibrationPage`) probes and calibrates per-lens white balance, tone parity, capture latency, and distortion opcodes, plus unified Debug diagnostic export.
+  > **Device Compatibility Note**: The camera pipeline has been tested primarily on select Samsung and vivo devices; behavior on all Android models (especially some non-Qualcomm SoCs) cannot be guaranteed due to OEM Camera2 HAL differences. Please attach the calibrated Debug diagnostic report when reporting camera issues.
+
+### Non-Destructive Library, File Workflow & In-App Updater
+- **Non-Destructive Library & `PMCamera` Auto-Import**: Imports `RAW/DNG`, `HEIC/HEIF`, `JPG/PNG/TIFF`, and Android system share intents without copying originals. Photos placed in `PMCamera/` are auto-imported on Home launch/resume: **green indicator dot** = RAW file, **red indicator dot** = `PMCamera` source *(deleting a red-dot item deletes the `PMCamera` file; for other photos, deleting only removes edit records and preserves originals)*.
+- **Android Launcher Shortcut & Bilingual App Name**: Includes a **Camera** app icon shortcut on Android and automatically switches the launcher app name between `光子流星` and `Photon Meteor` based on system language.
+- **In-App GitHub Version Selector & Updater**: Checks GitHub Releases (with multi-mirror fallback), lets you inspect release notes and install any release version directly inside Settings—launching APK installation on Android or silent background self-update & restart on Windows.
+
+---
+
+## 4. Build & Self-Packaging
 
 Photon Meteor is powered by a **Rust (`photon_core` + `photon_gpu` / `wgpu` + `photon_ffi`)** compute backend and a **Flutter** cross-platform UI.
 
@@ -135,7 +174,7 @@ Photon Meteor is powered by a **Rust (`photon_core` + `photon_gpu` / `wgpu` + `p
 ### One-Click Build & Self-Packaging (Windows PowerShell)
 Two helper scripts are included under `scripts/`:
 - `scripts/build_all.ps1`: Runs Rust tests, compiles native `photon_ffi` libraries for Android (`arm64-v8a`) and Windows (`x64`), runs Flutter tests, and builds Debug APK, Release APK, and Windows Release.
-- `scripts/package_release.ps1`: Builds and packages clean, ready-to-distribute artifacts into `dist/v<Version>/` alongside `SHA256SUMS.txt`.
+- `scripts/package_release.ps1`: Auto-detects the version from `app/pubspec.yaml` (or accepts `-Version`) and packages clean artifacts into `dist/v<Version>/` alongside `SHA256SUMS.txt`.
 
 ```powershell
 # 1. Self-package both Android APK and Windows portable ZIP without a personal keystore:
@@ -151,14 +190,14 @@ copy app\android\key.properties.example app\android\key.properties
 .\scripts\package_release.ps1 -Target android -AllowDebugReleaseSigning
 ```
 
-Packaged outputs are placed in `dist/v1.0.0/`:
-- `Photon-Meteor-v1.0.0-android-arm64.apk`
-- `Photon-Meteor-v1.0.0-windows-x64.zip` (extract and run `photon_meteor.exe`)
+Packaged outputs are placed in `dist/v1.2.2/`:
+- `Photon-Meteor-v1.2.2-android-arm64.apk`
+- `Photon-Meteor-v1.2.2-windows-x64.zip` (extract and run `photon_meteor.exe`)
 - `SHA256SUMS.txt`
 
 ---
 
-## 4. License & Attribution
+## 5. License & Attribution
 
 This project is licensed under **Creative Commons Attribution-NonCommercial-ShareAlike 4.0 International ([CC BY-NC-SA 4.0](LICENSE))**.
 

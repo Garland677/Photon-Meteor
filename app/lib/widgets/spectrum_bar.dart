@@ -13,6 +13,9 @@ class SpectrumBar extends StatelessWidget {
     this.axis = Axis.horizontal,
     this.sources,
     this.strayLightTolerance = 0.0,
+    this.layerAbsorption,
+    this.upperLayers,
+    this.stackLayers,
     this.isFullHueWheel = false,
     this.curveB,
     this.outputSoftness = 0.0,
@@ -24,6 +27,13 @@ class SpectrumBar extends StatelessWidget {
   final Axis axis;
   final List<WavelengthSource>? sources;
   final double strayLightTolerance;
+  /// When provided, scales each wavelength's brightness by real effective absorption utilization
+  /// `incidentTransmittance(nm) * layerAbsorption * resp(nm)` (1.0 = fully absorbed).
+  final double? layerAbsorption;
+  /// Upper visible layers above this layer used to compute real incident transmittance.
+  final List<LayerItem>? upperLayers;
+  /// Complete layer stack for the top total-absorption coverage bar (supports both H & V axes).
+  final List<LayerItem>? stackLayers;
   final bool isFullHueWheel;
   final Curve1D? curveB;
   final double outputSoftness;
@@ -43,6 +53,9 @@ class SpectrumBar extends StatelessWidget {
             axis: axis,
             sources: sources,
             strayLightTolerance: strayLightTolerance,
+            layerAbsorption: layerAbsorption,
+            upperLayers: upperLayers,
+            stackLayers: stackLayers,
             isFullHueWheel: isFullHueWheel,
             curveB: curveB,
             outputSoftness: outputSoftness,
@@ -59,6 +72,9 @@ class _SpectrumBarPainter extends CustomPainter {
     required this.axis,
     this.sources,
     this.strayLightTolerance = 0.0,
+    this.layerAbsorption,
+    this.upperLayers,
+    this.stackLayers,
     this.isFullHueWheel = false,
     this.curveB,
     this.outputSoftness = 0.0,
@@ -68,33 +84,92 @@ class _SpectrumBarPainter extends CustomPainter {
   final Axis axis;
   final List<WavelengthSource>? sources;
   final double strayLightTolerance;
+  final double? layerAbsorption;
+  final List<LayerItem>? upperLayers;
+  final List<LayerItem>? stackLayers;
   final bool isFullHueWheel;
   final Curve1D? curveB;
   final double outputSoftness;
   final Curve1D? filterCurve;
 
+  double _transmittanceAfterLayers(List<LayerItem> layers, double nm) {
+    var trans = 1.0;
+    for (final l in layers) {
+      if (!l.visible) continue;
+      if (l.filter != null) {
+        final abs = evaluateCurvePchip(
+          l.filter!.filterCurve,
+          nm,
+          CurveExtrapolation.horizontalClamp,
+          minY: 0.0,
+          maxY: 1.0,
+        ).clamp(0.0, 1.0);
+        trans *= (1.0 - abs);
+      } else if (l.chromogenic != null) {
+        final ch = l.chromogenic!;
+        var miss = 1.0;
+        for (final s in ch.sources) {
+          miss *= (1.0 - _tukey(nm, s.wavelengthNm, s.toleranceNm, s.softness));
+        }
+        final resp = (1.0 - miss).clamp(0.0, 1.0);
+        trans *= (1.0 - ch.absorption.clamp(0.0, 1.0) * resp);
+      }
+    }
+    return trans.clamp(0.0, 1.0);
+  }
+
+  /// Total spectral energy absorbed by all visible chromogenic layers in `stackLayers` at `nm`.
+  double _totalStackAbsorbedAtNm(List<LayerItem> layers, double nm) {
+    var beam = 1.0;
+    var absorbedByChromo = 0.0;
+    for (final l in layers) {
+      if (!l.visible) continue;
+      if (l.filter != null) {
+        final abs = evaluateCurvePchip(
+          l.filter!.filterCurve,
+          nm,
+          CurveExtrapolation.horizontalClamp,
+          minY: 0.0,
+          maxY: 1.0,
+        ).clamp(0.0, 1.0);
+        beam *= (1.0 - abs);
+      } else if (l.chromogenic != null) {
+        final ch = l.chromogenic!;
+        var miss = 1.0;
+        for (final s in ch.sources) {
+          miss *= (1.0 - _tukey(nm, s.wavelengthNm, s.toleranceNm, s.softness));
+        }
+        final resp = (1.0 - miss).clamp(0.0, 1.0);
+        final ab = beam * ch.absorption.clamp(0.0, 1.0) * resp;
+        absorbedByChromo += ab;
+        beam = math.max(beam - ab, 0.0);
+      }
+    }
+    return absorbedByChromo.clamp(0.0, 1.0);
+  }
+
   @override
   void paint(Canvas canvas, Size size) {
     final rect = Offset.zero & size;
-    if (!isFullHueWheel && sources != null && axis == Axis.horizontal) {
-      // Uncovered wavelengths render strictly black (#000000); active stray-light bands show subtle tint + amber bottom bar
-      final srcList = sources!;
+
+    // 1. Total-stack spectral absorption coverage bar (supports both Horizontal & Vertical axes)
+    if (!isFullHueWheel && stackLayers != null) {
+      final layers = stackLayers!;
       const stepPx = 2.0;
-      final wPx = math.max(size.width, 1.0);
-      final showStray = strayLightTolerance > 1e-5;
-      for (var px = 0.0; px < size.width; px += stepPx) {
-        final nm = 380.0 + ((px + 1.0) / wPx).clamp(0.0, 1.0) * 400.0;
-        var pass = 1.0;
-        for (final s in srcList) {
-          final wt = _tukey(nm, s.wavelengthNm, s.toleranceNm, s.softness);
-          pass *= (1.0 - wt);
-        }
-        final resp = (1.0 - pass).clamp(0.0, 1.0);
-        final stray = showStray ? evaluateStrayWeightAtNm(srcList, nm, strayLightTolerance) : 0.0;
+      final isH = axis == Axis.horizontal;
+      final spanPx = math.max(isH ? size.width : size.height, 1.0);
+      for (var p = 0.0; p < spanPx; p += stepPx) {
+        final frac = ((p + 1.0) / spanPx).clamp(0.0, 1.0);
+        final nm = isH ? (380.0 + frac * 400.0) : (780.0 - frac * 400.0);
+        final util = _totalStackAbsorbedAtNm(layers, nm);
+        // Gentle perceptual gamma (0.85) so partial absorption stays clearly readable while 1.0 = full brightness
+        final visGain = util > 1e-4 ? math.pow(util, 0.85).toDouble().clamp(0.0, 1.0) : 0.0;
         final pure = wavelengthToColor(nm);
-        final visGain = math.max(resp, stray * 0.30).clamp(0.0, 1.0);
+        final seg = isH
+            ? Rect.fromLTWH(p, 0, stepPx + 0.6, size.height)
+            : Rect.fromLTWH(0, p, size.width, stepPx + 0.6);
         canvas.drawRect(
-          Rect.fromLTWH(px, 0, stepPx + 0.6, size.height),
+          seg,
           Paint()
             ..color = Color.from(
               alpha: 1.0,
@@ -103,9 +178,51 @@ class _SpectrumBarPainter extends CustomPainter {
               blue: (pure.b * visGain).clamp(0.0, 1.0),
             ),
         );
-        if (stray > 0.015) {
+      }
+      return;
+    }
+
+    // 2. Per-layer spectral coverage & real absorption utilization bar (supports both H & V axes)
+    if (!isFullHueWheel && sources != null) {
+      final srcList = sources!;
+      const stepPx = 2.0;
+      final isH = axis == Axis.horizontal;
+      final spanPx = math.max(isH ? size.width : size.height, 1.0);
+      final showStray = strayLightTolerance > 1e-5;
+      final effAbs = layerAbsorption?.clamp(0.0, 1.0);
+      for (var p = 0.0; p < spanPx; p += stepPx) {
+        final frac = ((p + 1.0) / spanPx).clamp(0.0, 1.0);
+        final nm = isH ? (380.0 + frac * 400.0) : (780.0 - frac * 400.0);
+        var pass = 1.0;
+        for (final s in srcList) {
+          final wt = _tukey(nm, s.wavelengthNm, s.toleranceNm, s.softness);
+          pass *= (1.0 - wt);
+        }
+        final resp = (1.0 - pass).clamp(0.0, 1.0);
+        final incTrans = upperLayers != null ? _transmittanceAfterLayers(upperLayers!, nm) : 1.0;
+        final absorbedFrac = effAbs != null ? (incTrans * effAbs * resp).clamp(0.0, 1.0) : resp;
+        final stray = showStray ? evaluateStrayWeightAtNm(srcList, nm, strayLightTolerance) : 0.0;
+        final pure = wavelengthToColor(nm);
+        final lum = absorbedFrac > 1e-4
+            ? math.pow(absorbedFrac, 0.85).toDouble().clamp(0.0, 1.0)
+            : 0.0;
+        final visGain = math.max(lum, stray * 0.28).clamp(0.0, 1.0);
+        final seg = isH
+            ? Rect.fromLTWH(p, 0, stepPx + 0.6, size.height)
+            : Rect.fromLTWH(0, p, size.width, stepPx + 0.6);
+        canvas.drawRect(
+          seg,
+          Paint()
+            ..color = Color.from(
+              alpha: 1.0,
+              red: (pure.r * visGain).clamp(0.0, 1.0),
+              green: (pure.g * visGain).clamp(0.0, 1.0),
+              blue: (pure.b * visGain).clamp(0.0, 1.0),
+            ),
+        );
+        if (stray > 0.015 && isH) {
           canvas.drawRect(
-            Rect.fromLTWH(px, math.max(0.0, size.height - 2.5), stepPx + 0.6, 2.5),
+            Rect.fromLTWH(p, math.max(0.0, size.height - 2.5), stepPx + 0.6, 2.5),
             Paint()
               ..color = const Color(0xFFFF7A45).withValues(alpha: (0.90 * stray).clamp(0.0, 0.90)),
           );
@@ -220,6 +337,9 @@ class _SpectrumBarPainter extends CustomPainter {
       oldDelegate.axis != axis ||
       oldDelegate.sources != sources ||
       oldDelegate.strayLightTolerance != strayLightTolerance ||
+      oldDelegate.layerAbsorption != layerAbsorption ||
+      oldDelegate.upperLayers != upperLayers ||
+      oldDelegate.stackLayers != stackLayers ||
       oldDelegate.isFullHueWheel != isFullHueWheel ||
       oldDelegate.curveB != curveB ||
       oldDelegate.outputSoftness != outputSoftness ||

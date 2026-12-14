@@ -134,7 +134,7 @@ class AppLocalizationsZh extends AppLocalizations {
   String get shadows => '阴影补偿';
 
   @override
-  String get lumaCurve => '明度曲线';
+  String get lumaCurve => '能量曲线';
 
   @override
   String get totalSourceCoverage => '总来源波长覆盖';
@@ -227,7 +227,16 @@ class AppLocalizationsZh extends AppLocalizations {
   String get vDirStrength => '显色抑制';
 
   @override
-  String get vDirTolerance => '显色容差';
+  String get vDirTolerance => 'D显色容差';
+
+  @override
+  String get textureActivation => '纹理激活';
+
+  @override
+  String get textureControl => '纹理控制';
+
+  @override
+  String get sensitivityCurve => '感光曲线';
 
   @override
   String get curveA => '曲线 A（光强输出）';
@@ -344,6 +353,15 @@ class AppLocalizationsZh extends AppLocalizations {
   String get presetHighContrastFilmName => '胶片';
 
   @override
+  String get presetTomatoSoupName => '番茄汤';
+
+  @override
+  String get presetGlassRoomName => '玻璃房';
+
+  @override
+  String get presetIndikaName => '印蒂卡';
+
+  @override
   String get filmModalTitle => '封装光片';
 
   @override
@@ -374,7 +392,7 @@ class AppLocalizationsZh extends AppLocalizations {
   String get exportPendingTip => '导出完成';
 
   @override
-  String get libraryEmptyTitle => '暂未导入照片';
+  String get libraryEmptyTitle => '暂无照片';
 
   @override
   String get libraryEmptySubtitle => '导入照片不会产生原图副本；在此删除仅删除编辑记录，绝不影响原图。';
@@ -530,25 +548,30 @@ class AppLocalizationsZh extends AppLocalizations {
   }
 
   @override
+  String presetExportFileFailedMsg(String reason) {
+    return '已保存至软件内，但导出光片文件失败：$reason';
+  }
+
+  @override
   String get pixelBinningLabel => '像素合并';
 
   @override
   String get pixelBinningOriginal => '原始';
 
   @override
-  String get pixelBinning2x2 => '四合一';
+  String get pixelBinning2x2 => '1/4';
 
   @override
-  String get pixelBinning3x3 => '九合一';
+  String get pixelBinning3x3 => '1/9';
 
   @override
-  String get pixelBinning4x4 => '十六合一';
+  String get pixelBinning4x4 => '1/16';
 
   @override
   String get defaultBinningLabel => '默认分辨率 (像素合并)';
 
   @override
-  String get defaultBinningAuto12Mp => '自动 (≥1200 万像素默认四合一)';
+  String get defaultBinningAuto12Mp => '自动 (>1250 万像素默认 1/4)';
 
   @override
   String get defaultBinningHint => '设置新导入照片的初始还原像素合并倍率，编辑时可随时更改';
@@ -561,6 +584,18 @@ class AppLocalizationsZh extends AppLocalizations {
 
   @override
   String get generateLightplateBtn => '拼装';
+
+  @override
+  String get assembleLightplateTitle => '拼装光片';
+
+  @override
+  String get assembleLightplatePrompt => '进一步调整光片细节，除撤销外无法返回拼装前的状态。';
+
+  @override
+  String get clearTemporaryLightplates => '清空临时光片';
+
+  @override
+  String get clearTemporaryLightplatesConfirmHint => '再次点击确认清空';
 
   @override
   String get spectralPointSense => '感色点';
@@ -593,8 +628,142 @@ class AppLocalizationsZh extends AppLocalizations {
   String get presetNameBuiltinConflictError => '不能与内置光片重名';
 
   @override
-  String get windowsLightplateDirLabel => '封装光片保存位置';
+  String get windowsLightplateDirLabel => '导出位置';
 
   @override
   String get windowsLightplateDirReset => '恢复默认';
+
+  @override
+  String get curveSnapLabel => '吸附';
+
+  @override
+  String residualLightBadge(String layerName) {
+    return '余光 · $layerName';
+  }
+
+  @override
+  String get residualBottomBadge => '穿透全部层余光';
+
+  @override
+  String get themeSystem => '系统';
+
+  @override
+  String get selectAll => '全选';
+
+  @override
+  String get importingTitle => '正在导入';
+
+  @override
+  String importingProgress(int done, int total) {
+    return '正在导入 $done / $total';
+  }
+
+  @override
+  String get presetPreviewSourceLabel => '封面预览图';
+
+  @override
+  String get presetPreviewReference => '参考图';
+
+  @override
+  String get presetPreviewCurrentPhoto => '当前图片';
+
+  @override
+  String get presetInvalidPngError => '该 PNG 图片不包含光片数据';
+
+  @override
+  String get exportQueueNotificationTitle => '光子流星正在导出';
+
+  @override
+  String exportQueueNotificationBody(int count) {
+    return '剩余 $count 张待导出';
+  }
+
+  @override
+  String exportQueuedMsg(int count) {
+    return '已加入后台导出队列（$count 张）';
+  }
+
+  @override
+  String get cameraPermissionDenied => '需要相机权限才能使用拍摄功能';
+
+  @override
+  String get cameraExportSettingsTitle => '相机导出设置';
+
+  @override
+  String get cameraButtonTooltip => '相机';
+
+  @override
+  String get versionSelectBtn => '选择版本';
+
+  @override
+  String get versionSelectTitle => '选择版本';
+
+  @override
+  String get versionStatusUpToDate => '已是最新版';
+
+  @override
+  String get versionStatusUpdateAvailable => '可以更新';
+
+  @override
+  String get versionStatusConnectionFailed => '无法连接至Github';
+
+  @override
+  String get versionDownloadBtn => '下载';
+
+  @override
+  String get versionCurrentTag => '当前';
+
+  @override
+  String get versionRetryBtn => '重试';
+
+  @override
+  String get versionEmptyList => '暂无可用版本';
+
+  @override
+  String get versionDownloadFailed => '下载或更新失败';
+
+  @override
+  String get cameraExportPixelsLabel => '导出像素';
+
+  @override
+  String get cameraExportPixelsNone => '无';
+
+  @override
+  String get cameraExportPixelsHalf => '半';
+
+  @override
+  String get cameraExportPixelsFull => '全';
+
+  @override
+  String get cameraSettingsResetLabel => '重置相机设置';
+
+  @override
+  String get cameraFlashNoHardware => '当前镜头不支持闪光灯';
+
+  @override
+  String get versionReleaseNotesEmpty => '暂无更新说明';
+
+  @override
+  String get versionCancelTooltip => '取消';
+
+  @override
+  String get versionUpdateSuccessTitle => '更新成功';
+
+  @override
+  String versionUpdateSuccessBody(String version) {
+    return '已成功更新至版本 $version';
+  }
+
+  @override
+  String get versionUpdateFailedTitle => '更新失败';
+
+  @override
+  String versionUpdateFailedBody(String version, String reason) {
+    return '更新至版本 $version 失败：$reason';
+  }
+
+  @override
+  String versionUpdateFailedBodyNoReason(String version) {
+    return '更新至版本 $version 失败，请稍后重试。';
+  }
 }

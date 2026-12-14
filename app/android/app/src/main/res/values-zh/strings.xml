@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">光子流星</string>
+    <string name="shortcut_camera_short">相机</string>
+    <string name="shortcut_camera_long">打开光子流星相机</string>
+</resources>

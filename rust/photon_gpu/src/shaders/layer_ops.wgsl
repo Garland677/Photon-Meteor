@@ -330,3 +330,73 @@ fn spec_blend_weighted(@builtin(global_invocation_id) gid: vec3<u32>) {
         beam_spec[base + p] = pack2x16float(clamp(a * wb + b * wa, vec2<f32>(0.0), vec2<f32>(65000.0)));
     }
 }
+
+// Single-wavelength normalized intensity b = e / (e + 0.184) for Activation trigger.
+// spectral_param[96..128] holds exact linear-interpolated D65-normalized center-wavelength probe.
+@compute @workgroup_size(8, 8, 1)
+fn chromogenic_single_wl_b(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let w = u32(u.params.x);
+    let h = u32(u.params.y);
+    if (gid.x >= w || gid.y >= h) { return; }
+    let idx = gid.y * w + gid.x;
+    let base = idx * 16u;
+
+    var e = 0.0;
+    for (var p = 0u; p < 16u; p = p + 1u) {
+        let b0 = p * 2u;
+        let b1 = b0 + 1u;
+        let beam = unpack2x16float(beam_spec[base + p]);
+        let pr = vec2<f32>(spectral_param[96u + b0], spectral_param[96u + b1]);
+        e = e + beam.x * pr.x + beam.y * pr.y;
+    }
+    let e_pos = max(e, 0.0);
+    let b_act = clamp(e_pos / (e_pos + 0.184), 0.0, 1.0);
+    aux_spec[idx] = bitcast<u32>(b_act);
+}
+
+// Elementwise multiply of two f32-bitcast u32 scalar masks: aux_spec[idx] *= beam_spec[idx].
+@compute @workgroup_size(8, 8, 1)
+fn chromogenic_mul_factor(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let w = u32(u.params.x);
+    let h = u32(u.params.y);
+    if (gid.x >= w || gid.y >= h) { return; }
+    let idx = gid.y * w + gid.x;
+    let a = bitcast<f32>(aux_spec[idx]);
+    let b = bitcast<f32>(beam_spec[idx]);
+    aux_spec[idx] = bitcast<u32>(clamp(a * b, 0.0, 1.0));
+}
+
+// Bilinearly upsamples a normalized sub-rectangle [rx0, ry0, rw, rh] from a GPU-resident
+// global activation map in beam_spec (f32-bitcast u32, size src_w * src_h) onto aux_spec (w * h).
+// spectral_param[0..6] = [src_w, src_h, rx0, ry0, rw, rh].
+@compute @workgroup_size(8, 8, 1)
+fn act_upsample_bilinear(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let dw = u32(u.params.x);
+    let dh = u32(u.params.y);
+    if (gid.x >= dw || gid.y >= dh) { return; }
+    let sw = max(u32(spectral_param[0]), 1u);
+    let sh = max(u32(spectral_param[1]), 1u);
+    let rx0 = spectral_param[2];
+    let ry0 = spectral_param[3];
+    let rw = spectral_param[4];
+    let rh = spectral_param[5];
+    let u_coord = rx0 + (f32(gid.x) + 0.5) / f32(dw) * rw;
+    let v_coord = ry0 + (f32(gid.y) + 0.5) / f32(dh) * rh;
+    let sx = clamp(u_coord * f32(sw) - 0.5, 0.0, f32(sw - 1u));
+    let sy = clamp(v_coord * f32(sh) - 0.5, 0.0, f32(sh - 1u));
+    let x0 = u32(floor(sx));
+    let y0 = u32(floor(sy));
+    let x1 = min(x0 + 1u, sw - 1u);
+    let y1 = min(y0 + 1u, sh - 1u);
+    let fx = sx - f32(x0);
+    let fy = sy - f32(y0);
+    let r0 = y0 * sw;
+    let r1 = y1 * sw;
+    let a00 = bitcast<f32>(beam_spec[r0 + x0]);
+    let a10 = bitcast<f32>(beam_spec[r0 + x1]);
+    let a01 = bitcast<f32>(beam_spec[r1 + x0]);
+    let a11 = bitcast<f32>(beam_spec[r1 + x1]);
+    let top = a00 + (a10 - a00) * fx;
+    let bot = a01 + (a11 - a01) * fx;
+    aux_spec[gid.y * dw + gid.x] = bitcast<u32>(clamp(top + (bot - top) * fy, 0.0, 1.0));
+}

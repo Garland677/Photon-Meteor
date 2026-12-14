@@ -1,5 +1,5 @@
 use std::fs::File;
-use std::io::{BufWriter, Read};
+use std::io::{BufWriter, Read, Seek, SeekFrom};
 use std::path::Path;
 
 use flate2::write::ZlibEncoder;
@@ -38,7 +38,7 @@ impl Default for ExportOptions {
     fn default() -> Self {
         Self {
             format: ExportFormat::Jpeg,
-            quality: 92,
+            quality: 97,
             keep_metadata: true,
             keep_gps: false,
             color_space: None,
@@ -602,42 +602,136 @@ struct RawIfdEntry {
     raw_bytes: Vec<u8>,
 }
 
+enum TiffDataSource<'a> {
+    Slice(&'a [u8]),
+    File { file: File, len: usize },
+}
+
+impl<'a> TiffDataSource<'a> {
+    fn len(&self) -> usize {
+        match self {
+            TiffDataSource::Slice(s) => s.len(),
+            TiffDataSource::File { len, .. } => *len,
+        }
+    }
+
+    fn read_at(&mut self, off: usize, len: usize) -> Option<Vec<u8>> {
+        if off.checked_add(len)? > self.len() {
+            return None;
+        }
+        match self {
+            TiffDataSource::Slice(s) => Some(s.get(off..off + len)?.to_vec()),
+            TiffDataSource::File { file, .. } => {
+                file.seek(SeekFrom::Start(off as u64)).ok()?;
+                let mut out = vec![0_u8; len];
+                file.read_exact(&mut out).ok()?;
+                Some(out)
+            }
+        }
+    }
+
+    fn read_u16(&mut self, off: usize, little: bool) -> Option<u16> {
+        let b = self.read_at(off, 2)?;
+        Some(if little {
+            u16::from_le_bytes([b[0], b[1]])
+        } else {
+            u16::from_be_bytes([b[0], b[1]])
+        })
+    }
+
+    fn iter_ifd(&mut self, off: usize, little: bool) -> Vec<(u16, u16, u32, usize, usize)> {
+        let mut out = Vec::new();
+        let Some(cnt) = self.read_u16(off, little) else {
+            return out;
+        };
+        let n = (cnt as usize).min(512);
+        let Some(table) = self.read_at(off + 2, n * 12) else {
+            return out;
+        };
+        for i in 0..n {
+            let e = i * 12;
+            let tag = read_u16(&table, e, little).unwrap_or(0);
+            let typ = read_u16(&table, e + 2, little).unwrap_or(0);
+            let c = read_u32(&table, e + 4, little).unwrap_or(0);
+            let val = read_u32(&table, e + 8, little).unwrap_or(0);
+            out.push((tag, typ, c, val as usize, off + 2 + e + 8));
+        }
+        out
+    }
+
+    fn extract_tag_le_bytes(
+        &mut self,
+        typ: u16,
+        cnt: u32,
+        val_off: usize,
+        inline_off: usize,
+        little: bool,
+    ) -> Option<Vec<u8>> {
+        let unit = tiff_type_unit_size(typ);
+        if unit == 0 || cnt == 0 || cnt > 4096 {
+            return None;
+        }
+        let total = unit * cnt as usize;
+        let src_off = if total <= 4 { inline_off } else { val_off };
+        let slice = self.read_at(src_off, total)?;
+        if little {
+            return Some(slice);
+        }
+        let mut out = Vec::with_capacity(total);
+        match typ {
+            3 | 8 => {
+                for ch in slice.chunks_exact(2) {
+                    out.extend_from_slice(&u16::from_be_bytes([ch[0], ch[1]]).to_le_bytes());
+                }
+            }
+            4 | 9 | 11 | 5 | 10 => {
+                for ch in slice.chunks_exact(4) {
+                    out.extend_from_slice(&u32::from_be_bytes([ch[0], ch[1], ch[2], ch[3]]).to_le_bytes());
+                }
+            }
+            _ => out.extend_from_slice(&slice),
+        }
+        Some(out)
+    }
+}
+
 /// Extracts standard camera & EXIF metadata from RAW/TIFF/JPEG and rebuilds a self-contained
 /// little-endian TIFF EXIF block, stripping GPS IFD (0x8825) cleanly when `keep_gps == false`.
 pub fn build_clean_exif_tiff(path: &Path, keep_gps: bool) -> Option<Vec<u8>> {
     let mut file = File::open(path).ok()?;
     let meta_len = std::fs::metadata(path).ok()?.len() as usize;
-    let read_len = meta_len.min(1024 * 1024);
-    let mut buf = vec![0_u8; read_len];
-    let n = file.read(&mut buf).ok()?;
-    buf.truncate(n);
+    let probe_len = meta_len.min(1024 * 1024);
+    let mut probe = vec![0_u8; probe_len];
+    let n = file.read(&mut probe).ok()?;
+    probe.truncate(n);
 
-    let cr3_owned: Option<Vec<u8>> = if buf.len() >= 12 && &buf[4..12] == b"ftypcrx " {
+    let cr3_owned: Option<Vec<u8>> = if probe.len() >= 12 && &probe[4..12] == b"ftypcrx " {
         extract_cr3_cmt_tiff(path)
     } else {
         None
     };
 
-    let tiff_bytes = if let Some(ref c) = cr3_owned {
-        &c[..]
-    } else if buf.len() >= 4 && buf[0] == 0xFF && buf[1] == 0xD8 {
-        find_jpeg_exif_slice(&buf)?
+    let mut source = if let Some(ref c) = cr3_owned {
+        TiffDataSource::Slice(&c[..])
+    } else if probe.len() >= 4 && probe[0] == 0xFF && probe[1] == 0xD8 {
+        TiffDataSource::Slice(find_jpeg_exif_slice(&probe)?)
     } else {
-        &buf[..]
+        TiffDataSource::File { file, len: meta_len }
     };
 
-    if tiff_bytes.len() < 8 {
+    if source.len() < 8 {
         return None;
     }
-    let little = match &tiff_bytes[0..2] {
+    let hdr = source.read_at(0, 8)?;
+    let little = match &hdr[0..2] {
         b"II" => true,
         b"MM" => false,
         _ => return None,
     };
-    if read_u16(tiff_bytes, 2, little)? != 42 {
+    if read_u16(&hdr, 2, little)? != 42 {
         return None;
     }
-    let ifd0_off = read_u32(tiff_bytes, 4, little)? as usize;
+    let ifd0_off = read_u32(&hdr, 4, little)? as usize;
 
     let ifd0_keep = [0x010F_u16, 0x0110, 0x0131, 0x0132, 0x013B, 0x8298];
     let exif_keep = [
@@ -646,17 +740,17 @@ pub fn build_clean_exif_tiff(path: &Path, keep_gps: bool) -> Option<Vec<u8>> {
     ];
 
     let mut ifd0_entries = Vec::new();
+    let mut unique_camera_model: Option<RawIfdEntry> = None;
     let mut exif_sub_off: Option<usize> = None;
     let mut gps_sub_off: Option<usize> = None;
 
-    for (tag, typ, cnt, val_off, inline_off) in iter_ifd(tiff_bytes, ifd0_off, little) {
+    for (tag, typ, cnt, val_off, inline_off) in source.iter_ifd(ifd0_off, little) {
         if tag == 0x8769 {
             exif_sub_off = Some(val_off);
         } else if tag == 0x8825 {
             gps_sub_off = Some(val_off);
         } else if ifd0_keep.contains(&tag) {
-            if let Some(bytes) = extract_tag_le_bytes(tiff_bytes, typ, cnt, val_off, inline_off, little)
-            {
+            if let Some(bytes) = source.extract_tag_le_bytes(typ, cnt, val_off, inline_off, little) {
                 ifd0_entries.push(RawIfdEntry {
                     tag,
                     typ,
@@ -664,16 +758,28 @@ pub fn build_clean_exif_tiff(path: &Path, keep_gps: bool) -> Option<Vec<u8>> {
                     raw_bytes: bytes,
                 });
             }
+        } else if tag == 0xC614 {
+            if let Some(bytes) = source.extract_tag_le_bytes(typ, cnt, val_off, inline_off, little) {
+                unique_camera_model = Some(RawIfdEntry {
+                    tag: 0x0110,
+                    typ,
+                    cnt,
+                    raw_bytes: bytes,
+                });
+            }
+        }
+    }
+    if ifd0_entries.iter().all(|e| e.tag != 0x0110) {
+        if let Some(m) = unique_camera_model {
+            ifd0_entries.push(m);
         }
     }
 
     let mut exif_entries = Vec::new();
     if let Some(off) = exif_sub_off {
-        for (tag, typ, cnt, val_off, inline_off) in iter_ifd(tiff_bytes, off, little) {
+        for (tag, typ, cnt, val_off, inline_off) in source.iter_ifd(off, little) {
             if exif_keep.contains(&tag) {
-                if let Some(bytes) =
-                    extract_tag_le_bytes(tiff_bytes, typ, cnt, val_off, inline_off, little)
-                {
+                if let Some(bytes) = source.extract_tag_le_bytes(typ, cnt, val_off, inline_off, little) {
                     exif_entries.push(RawIfdEntry {
                         tag,
                         typ,
@@ -688,10 +794,8 @@ pub fn build_clean_exif_tiff(path: &Path, keep_gps: bool) -> Option<Vec<u8>> {
     let mut gps_entries = Vec::new();
     if keep_gps {
         if let Some(off) = gps_sub_off {
-            for (tag, typ, cnt, val_off, inline_off) in iter_ifd(tiff_bytes, off, little) {
-                if let Some(bytes) =
-                    extract_tag_le_bytes(tiff_bytes, typ, cnt, val_off, inline_off, little)
-                {
+            for (tag, typ, cnt, val_off, inline_off) in source.iter_ifd(off, little) {
+                if let Some(bytes) = source.extract_tag_le_bytes(typ, cnt, val_off, inline_off, little) {
                     gps_entries.push(RawIfdEntry {
                         tag,
                         typ,
@@ -762,70 +866,6 @@ fn tiff_type_unit_size(typ: u16) -> usize {
         5 | 10 | 12 => 8,
         _ => 0,
     }
-}
-
-fn iter_ifd(data: &[u8], off: usize, little: bool) -> Vec<(u16, u16, u32, usize, usize)> {
-    let mut out = Vec::new();
-    let Some(cnt) = read_u16(data, off, little) else {
-        return out;
-    };
-    for i in 0..(cnt as usize).min(256) {
-        let e = off + 2 + i * 12;
-        if e + 12 > data.len() {
-            break;
-        }
-        if let (Some(tag), Some(typ), Some(c), Some(val)) = (
-            read_u16(data, e, little),
-            read_u16(data, e + 2, little),
-            read_u32(data, e + 4, little),
-            read_u32(data, e + 8, little),
-        ) {
-            out.push((tag, typ, c, val as usize, e + 8));
-        }
-    }
-    out
-}
-
-fn extract_tag_le_bytes(
-    data: &[u8],
-    typ: u16,
-    cnt: u32,
-    val_off: usize,
-    inline_off: usize,
-    little: bool,
-) -> Option<Vec<u8>> {
-    let unit = tiff_type_unit_size(typ);
-    if unit == 0 || cnt == 0 || cnt > 4096 {
-        return None;
-    }
-    let total = unit * cnt as usize;
-    let src_off = if total <= 4 { inline_off } else { val_off };
-    let slice = data.get(src_off..src_off + total)?;
-
-    if little {
-        return Some(slice.to_vec());
-    }
-    // Convert big-endian primitives to little-endian so our output EXIF block is uniform LE.
-    let mut out = Vec::with_capacity(total);
-    match typ {
-        3 | 8 => {
-            for ch in slice.chunks_exact(2) {
-                out.extend_from_slice(&u16::from_be_bytes([ch[0], ch[1]]).to_le_bytes());
-            }
-        }
-        4 | 9 | 11 => {
-            for ch in slice.chunks_exact(4) {
-                out.extend_from_slice(&u32::from_be_bytes([ch[0], ch[1], ch[2], ch[3]]).to_le_bytes());
-            }
-        }
-        5 | 10 => {
-            for ch in slice.chunks_exact(4) {
-                out.extend_from_slice(&u32::from_be_bytes([ch[0], ch[1], ch[2], ch[3]]).to_le_bytes());
-            }
-        }
-        _ => out.extend_from_slice(slice),
-    }
-    Some(out)
 }
 
 fn serialize_clean_tiff_exif(

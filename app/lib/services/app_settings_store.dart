@@ -26,7 +26,7 @@ enum DefaultBinningPreference {
     switch (this) {
       case DefaultBinningPreference.auto12Mp:
         final px = origWidth * origHeight;
-        return px >= 12000000 ? PixelBinningMode.bin2x2 : PixelBinningMode.original;
+        return px > 12500000 ? PixelBinningMode.bin2x2 : PixelBinningMode.original;
       case DefaultBinningPreference.original:
         return PixelBinningMode.original;
       case DefaultBinningPreference.bin2x2:
@@ -103,27 +103,68 @@ enum PreviewQuality {
         PreviewQuality.performance => PreviewQuality.performance,
       };
 
+  /// One tier higher than the current quality for crisp fullscreen inspection.
+  PreviewQuality get fullscreenUpgraded => switch (this) {
+        PreviewQuality.performance => PreviewQuality.balanced,
+        PreviewQuality.balanced => PreviewQuality.high,
+        PreviewQuality.high => PreviewQuality.ultra,
+        PreviewQuality.ultra => PreviewQuality.ultra,
+      };
+
   static PreviewQuality fromWire(String? w) => values.firstWhere(
         (e) => e.wire == w,
         orElse: () => platformDefault,
       );
 }
 
+
+/// Camera auto-export pixel mode:
+/// - `none`: save RAW to library only, skip auto-export
+/// - `half`: one-time 1/4 (2x2) binning for camera auto-export without modifying photo edit document
+/// - `full`: use default export binning configured in app settings
+enum CameraExportPixels {
+  none('none'),
+  half('half'),
+  full('full');
+
+  const CameraExportPixels(this.wire);
+  final String wire;
+
+  static CameraExportPixels fromWire(String? w) => values.firstWhere(
+        (e) => e.wire == w,
+        orElse: () => CameraExportPixels.full,
+      );
+}
+
 class AppSettings {
   const AppSettings({
-    this.themeMode = ThemeMode.dark,
+    this.themeMode = ThemeMode.system,
     this.overrideLocale,
     required this.previewQuality,
     this.defaultBinning = DefaultBinningPreference.auto12Mp,
     this.windowsLightplateDir,
+    this.cameraSubpreviewFps = 10,
+    this.swapCameraPreviews = false,
+    this.cameraHdrEnabled = true,
+    this.cameraHdrStops = 6,
+    this.cameraAntibandingMode = 'auto',
+    this.cameraExportPixels = CameraExportPixels.full,
+    this.cameraDefaultPresetId,
   });
 
   factory AppSettings.defaults() => AppSettings(
-        themeMode: ThemeMode.dark,
+        themeMode: ThemeMode.system,
         overrideLocale: null,
         previewQuality: PreviewQuality.platformDefault,
         defaultBinning: DefaultBinningPreference.auto12Mp,
         windowsLightplateDir: null,
+        cameraSubpreviewFps: 10,
+        swapCameraPreviews: false,
+        cameraHdrEnabled: true,
+        cameraHdrStops: 6,
+        cameraAntibandingMode: 'auto',
+        cameraExportPixels: CameraExportPixels.full,
+        cameraDefaultPresetId: null,
       );
 
   final ThemeMode themeMode;
@@ -131,6 +172,13 @@ class AppSettings {
   final PreviewQuality previewQuality;
   final DefaultBinningPreference defaultBinning;
   final String? windowsLightplateDir;
+  final int cameraSubpreviewFps;
+  final bool swapCameraPreviews;
+  final bool cameraHdrEnabled;
+  final int cameraHdrStops;
+  final String cameraAntibandingMode;
+  final CameraExportPixels cameraExportPixels;
+  final String? cameraDefaultPresetId;
 
   AppSettings copyWith({
     ThemeMode? themeMode,
@@ -140,6 +188,14 @@ class AppSettings {
     DefaultBinningPreference? defaultBinning,
     String? windowsLightplateDir,
     bool clearWindowsLightplateDir = false,
+    int? cameraSubpreviewFps,
+    bool? swapCameraPreviews,
+    bool? cameraHdrEnabled,
+    int? cameraHdrStops,
+    String? cameraAntibandingMode,
+    CameraExportPixels? cameraExportPixels,
+    String? cameraDefaultPresetId,
+    bool clearCameraDefaultPresetId = false,
   }) =>
       AppSettings(
         themeMode: themeMode ?? this.themeMode,
@@ -149,26 +205,68 @@ class AppSettings {
         windowsLightplateDir: clearWindowsLightplateDir
             ? null
             : (windowsLightplateDir ?? this.windowsLightplateDir),
+        cameraSubpreviewFps: (cameraSubpreviewFps ?? this.cameraSubpreviewFps).clamp(5, 15),
+        swapCameraPreviews: swapCameraPreviews ?? this.swapCameraPreviews,
+        cameraHdrEnabled: cameraHdrEnabled ?? this.cameraHdrEnabled,
+        cameraHdrStops: (cameraHdrStops ?? this.cameraHdrStops).clamp(1, 10),
+        cameraAntibandingMode: cameraAntibandingMode ?? this.cameraAntibandingMode,
+        cameraExportPixels: cameraExportPixels ?? this.cameraExportPixels,
+        cameraDefaultPresetId: clearCameraDefaultPresetId
+            ? null
+            : (cameraDefaultPresetId ?? this.cameraDefaultPresetId),
       );
 
   Map<String, dynamic> toJson() => {
-        'theme_mode': themeMode == ThemeMode.light ? 'light' : 'dark',
+        'theme_mode': switch (themeMode) {
+          ThemeMode.light => 'light',
+          ThemeMode.dark => 'dark',
+          ThemeMode.system => 'system',
+        },
         'locale': overrideLocale?.languageCode,
         'preview_quality': previewQuality.wire,
         'default_binning': defaultBinning.wire,
         'windows_lightplate_dir': windowsLightplateDir,
+        'camera_subpreview_fps': cameraSubpreviewFps.clamp(5, 15),
+        'swap_camera_previews': swapCameraPreviews,
+        'camera_hdr_enabled': cameraHdrEnabled,
+        'camera_hdr_stops': cameraHdrStops.clamp(1, 10),
+        'camera_antibanding_mode': cameraAntibandingMode,
+        'camera_export_pixels': cameraExportPixels.wire,
+        'camera_default_preset_id': cameraDefaultPresetId,
       };
+
+  static String _normAntibanding(String? raw) {
+    return switch (raw?.toLowerCase()) {
+      '50hz' => '50hz',
+      '60hz' => '60hz',
+      'off' => 'off',
+      _ => 'auto',
+    };
+  }
 
   factory AppSettings.fromJson(Map<String, dynamic> json) {
     final themeWire = json['theme_mode'] as String?;
     final locWire = json['locale'] as String?;
     final dirWire = (json['windows_lightplate_dir'] as String?)?.trim();
     return AppSettings(
-      themeMode: themeWire == 'light' ? ThemeMode.light : ThemeMode.dark,
+      themeMode: switch (themeWire) {
+        'light' => ThemeMode.light,
+        'dark' => ThemeMode.dark,
+        _ => ThemeMode.system,
+      },
       overrideLocale: (locWire != null && locWire.isNotEmpty) ? Locale(locWire) : null,
       previewQuality: PreviewQuality.fromWire(json['preview_quality'] as String?),
       defaultBinning: DefaultBinningPreference.fromWire(json['default_binning'] as String?),
       windowsLightplateDir: (dirWire != null && dirWire.isNotEmpty) ? dirWire : null,
+      cameraSubpreviewFps: ((json['camera_subpreview_fps'] as num?)?.toInt() ?? 10).clamp(5, 15),
+      swapCameraPreviews: json['swap_camera_previews'] as bool? ?? false,
+      cameraHdrEnabled: json['camera_hdr_enabled'] as bool? ?? true,
+      cameraHdrStops: ((json['camera_hdr_stops'] as num?)?.toInt() ?? 6).clamp(1, 10),
+      cameraAntibandingMode: _normAntibanding(json['camera_antibanding_mode'] as String?),
+      cameraExportPixels: CameraExportPixels.fromWire(json['camera_export_pixels'] as String?),
+      cameraDefaultPresetId: (json['camera_default_preset_id'] as String?)?.trim().isNotEmpty == true
+          ? (json['camera_default_preset_id'] as String).trim()
+          : null,
     );
   }
 }
@@ -186,11 +284,11 @@ class AppSettingsStore {
     return File('${dir.path}${Platform.pathSeparator}photon_meteor_settings.json');
   }
 
-  Future<AppSettings> load() async {
+  Future<AppSettings> load({File? overrideFile}) async {
     try {
-      final f = await _settingsFile();
-      if (!await f.exists()) return AppSettings.defaults();
-      final raw = await f.readAsString();
+      final f = overrideFile ?? await _settingsFile();
+      if (!f.existsSync()) return AppSettings.defaults();
+      final raw = f.readAsStringSync();
       if (raw.trim().isEmpty) return AppSettings.defaults();
       final map = jsonDecode(raw) as Map<String, dynamic>;
       return AppSettings.fromJson(map);
@@ -199,16 +297,18 @@ class AppSettingsStore {
     }
   }
 
-  Future<void> save(AppSettings settings) async {
+  Future<void> save(AppSettings settings, {File? overrideFile}) async {
     try {
-      final f = await _settingsFile();
-      await f.parent.create(recursive: true);
-      final tmp = File('${f.path}.tmp');
-      await tmp.writeAsString(jsonEncode(settings.toJson()), flush: true);
-      if (await f.exists()) {
-        await f.delete();
+      final f = overrideFile ?? await _settingsFile();
+      if (!f.parent.existsSync()) {
+        f.parent.createSync(recursive: true);
       }
-      await tmp.rename(f.path);
+      final tmp = File('${f.path}.tmp');
+      tmp.writeAsStringSync(jsonEncode(settings.toJson()), flush: true);
+      if (f.existsSync()) {
+        f.deleteSync();
+      }
+      tmp.renameSync(f.path);
     } catch (_) {}
   }
 }

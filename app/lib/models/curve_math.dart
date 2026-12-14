@@ -148,19 +148,31 @@ double _sample10nm(List<double> table, double nm) {
 }
 
 /// Tukey raised-cosine window matching `photon_core::spectral::tukey_window`.
-double tukeyWindow(double lambdaNm, double centerNm, double toleranceNm, double softness) {
-  final tol = math.max(toleranceNm, 1.0);
+double tukeyWindowAsym(
+  double lambdaNm,
+  double centerNm,
+  double leftHalfNm,
+  double rightHalfNm,
+  double softness,
+) {
+  final diff = lambdaNm - centerNm;
+  final halfTol = math.max(diff < 0.0 ? leftHalfNm : rightHalfNm, 0.5);
   final s = softness.clamp(0.0, 1.0);
-  final dist = (lambdaNm - centerNm).abs();
+  final dist = diff.abs();
   if (s <= 1e-4) {
-    return dist <= tol * 0.5 ? 1.0 : 0.0;
+    return dist <= halfTol ? 1.0 : 0.0;
   }
-  final halfFlat = 0.5 * tol * (1.0 - s);
-  final halfEdge = 0.5 * tol * (1.0 + s);
+  final halfFlat = halfTol * (1.0 - s);
+  final halfEdge = halfTol * (1.0 + s);
   if (dist <= halfFlat) return 1.0;
   if (dist >= halfEdge) return 0.0;
   final u = (dist - halfFlat) / (halfEdge - halfFlat);
   return 0.5 * (1.0 + math.cos(math.pi * u));
+}
+
+double tukeyWindow(double lambdaNm, double centerNm, double toleranceNm, double softness) {
+  final half = 0.5 * math.max(toleranceNm, 1.0);
+  return tukeyWindowAsym(lambdaNm, centerNm, half, half, softness);
 }
 
 /// Smooth CIE 1931 visual visibility weight in [0, 1], matching `band_visual_visibility`.
@@ -182,7 +194,7 @@ double evaluateStrayWeightAtNm(
   var pass = 1.0;
   var minDistNm = double.infinity;
   for (final src in sources) {
-    final w = tukeyWindow(nm, src.wavelengthNm, src.toleranceNm, src.softness).clamp(0.0, 1.0);
+    final w = tukeyWindowAsym(nm, src.wavelengthNm, src.effectiveLeftHalfNm, src.effectiveRightHalfNm, src.softness).clamp(0.0, 1.0);
     pass *= (1.0 - w);
     final halfFlat = 0.5 * math.max(src.toleranceNm, 1.0) * (1.0 - src.softness.clamp(0.0, 1.0));
     final d = math.max((nm - src.wavelengthNm).abs() - halfFlat, 0.0);
@@ -240,7 +252,7 @@ Color chromogenicSourcesBorderColor(List<WavelengthSource> sources, Color fallba
     final nm = 380.0 + i * stepNm;
     var pass = 1.0;
     for (final src in sources) {
-      final w = tukeyWindow(nm, src.wavelengthNm, src.toleranceNm, src.softness).clamp(0.0, 1.0);
+      final w = tukeyWindowAsym(nm, src.wavelengthNm, src.effectiveLeftHalfNm, src.effectiveRightHalfNm, src.softness).clamp(0.0, 1.0);
       pass *= (1.0 - w);
     }
     final resp = 1.0 - pass;
@@ -459,6 +471,29 @@ Color hueNormToColor(double h) {
   double dot3(List<double> a, List<double> b) =>
       a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
 
+  final aAdj = [0.0, 0.0, 0.0];
+  final aCross = [0.0, 0.0, 0.0];
+  var hasAdj = false;
+  var hasCross = false;
+  for (var j = 0; j < stack.length; j++) {
+    if (j == targetPos) continue;
+    final cj = layerOutputVec(stack[j]);
+    if ((j - targetPos).abs() == 1) {
+      hasAdj = true;
+      aAdj[0] += cj[0];
+      aAdj[1] += cj[1];
+      aAdj[2] += cj[2];
+    } else {
+      hasCross = true;
+      aCross[0] += cj[0];
+      aCross[1] += cj[1];
+      aCross[2] += cj[2];
+    }
+  }
+  if (!hasAdj && !hasCross) {
+    return (0.0, 0.0);
+  }
+
   final cSelf = layerOutputVec(stack[targetPos]);
   final cMax = math.max(cSelf[0], math.max(cSelf[1], cSelf[2]));
   final target = [
@@ -467,98 +502,113 @@ Color hueNormToColor(double h) {
     math.max(cMax - cSelf[2], 0.0),
   ];
   final tt = dot3(target, target);
-  if (tt <= 1e-10) {
-    return (0.0, 0.0);
-  }
 
-  final aAdj = [0.0, 0.0, 0.0];
-  final aCross = [0.0, 0.0, 0.0];
-  for (var j = 0; j < stack.length; j++) {
-    if (j == targetPos) continue;
-    final cj = layerOutputVec(stack[j]);
-    if ((j - targetPos).abs() == 1) {
-      aAdj[0] += cj[0];
-      aAdj[1] += cj[1];
-      aAdj[2] += cj[2];
-    } else {
-      aCross[0] += cj[0];
-      aCross[1] += cj[1];
-      aCross[2] += cj[2];
+  var wNnlsAdj = 0.0;
+  var wNnlsCross = 0.0;
+  var err = 1.0;
+
+  if (tt > 1e-10) {
+    final aa = dot3(aAdj, aAdj);
+    final cc = dot3(aCross, aCross);
+    final ac = dot3(aAdj, aCross);
+    final at = dot3(aAdj, target);
+    final ct = dot3(aCross, target);
+
+    final candidates = <(double, double)>[(0.0, 0.0)];
+    if (aa > 1e-10) {
+      candidates.add((math.max(at / aa, 0.0), 0.0));
+    }
+    if (cc > 1e-10) {
+      candidates.add((0.0, math.max(ct / cc, 0.0)));
+    }
+    final det = aa * cc - ac * ac;
+    if (det > 1e-10) {
+      final wa = (cc * at - ac * ct) / det;
+      final wc = (aa * ct - ac * at) / det;
+      if (wa >= 0.0 && wc >= 0.0) {
+        candidates.add((wa, wc));
+      }
+    }
+
+    var best = (0.0, 0.0);
+    var bestErr2 = double.infinity;
+    for (final (wa, wc) in candidates) {
+      final rx = wa * aAdj[0] + wc * aCross[0] - target[0];
+      final ry = wa * aAdj[1] + wc * aCross[1] - target[1];
+      final rz = wa * aAdj[2] + wc * aCross[2] - target[2];
+      final err2 = rx * rx + ry * ry + rz * rz;
+      if (err2 < bestErr2) {
+        bestErr2 = err2;
+        best = (wa, wc);
+      }
+    }
+
+    final m = math.max(best.$1, best.$2);
+    if (m > 1e-6) {
+      final sStar = [
+        best.$1 * aAdj[0] + best.$2 * aCross[0],
+        best.$1 * aAdj[1] + best.$2 * aCross[1],
+        best.$1 * aAdj[2] + best.$2 * aCross[2],
+      ];
+      final sNorm = math.sqrt(dot3(sStar, sStar));
+      final tNorm = math.sqrt(tt);
+      if (sNorm > 1e-6 && tNorm > 1e-6) {
+        final cosTheta = (dot3(sStar, target) / (sNorm * tNorm)).clamp(0.0, 1.0);
+        err = (math.acos(cosTheta) / (math.pi * 0.5)).clamp(0.0, 1.0);
+        wNnlsAdj = (best.$1 / m).clamp(0.0, 1.0);
+        wNnlsCross = (best.$2 / m).clamp(0.0, 1.0);
+      }
     }
   }
-
-  final aa = dot3(aAdj, aAdj);
-  final cc = dot3(aCross, aCross);
-  final ac = dot3(aAdj, aCross);
-  final at = dot3(aAdj, target);
-  final ct = dot3(aCross, target);
-
-  final candidates = <(double, double)>[(0.0, 0.0)];
-  if (aa > 1e-10) {
-    candidates.add((math.max(at / aa, 0.0), 0.0));
-  }
-  if (cc > 1e-10) {
-    candidates.add((0.0, math.max(ct / cc, 0.0)));
-  }
-  final det = aa * cc - ac * ac;
-  if (det > 1e-10) {
-    final wa = (cc * at - ac * ct) / det;
-    final wc = (aa * ct - ac * at) / det;
-    if (wa >= 0.0 && wc >= 0.0) {
-      candidates.add((wa, wc));
-    }
-  }
-
-  var best = (0.0, 0.0);
-  var bestErr2 = double.infinity;
-  for (final (wa, wc) in candidates) {
-    final rx = wa * aAdj[0] + wc * aCross[0] - target[0];
-    final ry = wa * aAdj[1] + wc * aCross[1] - target[1];
-    final rz = wa * aAdj[2] + wc * aCross[2] - target[2];
-    final err2 = rx * rx + ry * ry + rz * rz;
-    if (err2 < bestErr2) {
-      bestErr2 = err2;
-      best = (wa, wc);
-    }
-  }
-
-  final m = math.max(best.$1, best.$2);
-  if (m <= 1e-6) {
-    return (0.0, 0.0);
-  }
-
-  final sStar = [
-    best.$1 * aAdj[0] + best.$2 * aCross[0],
-    best.$1 * aAdj[1] + best.$2 * aCross[1],
-    best.$1 * aAdj[2] + best.$2 * aCross[2],
-  ];
-  final sNorm = math.sqrt(dot3(sStar, sStar));
-  final tNorm = math.sqrt(tt);
-  if (sNorm <= 1e-6 || tNorm <= 1e-6) {
-    return (0.0, 0.0);
-  }
-
-  final cosTheta = (dot3(sStar, target) / (sNorm * tNorm)).clamp(0.0, 1.0);
-  final err = (math.acos(cosTheta) / (math.pi * 0.5)).clamp(0.0, 1.0);
 
   final tol = targetCh.vDirTolerance.clamp(0.0, 1.0);
-  final rIn = 0.45 * tol;
-  final rOut = math.max(1.35 * tol, 0.04);
   final double gate;
-  if (err <= rIn) {
+  if (err <= 1e-4) {
     gate = 1.0;
-  } else if (err >= rOut) {
+  } else if (tol <= 1e-5) {
     gate = 0.0;
   } else {
-    final u = (err - rIn) / (rOut - rIn);
-    gate = 0.5 * (1.0 + math.cos(math.pi * u));
+    final u = ((tol - 0.5 * err) / math.max(0.75 * err, 0.05)).clamp(0.0, 1.0);
+    gate = 0.5 - 0.5 * math.cos(math.pi * u);
   }
 
-  final scale = strength * gate;
-  return (
-    (scale * (best.$1 / m)).clamp(0.0, 1.0),
-    (scale * (best.$2 / m)).clamp(0.0, 1.0),
-  );
+  final beta = tol * tol;
+  final outAdj = hasAdj
+      ? strength * (gate * wNnlsAdj + (1.0 - gate * wNnlsAdj) * beta)
+      : 0.0;
+  final outCross = hasCross
+      ? strength * (gate * wNnlsCross + (1.0 - gate * wNnlsCross) * beta)
+      : 0.0;
+
+  return (outAdj.clamp(0.0, 1.0), outCross.clamp(0.0, 1.0));
+}
+
+/// Computes a chromogenic layer's output-spectrum border & glow color from its effective
+/// Curve B hue at `0.0 EV` softened by `outputSoftness` (instead of input wavelength W).
+Color chromogenicOutputBorderColor(ChromogenicLayer ch, Color fallback) {
+  final hue = evaluateCurvePchip(
+    ch.effectiveCurveB,
+    0.0,
+    CurveExtrapolation.horizontalClamp,
+    minY: 0.0,
+    maxY: 1.0,
+  ).clamp(0.0, 1.0);
+  final rec = hueToRec2020Pure(hue);
+  final sr = math.max(1.6604910 * rec[0] - 0.5876411 * rec[1] - 0.0728499 * rec[2], 0.0);
+  final sg = math.max(-0.1245505 * rec[0] + 1.1328999 * rec[1] - 0.0083494 * rec[2], 0.0);
+  final sb = math.max(-0.0181508 * rec[0] - 0.1005789 * rec[1] + 1.1187297 * rec[2], 0.0);
+  final m = math.max(sr, math.max(sg, sb));
+  if (m <= 1e-6) return fallback;
+  final nr = sr / m;
+  final ng = sg / m;
+  final nb = sb / m;
+  // Reflect outputSoftness smoothly toward neutral D65 white luminescence
+  final soft = ch.outputSoftness.clamp(0.0, 1.0);
+  final mixW = soft * soft * 0.72;
+  final r = nr * (1.0 - mixW) + mixW;
+  final g = ng * (1.0 - mixW) + mixW;
+  final b = nb * (1.0 - mixW) + mixW;
+  return _normalizeLinearSrgbToColor(r, g, b);
 }
 
 /// Converts wavelength (380..780nm) to perceptual display sRGB using exact CIE 1931 2-deg CMFs
@@ -577,3 +627,234 @@ Color wavelengthToColor(double nm) {
   final sb = 0.0556434 * x - 0.2040259 * y + 1.0572252 * z;
   return _normalizeLinearSrgbToColor(sr, sg, sb);
 }
+
+/// Complete 380–780 nm CIE 1931 visible spectrum gradient reference (matches the top imaging bar).
+final List<Color> visibleSpectrumGradientStops = List<Color>.unmodifiable(
+  List<Color>.generate(65, (i) => wavelengthToColor(380.0 + (i / 64.0) * 400.0)),
+);
+
+/// Integrates a single `WavelengthSource`'s Tukey window against CIE 1931 CMF + D65 (4 nm step)
+/// and returns the normalized perceptual sRGB mixed color (`max == 1.0`).
+Color wavelengthSourceMixedColor(WavelengthSource src, Color fallback) {
+  const numSamples = 101;
+  const stepNm = 400.0 / (numSamples - 1);
+  double x = 0.0, y = 0.0, z = 0.0;
+  double wx = 0.0, wy = 0.0, wz = 0.0;
+  double respSum = 0.0;
+
+  for (var i = 0; i < numSamples; i++) {
+    final nm = 380.0 + i * stepNm;
+    final w = tukeyWindowAsym(nm, src.wavelengthNm, src.effectiveLeftHalfNm, src.effectiveRightHalfNm, src.softness).clamp(0.0, 1.0);
+    respSum += w;
+
+    final d65 = _sample10nm(_cieD65_10nm, nm);
+    final cx = _sample10nm(_cieX10nm, nm);
+    final cy = _sample10nm(_cieY10nm, nm);
+    final cz = _sample10nm(_cieZ10nm, nm);
+
+    wx += d65 * cx;
+    wy += d65 * cy;
+    wz += d65 * cz;
+    x += w * d65 * cx;
+    y += w * d65 * cy;
+    z += w * d65 * cz;
+  }
+  if (respSum <= 1e-6 || wx <= 1e-6 || wy <= 1e-6 || wz <= 1e-6) {
+    return fallback;
+  }
+
+  final xc = x * (0.95047 / wx);
+  final yc = y * (1.00000 / wy);
+  final zc = z * (1.08883 / wz);
+
+  final sr = 3.2404542 * xc - 1.5371385 * yc - 0.4985314 * zc;
+  final sg = -0.9692660 * xc + 1.8760108 * yc + 0.0415560 * zc;
+  final sb = 0.0556434 * xc - 0.2040259 * yc + 1.0572252 * zc;
+  if (math.max(sr, math.max(sg, sb)) <= 1e-6) return fallback;
+  return _normalizeLinearSrgbToColor(sr, sg, sb);
+}
+
+/// 17-stop gradient for `toleranceNm` (10..300 nm) using current `wavelengthNm` & `softness`.
+List<Color> wavelengthToleranceGradientStops(WavelengthSource src) {
+  final fb = wavelengthToColor(src.wavelengthNm);
+  return List<Color>.generate(17, (k) {
+    final tol = 10.0 + (k / 16.0) * 290.0;
+    return wavelengthSourceMixedColor(src.copyWith(toleranceNm: tol), fb);
+  });
+}
+
+/// 17-stop gradient for `softness` (0.0..1.0) using current `wavelengthNm` & `toleranceNm`.
+List<Color> wavelengthSoftnessGradientStops(WavelengthSource src) {
+  final fb = wavelengthToColor(src.wavelengthNm);
+  return List<Color>.generate(17, (k) {
+    final soft = k / 16.0;
+    return wavelengthSourceMixedColor(src.copyWith(softness: soft), fb);
+  });
+}
+
+
+/// Returns true if [curve] is null or effectively a flat `y == 1.0` sensitivity identity curve.
+bool isFlatSensitivityCurve(Curve1D? curve) {
+  if (curve == null || curve.points.isEmpty) return true;
+  for (final p in curve.points) {
+    if ((p.y - 1.0).abs() > 1e-3) return false;
+  }
+  return true;
+}
+
+/// Computes the Tukey-weighted average physical wavelength color across a source's full
+/// spectral coverage (including softness feathering) for the sensitivity curve preview button.
+Color averageWavelengthColorForCoverage({
+  required double centerNm,
+  required double leftHalfNm,
+  required double rightHalfNm,
+  required double softness,
+}) {
+  final s = softness.clamp(0.0, 1.0);
+  final lo = (centerNm - leftHalfNm * (1.0 + s)).clamp(380.0, 780.0).toDouble();
+  final hi = (centerNm + rightHalfNm * (1.0 + s)).clamp(380.0, 780.0).toDouble();
+  if (hi <= lo + 1e-3) {
+    return wavelengthToColor(centerNm);
+  }
+  const samples = 24;
+  var wSum = 0.0;
+  var wlSum = 0.0;
+  for (var i = 0; i < samples; i++) {
+    final nm = lo + (hi - lo) * ((i + 0.5) / samples);
+    final w = tukeyWindowAsym(nm, centerNm, leftHalfNm, rightHalfNm, s);
+    wSum += w;
+    wlSum += w * nm;
+  }
+  final avgNm = wSum > 1e-6 ? (wlSum / wSum) : 0.5 * (lo + hi);
+  return wavelengthToColor(avgNm);
+}
+
+/// Computes exact per-layer inhibition weights applied by visible chromogenic layer at
+/// [idx] onto every visible chromogenic layer `j`, matching Rust
+/// `photon_core::schema::resolve_chromogenic_inhibition_weights` 1:1.
+List<double> resolveChromogenicInhibitionWeights(
+  List<ChromogenicLayer> chromoLayers,
+  int idx,
+) {
+  final n = chromoLayers.length;
+  if (idx < 0 || idx >= n) return List<double>.filled(n, 0.0);
+  final cur = chromoLayers[idx];
+  if (!cur.vDirEnabled) {
+    final adj = cur.inhibitionAdjacent.clamp(0.0, 1.0).toDouble();
+    final cross = cur.inhibitionCross.clamp(0.0, 1.0).toDouble();
+    return List<double>.generate(n, (j) {
+      final d = (j - idx).abs();
+      if (d == 0) return 0.0;
+      return d == 1 ? adj : cross;
+    });
+  }
+
+  final strength = cur.vDirStrength.clamp(0.0, 1.0).toDouble();
+  if (strength <= 1e-6 || n < 2) return List<double>.filled(n, 0.0);
+
+  List<double> layerOutputVec(ChromogenicLayer layer) {
+    final cb = layer.curveBEnabled
+        ? layer.resolvedCurveB
+        : Curve1D.flatHueExposure(layer.primaryHueNorm);
+    final hue = evaluateCurvePchip(
+      cb,
+      0.0,
+      CurveExtrapolation.horizontalClamp,
+      minY: 0.0,
+      maxY: 1.0,
+    ).clamp(0.0, 1.0).toDouble();
+    return hueToRec2020Pure(hue);
+  }
+
+  double dot3(List<double> a, List<double> b) =>
+      a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+
+  final otherIndices = <int>[for (var j = 0; j < n; j++) if (j != idx) j];
+  final otherVecs = <List<double>>[for (final j in otherIndices) layerOutputVec(chromoLayers[j])];
+  final mVars = otherIndices.length;
+
+  final cSelf = layerOutputVec(cur);
+  final cMax = math.max(cSelf[0], math.max(cSelf[1], cSelf[2]));
+  final target = [
+    math.max(cMax - cSelf[0], 0.0),
+    math.max(cMax - cSelf[1], 0.0),
+    math.max(cMax - cSelf[2], 0.0),
+  ];
+  final tt = dot3(target, target);
+
+  final wNnls = List<double>.filled(mVars, 0.0);
+  var err = 1.0;
+
+  if (tt > 1e-10) {
+    final lambda = 1e-5 * tt;
+    final hMat = List<double>.filled(mVars * mVars, 0.0);
+    final gVec = List<double>.filled(mVars, 0.0);
+    for (var a = 0; a < mVars; a++) {
+      gVec[a] = dot3(otherVecs[a], target);
+      for (var b = 0; b < mVars; b++) {
+        hMat[a * mVars + b] = dot3(otherVecs[a], otherVecs[b]) + (a == b ? lambda : 0.0);
+      }
+    }
+
+    final w = List<double>.filled(mVars, 0.0);
+    for (var iter = 0; iter < 64; iter++) {
+      var maxDelta = 0.0;
+      for (var a = 0; a < mVars; a++) {
+        final diag = hMat[a * mVars + a];
+        if (diag <= 1e-12) continue;
+        var off = 0.0;
+        for (var b = 0; b < mVars; b++) {
+          if (b != a) off += hMat[a * mVars + b] * w[b];
+        }
+        final newW = math.max((gVec[a] - off) / diag, 0.0);
+        final delta = (newW - w[a]).abs();
+        if (delta > maxDelta) maxDelta = delta;
+        w[a] = newW;
+      }
+      if (maxDelta < 1e-6) break;
+    }
+
+    var maxW = 0.0;
+    for (final wk in w) {
+      if (wk > maxW) maxW = wk;
+    }
+    if (maxW > 1e-6) {
+      final sStar = [0.0, 0.0, 0.0];
+      for (var k = 0; k < mVars; k++) {
+        sStar[0] += w[k] * otherVecs[k][0];
+        sStar[1] += w[k] * otherVecs[k][1];
+        sStar[2] += w[k] * otherVecs[k][2];
+      }
+      final sNorm = math.sqrt(dot3(sStar, sStar));
+      final tNorm = math.sqrt(tt);
+      if (sNorm > 1e-6 && tNorm > 1e-6) {
+        final cosTheta = (dot3(sStar, target) / (sNorm * tNorm)).clamp(0.0, 1.0).toDouble();
+        err = (math.acos(cosTheta) / (math.pi * 0.5)).clamp(0.0, 1.0).toDouble();
+        for (var k = 0; k < mVars; k++) {
+          wNnls[k] = (w[k] / maxW).clamp(0.0, 1.0).toDouble();
+        }
+      }
+    }
+  }
+
+  final tol = cur.vDirTolerance.clamp(0.0, 1.0).toDouble();
+  double gate;
+  if (err <= 1e-4) {
+    gate = 1.0;
+  } else if (tol <= 1e-5) {
+    gate = 0.0;
+  } else {
+    final u = ((tol - 0.5 * err) / math.max(0.75 * err, 0.05)).clamp(0.0, 1.0).toDouble();
+    gate = 0.5 - 0.5 * math.cos(math.pi * u);
+  }
+
+  final beta = tol * tol;
+  final out = List<double>.filled(n, 0.0);
+  for (var k = 0; k < mVars; k++) {
+    final origJ = otherIndices[k];
+    final wPure = gate * wNnls[k];
+    out[origJ] = (strength * (wPure + (1.0 - wPure) * beta)).clamp(0.0, 1.0).toDouble();
+  }
+  return out;
+}
+

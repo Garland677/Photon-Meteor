@@ -272,8 +272,18 @@ class _CropRotateOverlayState extends State<CropRotateOverlay> {
     }
   }
 
+  double _distanceOutsideRect(Offset pos, Rect rect) {
+    final dx = pos.dx < rect.left ? rect.left - pos.dx : (pos.dx > rect.right ? pos.dx - rect.right : 0.0);
+    final dy = pos.dy < rect.top ? rect.top - pos.dy : (pos.dy > rect.bottom ? pos.dy - rect.bottom : 0.0);
+    return math.sqrt(dx * dx + dy * dy);
+  }
+
   void _onPanUpdate(DragUpdateDetails details, Rect imgRect) {
     if (_dragCancelled || _dragHandle == _DragHandle.none) return;
+    if (_distanceOutsideRect(details.localPosition, imgRect) > 130.0) {
+      _cancelActiveDrag();
+      return;
+    }
     final dx = (details.localPosition.dx - _dragStartLocal.dx) / math.max(imgRect.width, 1.0);
     final dy = (details.localPosition.dy - _dragStartLocal.dy) / math.max(imgRect.height, 1.0);
 
@@ -423,8 +433,11 @@ class _CropRotateOverlayState extends State<CropRotateOverlay> {
                   }
                 },
                 onPointerMove: (e) {
-                  if (_dragHandle != _DragHandle.none && (e.buttons & kSecondaryMouseButton) != 0) {
-                    _cancelActiveDrag();
+                  if (_dragHandle != _DragHandle.none && !_dragCancelled) {
+                    if ((e.buttons & kSecondaryMouseButton) != 0 ||
+                        _distanceOutsideRect(e.localPosition, imgRect) > 130.0) {
+                      _cancelActiveDrag();
+                    }
                   }
                 },
                 child: GestureDetector(

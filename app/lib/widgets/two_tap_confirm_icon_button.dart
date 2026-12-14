@@ -19,6 +19,7 @@ class TwoTapConfirmIconButton extends StatefulWidget {
     this.warnColor = const Color(0xFFE5534B),
     this.size = 34,
     this.iconSize = 18,
+    this.matchOutlinedButton = false,
   });
 
   final IconData icon;
@@ -31,6 +32,7 @@ class TwoTapConfirmIconButton extends StatefulWidget {
   final Color warnColor;
   final double size;
   final double iconSize;
+  final bool matchOutlinedButton;
 
   @override
   State<TwoTapConfirmIconButton> createState() => _TwoTapConfirmIconButtonState();
@@ -104,6 +106,32 @@ class _TwoTapConfirmIconButtonState extends State<TwoTapConfirmIconButton>
             : _armed
                 ? widget.warnColor
                 : theme.iconTheme.color;
+
+        if (widget.matchOutlinedButton) {
+          return Tooltip(
+            message: _armed ? widget.armedTooltip : widget.tooltip,
+            child: OutlinedButton(
+              onPressed: widget.enabled ? _handleTap : null,
+              style: OutlinedButton.styleFrom(
+                minimumSize: const Size(34, 32),
+                padding: const EdgeInsets.symmetric(horizontal: 10),
+                shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(8)),
+                backgroundColor: _armed ? bgColor : null,
+                foregroundColor: _armed ? widget.warnColor : null,
+                side: _armed
+                    ? BorderSide(
+                        color: widget.warnColor.withValues(alpha: 0.50 + 0.50 * t),
+                        width: 1.4,
+                      )
+                    : null,
+              ),
+              child: Icon(
+                _armed ? (widget.armedIcon ?? widget.icon) : widget.icon,
+                size: widget.iconSize,
+              ),
+            ),
+          );
+        }
 
         return Tooltip(
           message: _armed ? widget.armedTooltip : widget.tooltip,

@@ -134,7 +134,7 @@ class AppLocalizationsEn extends AppLocalizations {
   String get shadows => 'Shadows';
 
   @override
-  String get lumaCurve => 'Luminance Curve';
+  String get lumaCurve => 'Energy Curve';
 
   @override
   String get totalSourceCoverage => 'Total Source Coverage';
@@ -229,7 +229,16 @@ class AppLocalizationsEn extends AppLocalizations {
   String get vDirStrength => 'Chroma Inhibition';
 
   @override
-  String get vDirTolerance => 'Chroma Tolerance';
+  String get vDirTolerance => 'D-Chroma Tolerance';
+
+  @override
+  String get textureActivation => 'Texture Activation';
+
+  @override
+  String get textureControl => 'Texture Control';
+
+  @override
+  String get sensitivityCurve => 'Sensitivity Curve';
 
   @override
   String get curveA => 'Curve A (Intensity)';
@@ -346,6 +355,15 @@ class AppLocalizationsEn extends AppLocalizations {
   String get presetHighContrastFilmName => 'Film';
 
   @override
+  String get presetTomatoSoupName => 'Tomato soup';
+
+  @override
+  String get presetGlassRoomName => 'Glass Room';
+
+  @override
+  String get presetIndikaName => 'Indika';
+
+  @override
   String get filmModalTitle => 'Packaged Lightplates';
 
   @override
@@ -376,7 +394,7 @@ class AppLocalizationsEn extends AppLocalizations {
   String get exportPendingTip => 'Export complete';
 
   @override
-  String get libraryEmptyTitle => 'No photos imported yet';
+  String get libraryEmptyTitle => 'No photos yet';
 
   @override
   String get libraryEmptySubtitle =>
@@ -537,25 +555,30 @@ class AppLocalizationsEn extends AppLocalizations {
   }
 
   @override
+  String presetExportFileFailedMsg(String reason) {
+    return 'Saved in app, but failed to export lightplate file: $reason';
+  }
+
+  @override
   String get pixelBinningLabel => 'Pixel Binning';
 
   @override
   String get pixelBinningOriginal => 'Orig';
 
   @override
-  String get pixelBinning2x2 => '2×2';
+  String get pixelBinning2x2 => '1/4';
 
   @override
-  String get pixelBinning3x3 => '3×3';
+  String get pixelBinning3x3 => '1/9';
 
   @override
-  String get pixelBinning4x4 => '4×4';
+  String get pixelBinning4x4 => '1/16';
 
   @override
   String get defaultBinningLabel => 'Default Resolution (Binning)';
 
   @override
-  String get defaultBinningAuto12Mp => 'Auto (2×2 for ≥12MP)';
+  String get defaultBinningAuto12Mp => 'Auto (1/4 for >12.5MP)';
 
   @override
   String get defaultBinningHint =>
@@ -569,6 +592,19 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get generateLightplateBtn => 'Assemble';
+
+  @override
+  String get assembleLightplateTitle => 'Assemble Lightplate';
+
+  @override
+  String get assembleLightplatePrompt =>
+      'Adjust lightplate details further. You cannot return to the pre-assembly state except by undoing.';
+
+  @override
+  String get clearTemporaryLightplates => 'Clear Temporary Lightplates';
+
+  @override
+  String get clearTemporaryLightplatesConfirmHint => 'Tap again to clear all';
 
   @override
   String get spectralPointSense => 'Sense';
@@ -605,8 +641,143 @@ class AppLocalizationsEn extends AppLocalizations {
       'Cannot overwrite a built-in lightplate';
 
   @override
-  String get windowsLightplateDirLabel => 'Lightplate Save Folder';
+  String get windowsLightplateDirLabel => 'Export Folder';
 
   @override
   String get windowsLightplateDirReset => 'Reset Default';
+
+  @override
+  String get curveSnapLabel => 'Snap';
+
+  @override
+  String residualLightBadge(String layerName) {
+    return 'Residual · $layerName';
+  }
+
+  @override
+  String get residualBottomBadge => 'Transmitted Residual Light';
+
+  @override
+  String get themeSystem => 'System';
+
+  @override
+  String get selectAll => 'Select All';
+
+  @override
+  String get importingTitle => 'Importing';
+
+  @override
+  String importingProgress(int done, int total) {
+    return 'Importing $done / $total';
+  }
+
+  @override
+  String get presetPreviewSourceLabel => 'Cover Preview';
+
+  @override
+  String get presetPreviewReference => 'Reference';
+
+  @override
+  String get presetPreviewCurrentPhoto => 'Current Photo';
+
+  @override
+  String get presetInvalidPngError =>
+      'This PNG image does not contain lightplate data';
+
+  @override
+  String get exportQueueNotificationTitle => 'Photon Meteor Exporting';
+
+  @override
+  String exportQueueNotificationBody(int count) {
+    return '$count remaining to export';
+  }
+
+  @override
+  String exportQueuedMsg(int count) {
+    return 'Queued $count photo(s) for background export';
+  }
+
+  @override
+  String get cameraPermissionDenied => 'Camera permission is required';
+
+  @override
+  String get cameraExportSettingsTitle => 'Camera Export Settings';
+
+  @override
+  String get cameraButtonTooltip => 'Camera';
+
+  @override
+  String get versionSelectBtn => 'Select Version';
+
+  @override
+  String get versionSelectTitle => 'Select Version';
+
+  @override
+  String get versionStatusUpToDate => 'Up to date';
+
+  @override
+  String get versionStatusUpdateAvailable => 'Update available';
+
+  @override
+  String get versionStatusConnectionFailed => 'Unable to connect to GitHub';
+
+  @override
+  String get versionDownloadBtn => 'Download';
+
+  @override
+  String get versionCurrentTag => 'Current';
+
+  @override
+  String get versionRetryBtn => 'Retry';
+
+  @override
+  String get versionEmptyList => 'No releases available';
+
+  @override
+  String get versionDownloadFailed => 'Download or update failed';
+
+  @override
+  String get cameraExportPixelsLabel => 'Export Pixels';
+
+  @override
+  String get cameraExportPixelsNone => 'None';
+
+  @override
+  String get cameraExportPixelsHalf => 'Half';
+
+  @override
+  String get cameraExportPixelsFull => 'Full';
+
+  @override
+  String get cameraSettingsResetLabel => 'Reset camera settings';
+
+  @override
+  String get cameraFlashNoHardware => 'Flash is not available on this lens';
+
+  @override
+  String get versionReleaseNotesEmpty => 'No release notes provided';
+
+  @override
+  String get versionCancelTooltip => 'Cancel';
+
+  @override
+  String get versionUpdateSuccessTitle => 'Update Successful';
+
+  @override
+  String versionUpdateSuccessBody(String version) {
+    return 'Successfully updated to version $version';
+  }
+
+  @override
+  String get versionUpdateFailedTitle => 'Update Failed';
+
+  @override
+  String versionUpdateFailedBody(String version, String reason) {
+    return 'Failed to update to version $version: $reason';
+  }
+
+  @override
+  String versionUpdateFailedBodyNoReason(String version) {
+    return 'Failed to update to version $version. Please try again later.';
+  }
 }

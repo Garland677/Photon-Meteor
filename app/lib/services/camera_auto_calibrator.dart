@@ -1,0 +1,452 @@
+import 'dart:io';
+
+import 'camera_bridge.dart';
+import 'camera_lens_calibration_store.dart';
+import 'photon_bridge.dart';
+import 'storage_service.dart';
+
+class CameraAutoCalibrationResult {
+  const CameraAutoCalibrationResult({
+    required this.recommendedSlots,
+    required this.summaryRows,
+    required this.report,
+    required this.cancelled,
+  });
+
+  final List<CustomLensSlot> recommendedSlots;
+  final List<Map<String, dynamic>> summaryRows;
+  final String report;
+  final bool cancelled;
+}
+
+/// Shared 3-stage hardware auto-calibration engine used by both
+/// [LensCalibrationPage] and [CameraPage]'s first-launch in-place calibration flow.
+class CameraAutoCalibrator {
+  CameraAutoCalibrator._();
+
+  static const List<String> bucketOrder = [
+    'uw',
+    'main',
+    'tele_2x',
+    'tele_3x',
+    'tele_5x',
+    'tele_10x',
+    'front',
+  ];
+
+  static String bucketKeyForCandidate(RawCameraCandidate c) {
+    if (c.isFront) return 'front';
+    final z = c.zoomRatio;
+    if (z < 0.85) return 'uw';
+    if (z <= 1.45) return 'main';
+    if (z < 2.4) return 'tele_2x';
+    if (z < 4.0) return 'tele_3x';
+    if (z < 7.5) return 'tele_5x';
+    return 'tele_10x';
+  }
+
+  static String defaultLabelForBucket(String bucket, RawCameraCandidate c, {required bool isZh}) {
+    switch (bucket) {
+      case 'uw':
+        return '0.6x';
+      case 'main':
+        return '1x';
+      case 'tele_2x':
+        return '2x';
+      case 'tele_3x':
+        return '3x';
+      case 'tele_5x':
+        return '5x';
+      case 'tele_10x':
+        return '10x';
+      case 'front':
+        return isZh ? '前置' : 'Front';
+      default:
+        return c.label;
+    }
+  }
+
+  static Future<CameraAutoCalibrationResult> run({
+    required bool isZh,
+    bool Function()? isCancelled,
+    void Function(double progress, String status)? onProgress,
+    List<RawCameraCandidate>? initialCandidates,
+    List<CustomLensSlot>? existingSlots,
+    bool autoApply = true,
+    bool? platformIsAndroidOverride,
+    Duration settleDelay = const Duration(milliseconds: 520),
+    File? calibrationOverrideFile,
+  }) async {
+    bool cancelled() => isCancelled?.call() ?? false;
+    void emit(double p, String msg) => onProgress?.call(p.clamp(0.0, 1.0), msg);
+
+    final reportBuf = StringBuffer();
+    reportBuf.writeln('=== Photon Meteor Full Auto-Optimization & Diagnostics ===');
+    reportBuf.writeln('GeneratedAt: ${DateTime.now().toIso8601String()}');
+    reportBuf.writeln();
+
+    final recommendedSlots = <CustomLensSlot>[];
+    final summaryRows = <Map<String, dynamic>>[];
+
+    if (!(platformIsAndroidOverride ?? Platform.isAndroid)) {
+      reportBuf.writeln('Non-Android platform: hardware probe skipped.');
+      return CameraAutoCalibrationResult(
+        recommendedSlots: recommendedSlots,
+        summaryRows: summaryRows,
+        report: reportBuf.toString().trimRight(),
+        cancelled: false,
+      );
+    }
+
+    // Stage 0: Environment & permissions audit
+    emit(0.04, isZh ? '阶段 1/3：正在体检本机环境...' : 'Stage 1/3: Auditing environment...');
+    final env = await CameraBridge.instance.getCameraEnvironmentReport();
+    if (env != null && (env['report']?.toString().isNotEmpty ?? false)) {
+      reportBuf.writeln(env['report'].toString().trimRight());
+    } else {
+      reportBuf.writeln('--- Environment Audit ---\n  unavailable (${env?['error'] ?? 'null'})');
+    }
+    reportBuf.writeln();
+
+    // Stage 1: Discover and probe all candidates across focal buckets + front camera
+    final candidates = (initialCandidates != null && initialCandidates.isNotEmpty)
+        ? List<RawCameraCandidate>.from(initialCandidates)
+        : await CameraBridge.instance.listAllCameraCandidates();
+
+    final buckets = <String, List<RawCameraCandidate>>{};
+    for (final c in candidates) {
+      buckets.putIfAbsent(bucketKeyForCandidate(c), () => <RawCameraCandidate>[]).add(c);
+    }
+    final orderedKeys = buckets.keys.toList()
+      ..sort((a, b) {
+        final ia = bucketOrder.indexOf(a);
+        final ib = bucketOrder.indexOf(b);
+        return (ia == -1 ? 99 : ia).compareTo(ib == -1 ? 99 : ib);
+      });
+
+    reportBuf.writeln(
+      '--- Stage 1: Candidate Lens Probing (${candidates.length} candidates, ${orderedKeys.length} groups) ---',
+    );
+    final totalProbeCount = candidates.length.clamp(1, 999);
+    var probedSoFar = 0;
+    final rankedByBucket = <String, List<CustomLensSlot>>{};
+
+    for (final bucket in orderedKeys) {
+      if (cancelled()) break;
+      final group = buckets[bucket]!;
+      group.sort((a, b) {
+        if (a.supportsRaw != b.supportsRaw) return a.supportsRaw ? -1 : 1;
+        if (a.isPhysicalSub != b.isPhysicalSub) return a.isPhysicalSub ? 1 : -1;
+        return b.maxPixels.compareTo(a.maxPixels);
+      });
+
+      final scored = <MapEntry<int, CustomLensSlot>>[];
+      for (final cand in group) {
+        if (cancelled()) break;
+        probedSoFar++;
+        var label = defaultLabelForBucket(bucket, cand, isZh: isZh);
+        if (existingSlots != null && existingSlots.isNotEmpty) {
+          for (final oldSlot in existingSlots) {
+            if (oldSlot.candidateId == cand.candidateId ||
+                bucketKeyForCandidate(RawCameraCandidate(
+                  candidateId: oldSlot.candidateId,
+                  openCameraId: oldSlot.openCameraId,
+                  physicalCameraId: oldSlot.physicalCameraId,
+                  zoomRatioOverride: oldSlot.zoomRatioOverride,
+                  focal35mm: oldSlot.focal35mm,
+                  zoomRatio: oldSlot.zoomRatio,
+                  maxPixels: oldSlot.maxPixels,
+                  supportsRaw: oldSlot.supportsRaw,
+                  isLogical: false,
+                  isPhysicalSub: oldSlot.physicalCameraId != null,
+                  facing: oldSlot.facing,
+                  label: oldSlot.label,
+                )) == bucket) {
+              label = oldSlot.label;
+              break;
+            }
+          }
+        }
+        emit(
+          0.08 + 0.42 * (probedSoFar / totalProbeCount),
+          isZh
+              ? '阶段 1/3：筛选 $label 候选 (${cand.candidateId}, $probedSoFar/$totalProbeCount)...'
+              : 'Stage 1/3: Probing $label (${cand.candidateId}, $probedSoFar/$totalProbeCount)...',
+        );
+        final testSlot = CustomLensSlot.fromCandidate(
+          cand,
+          id: 'auto_${bucket}_${cand.candidateId}',
+          label: label,
+        );
+        final openedSession = await CameraBridge.instance.testOpenCandidate(testSlot);
+        if (openedSession == null) {
+          reportBuf.writeln(
+            '  [$bucket] FAIL open: ${cand.candidateId} (open=${cand.openCameraId}, phys=${cand.physicalCameraId ?? "none"}, raw=${cand.supportsRaw})',
+          );
+          continue;
+        }
+        final health = await CameraBridge.instance.probeActivePreviewHealth();
+        final opened = health?['opened'] == true;
+        final black = health?['blackScreen'] == true;
+        final fps = ((health?['measuredFps'] ?? health?['fps']) as num?)?.toDouble() ?? 0.0;
+        final avgY = (health?['previewAvgLinY'] as num?)?.toDouble() ?? 0.0;
+        final zslActive = health?['zslActive'] == true;
+        final subFallback = health?['subPreviewFallback'] == true;
+        final subCorrupt = health?['subPreviewCorrupt'] == true;
+        final subBlackFrac = (health?['subPreviewBlackBorderFrac'] as num?)?.toDouble() ?? 0.0;
+
+        var score = 0;
+        if (opened && !black) score += 1000;
+        if (cand.supportsRaw) score += 500;
+        if (!cand.isPhysicalSub) score += 120;
+        if (zslActive) score += 100;
+        if (!subFallback) score += 40;
+        if (subCorrupt) score -= 300;
+        score += (fps.clamp(0, 60)).round();
+        score += ((cand.maxPixels / 1000000.0).clamp(0, 50)).round();
+
+        reportBuf.writeln(
+          '  [$bucket] ${opened && !black ? "PASS" : "WARN"}: ${cand.candidateId} | facing=${cand.facing} raw=${cand.supportsRaw} '
+          'fps=${fps.toStringAsFixed(1)} avgLinY=${avgY.toStringAsFixed(4)} black=$black zsl=$zslActive subFallback=$subFallback subCorrupt=$subCorrupt(border=${(subBlackFrac * 100).toStringAsFixed(0)}%) score=$score',
+        );
+        if (opened && !black) {
+          scored.add(MapEntry(score, testSlot));
+        }
+      }
+      if (scored.isNotEmpty) {
+        scored.sort((a, b) => b.key.compareTo(a.key));
+        rankedByBucket[bucket] = scored.map((e) => e.value).toList();
+      }
+    }
+    reportBuf.writeln();
+
+    // Stage 2: Deep real-capture calibration & multi-condition probe with auto-fallback
+    reportBuf.writeln('--- Stage 2: Deep Real-Capture Calibration & Multi-Condition Probe ---');
+    final bucketEntries = rankedByBucket.entries.toList();
+    final totalSelected = bucketEntries.length.clamp(1, 99);
+    var calibratedCount = 0;
+
+    for (final entry in bucketEntries) {
+      if (cancelled()) break;
+      final bucketKey = entry.key;
+      final candidatesForBucket = entry.value;
+      calibratedCount++;
+      CustomLensSlot? acceptedSlot;
+
+      for (var cIdx = 0; cIdx < candidatesForBucket.length; cIdx++) {
+        if (cancelled()) break;
+        final slot = candidatesForBucket[cIdx].clearCalibration();
+        final tryTag = cIdx == 0 ? '' : ' (备选#${cIdx + 1})';
+        emit(
+          0.52 + 0.42 * (calibratedCount / totalSelected),
+          isZh
+              ? '阶段 2/3：正在实拍校准 ${slot.label}$tryTag ($calibratedCount/$totalSelected)...'
+              : 'Stage 2/3: Calibrating ${slot.label}$tryTag ($calibratedCount/$totalSelected)...',
+        );
+
+        final openedSession = await CameraBridge.instance.testOpenCandidate(slot);
+        if (openedSession == null) {
+          reportBuf.writeln(
+            '=== ${slot.label} [${slot.candidateId}]$tryTag: FAILED to re-open in Stage 2 ===',
+          );
+          continue;
+        }
+        if (settleDelay > Duration.zero) {
+          await Future<void>.delayed(settleDelay);
+        }
+        final probe = await CameraBridge.instance.probeAndCalibrateActiveLens(
+          slotLabel: '${slot.label} (${slot.candidateId})',
+          testManualShutter: true,
+        );
+        final ok = probe?['ok'] == true;
+        final blackScreen = probe?['blackScreen'] == true;
+        final rawCorrupt = probe?['rawCorrupt'] == true;
+        final score = (probe?['score'] as num?)?.toInt() ?? 0;
+        final wbR = ((probe?['wbGainR'] as num?)?.toDouble() ?? 1.0).clamp(0.88, 1.15);
+        final wbB = ((probe?['wbGainB'] as num?)?.toDouble() ?? 1.0).clamp(0.88, 1.15);
+        final evBias = ((probe?['exposureBiasEv'] as num?)?.toDouble() ?? 0.0).clamp(-0.6, 0.6);
+        final hiBias = ((probe?['highlightsBias'] as num?)?.toDouble() ?? 0.0).clamp(-0.35, 0.35);
+        final shBias = ((probe?['shadowsBias'] as num?)?.toDouble() ?? 0.0).clamp(-0.35, 0.35);
+        final zslHit = probe?['zslHit'] == true;
+        final halLagMs = (probe?['halLagMs'] as num?)?.toDouble() ?? -1.0;
+        final warnings = (probe?['warnings'] as List<dynamic>? ?? const [])
+            .map((e) => e.toString())
+            .toList();
+        final lensReport = probe?['report']?.toString() ?? 'No report';
+        reportBuf.writeln(lensReport);
+        reportBuf.writeln();
+
+        if (!ok || blackScreen || (slot.supportsRaw && rawCorrupt)) {
+          reportBuf.writeln(
+            '  -> [$bucketKey] Candidate ${slot.candidateId} rejected (ok=$ok, black=$blackScreen, rawCorrupt=$rawCorrupt), trying next fallback...',
+          );
+          continue;
+        }
+
+        final calibrated = slot.copyWith(
+          wbGainR: wbR,
+          wbGainB: wbB,
+          exposureBiasEv: evBias,
+          highlightsBias: hiBias,
+          shadowsBias: shBias,
+        );
+        acceptedSlot = calibrated;
+        recommendedSlots.add(calibrated);
+        summaryRows.add({
+          'label': calibrated.label,
+          'candidateId': calibrated.candidateId,
+          'supportsRaw': calibrated.supportsRaw,
+          'ok': ok,
+          'score': score,
+          'wbR': wbR,
+          'wbB': wbB,
+          'evBias': evBias,
+          'zslHit': zslHit,
+          'halLagMs': halLagMs,
+          'warnings': warnings,
+          'slot': calibrated,
+        });
+        break;
+      }
+
+      if (acceptedSlot == null && candidatesForBucket.isNotEmpty) {
+        final fb = candidatesForBucket.first.clearCalibration();
+        recommendedSlots.add(fb);
+        summaryRows.add({
+          'label': fb.label,
+          'candidateId': fb.candidateId,
+          'supportsRaw': fb.supportsRaw,
+          'ok': false,
+          'score': 0,
+          'wbR': 1.0,
+          'wbB': 1.0,
+          'evBias': 0.0,
+          'zslHit': false,
+          'halLagMs': -1.0,
+          'warnings': const ['ALL_CANDIDATES_CAPTURE_FAILED'],
+          'slot': fb,
+        });
+      }
+    }
+
+    // Stage 2.5: Multi-Frame HDR Burst & Merge Self-Test (Debug Diagnostics)
+    if (!cancelled()) {
+      final rawSlot = recommendedSlots
+              .where((s) => s.supportsRaw && !s.isFront && (s.zoomRatio >= 0.85 && s.zoomRatio <= 1.45))
+              .firstOrNull ??
+          recommendedSlots.where((s) => s.supportsRaw && !s.isFront).firstOrNull ??
+          recommendedSlots.where((s) => s.supportsRaw).firstOrNull;
+      if (rawSlot != null) {
+        emit(
+          0.93,
+          isZh
+              ? '阶段 2.5/3：正在检测多帧 HDR 合成 (${rawSlot.label})...'
+              : 'Stage 2.5/3: Probing Multi-Frame HDR (${rawSlot.label})...',
+        );
+        reportBuf.writeln('--- Stage 2.5: Multi-Frame HDR Burst & Merge Diagnostics (${rawSlot.label} / ${rawSlot.candidateId}) ---');
+        final openedForHdr = await CameraBridge.instance.testOpenCandidate(rawSlot);
+        if (openedForHdr == null) {
+          reportBuf.writeln('  HDR probe skipped: failed to reopen RAW lens ${rawSlot.candidateId}.');
+        } else {
+          if (settleDelay > Duration.zero) {
+            await Future<void>.delayed(settleDelay);
+          }
+          final hdrProbe = await CameraBridge.instance.probeHdrBurstCapture(hdrExtendStops: 3);
+          if (hdrProbe == null) {
+            reportBuf.writeln('  HDR probe unavailable on this host/channel.');
+          } else {
+            final paths = (hdrProbe['framePaths'] as List<dynamic>? ?? const [])
+                .map((e) => e.toString())
+                .where((e) => e.isNotEmpty)
+                .toList();
+            final expProds = (hdrProbe['exposureProducts'] as List<dynamic>? ?? const [])
+                .whereType<num>()
+                .map((e) => e.toDouble())
+                .toList();
+            final details = (hdrProbe['frameDetails'] as List<dynamic>? ?? const [])
+                .whereType<Map<dynamic, dynamic>>()
+                .toList();
+            reportBuf.writeln(
+              '  Capture: ok=${hdrProbe['ok']} raw=${hdrProbe['activeSupportsRaw']} '
+              'zslBase=${hdrProbe['zslBaseCount']} burstMatched=${hdrProbe['burstMatched']}/${hdrProbe['burstExpected']} '
+              'timedOut=${hdrProbe['timedOut']} antibanding=${hdrProbe['antibandingMode']} err=${hdrProbe['error'] ?? "none"}',
+            );
+            if (hdrProbe['baseExpNs'] != null) {
+              final baseMs = ((hdrProbe['baseExpNs'] as num?)?.toDouble() ?? 0.0) / 1e6;
+              final underMs = ((hdrProbe['underReqExpNs'] as num?)?.toDouble() ?? 0.0) / 1e6;
+              final overMs = ((hdrProbe['overReqExpNs'] as num?)?.toDouble() ?? 0.0) / 1e6;
+              final hwMaxMs = ((hdrProbe['hwMaxExpNs'] as num?)?.toDouble() ?? 0.0) / 1e6;
+              reportBuf.writeln(
+                '  BracketTargets: base=${baseMs.toStringAsFixed(2)}ms/ISO${hdrProbe['baseIso']}(boost=${hdrProbe['baseBoost']}) '
+                'under=${underMs.toStringAsFixed(2)}ms/ISO${hdrProbe['underReqIso']} '
+                'over=${overMs.toStringAsFixed(2)}ms/ISO${hdrProbe['overReqIso']} | '
+                'hwMax=${hwMaxMs.toStringAsFixed(1)}ms/ISO${hdrProbe['hwMaxIso']}/boost${hdrProbe['hwMaxBoost']} | '
+                'overHitHwCeiling=${hdrProbe['overHitHwCeiling']} overHalClamped=${hdrProbe['overHalClamped']}',
+              );
+            }
+            for (final d in details) {
+              final expMs = ((d['expNs'] as num?)?.toDouble() ?? 0.0) / 1e6;
+              final evVal = (d['evFromBase'] as num?)?.toDouble();
+              final evStr = evVal == null ? '' : ' ev=${evVal >= 0 ? "+" : ""}${evVal.toStringAsFixed(2)}';
+              reportBuf.writeln(
+                '    frame[${d['index']}] src=${d['source']} exp=${expMs.toStringAsFixed(2)}ms '
+                'iso=${d['iso']} boost=${d['postRawBoost']}$evStr '
+                'expProd=${((d['expProd'] as num?)?.toDouble() ?? 0.0).toStringAsFixed(3)} '
+                'bytes=${d['fileBytes']} rawMean=${((d['rawMean'] as num?)?.toDouble() ?? 0.0).toStringAsFixed(1)} rawMax=${d['rawMax']}',
+              );
+            }
+            if (paths.length >= 2) {
+              final outMerged = '${paths.first}.merged_probe.dng';
+              try {
+                final mergeRes = await PhotonWorker.instance.mergeHdrDngBurst(
+                  framePaths: paths,
+                  outDngPath: outMerged,
+                  maxExtendStops: 3.0,
+                  exposureProducts: expProds.length == paths.length ? expProds : null,
+                );
+                reportBuf.writeln(
+                  '  Rust Merge: ok=${mergeRes['ok']} merged=${mergeRes['merged_frames']}/${mergeRes['input_frames']} '
+                  'dropped=${mergeRes['dropped_frames']} headroom=${((mergeRes['headroom_stops'] as num?)?.toDouble() ?? 0.0).toStringAsFixed(2)}EV '
+                  'ratios=${mergeRes['frame_aligned_ratios']} empGains=${mergeRes['empirical_gain_ratios']} '
+                  'dngWL=${mergeRes['dng_white_level']} dngBE=${((mergeRes['dng_baseline_exposure'] as num?)?.toDouble() ?? 0.0).toStringAsFixed(2)}EV '
+                  'noiseStd=${((mergeRes['ref_noise_std'] as num?)?.toDouble() ?? 0.0).toStringAsFixed(5)}->'
+                  '${((mergeRes['merged_noise_std'] as num?)?.toDouble() ?? 0.0).toStringAsFixed(5)} '
+                  'err=${mergeRes['error'] ?? "none"}',
+                );
+              } catch (e) {
+                reportBuf.writeln('  Rust Merge: EXCEPTION $e');
+              } finally {
+                StorageService.deleteCameraCaptureCacheFile(outMerged);
+              }
+            } else {
+              reportBuf.writeln('  Rust Merge: skipped (<2 RAW frames captured).');
+            }
+            for (final p in paths) {
+              StorageService.deleteCameraCaptureCacheFile(p);
+            }
+          }
+        }
+        reportBuf.writeln();
+      }
+    }
+
+    // Stage 3: Persist & apply automatically when completed (unless caller handles confirmation)
+    final wasCancelled = cancelled();
+    if (autoApply && !wasCancelled && recommendedSlots.isNotEmpty) {
+      emit(0.96, isZh ? '阶段 3/3：正在应用校准配置...' : 'Stage 3/3: Applying calibrated lenses...');
+      await CameraLensCalibrationStore.instance.save(
+        recommendedSlots,
+        overrideFile: calibrationOverrideFile,
+      );
+      await CameraBridge.instance.setCustomLenses(recommendedSlots);
+    }
+    emit(1.0, isZh ? '自动校准完成' : 'Auto-calibration complete');
+
+    return CameraAutoCalibrationResult(
+      recommendedSlots: recommendedSlots,
+      summaryRows: summaryRows,
+      report: reportBuf.toString().trimRight(),
+      cancelled: wasCancelled,
+    );
+  }
+}

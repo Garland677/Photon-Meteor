@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::color_meta::detect_image_color_space;
 use crate::distortion::{parse_distortion_from_file, LensDistortionModel};
-use crate::dng_ljpeg::{try_decode_dng_with_dri, try_inspect_dng_metadata};
+use crate::dng_ljpeg::{try_compute_dng_spec_cam_to_rec2020, try_decode_dng_with_dri, try_inspect_dng_metadata};
 use crate::schema::OutputColorSpace;
 use crate::spectral::{mul_mat3, P3_TO_XYZ, SRGB_TO_XYZ, XYZ_TO_REC2020};
 use crate::CoreError;
@@ -97,14 +97,32 @@ fn read_magic_header(path: &Path) -> [u8; 16] {
     buf
 }
 
+fn is_heif_extension(path: &Path) -> bool {
+    let Some(ext) = path.extension().and_then(|s| s.to_str()) else {
+        return false;
+    };
+    matches!(ext.to_ascii_lowercase().as_str(), "heic" | "heif" | "hif")
+}
+
+fn is_heif_magic(hdr: &[u8; 16]) -> bool {
+    &hdr[4..8] == b"ftyp"
+        && matches!(
+            &hdr[8..12],
+            b"heic" | b"heix" | b"hevc" | b"hevx" | b"mif1" | b"msf1"
+        )
+}
+
 fn sniff_prefer_raw(path: &Path) -> bool {
     if is_raw_extension(path) {
         return true;
     }
-    if is_tiff_extension(path) || is_jif_extension(path) {
+    if is_tiff_extension(path) || is_jif_extension(path) || is_heif_extension(path) {
         return false;
     }
     let hdr = read_magic_header(path);
+    if is_heif_magic(&hdr) {
+        return false;
+    }
     if hdr.starts_with(b"FUJIFILMCCD-RAW")
         || &hdr[4..12] == b"ftypcrx "
         || hdr.starts_with(&[0x49, 0x49, 0x55, 0x00])
@@ -171,9 +189,114 @@ fn open_standard_reader(path: &Path) -> Result<ImageReader<std::io::BufReader<st
         .map_err(|e| CoreError::Decode(e.to_string()))
 }
 
+fn parse_tiff_exif_orientation(tiff: &[u8]) -> Option<u16> {
+    if tiff.len() < 8 {
+        return None;
+    }
+    let little = match &tiff[0..2] {
+        b"II" => true,
+        b"MM" => false,
+        _ => return None,
+    };
+    let read_u16 = |off: usize| -> Option<u16> {
+        let b: [u8; 2] = tiff.get(off..off + 2)?.try_into().ok()?;
+        Some(if little { u16::from_le_bytes(b) } else { u16::from_be_bytes(b) })
+    };
+    let read_u32 = |off: usize| -> Option<u32> {
+        let b: [u8; 4] = tiff.get(off..off + 4)?.try_into().ok()?;
+        Some(if little { u32::from_le_bytes(b) } else { u32::from_be_bytes(b) })
+    };
+    if read_u16(2)? != 42 {
+        return None;
+    }
+    let ifd0 = read_u32(4)? as usize;
+    let count = read_u16(ifd0)? as usize;
+    for i in 0..count.min(256) {
+        let e = ifd0 + 2 + i * 12;
+        if e + 12 > tiff.len() {
+            break;
+        }
+        let tag = read_u16(e)?;
+        if tag == 0x0112 {
+            let val = read_u16(e + 8)?;
+            if (1..=8).contains(&val) {
+                return Some(val);
+            }
+        }
+    }
+    None
+}
+
+fn read_standard_exif_orientation(path: &Path) -> u16 {
+    let mut f = match std::fs::File::open(path) {
+        Ok(f) => f,
+        Err(_) => return 1,
+    };
+    let mut buf = vec![0u8; 131_072];
+    let n = match f.read(&mut buf) {
+        Ok(n) if n >= 8 => n,
+        _ => return 1,
+    };
+    let data = &buf[..n];
+    // Standalone TIFF
+    if &data[0..2] == b"II" || &data[0..2] == b"MM" {
+        return parse_tiff_exif_orientation(data).unwrap_or(1);
+    }
+    // JPEG SOI (FF D8) -> scan APP1 (FF E1) for "Exif\0\0"
+    if data[0] == 0xFF && data[1] == 0xD8 {
+        let mut pos = 2usize;
+        while pos + 4 <= data.len() {
+            if data[pos] != 0xFF {
+                break;
+            }
+            while pos < data.len() && data[pos] == 0xFF {
+                pos += 1;
+            }
+            if pos >= data.len() {
+                break;
+            }
+            let marker = data[pos];
+            pos += 1;
+            if marker == 0xDA || marker == 0xD9 {
+                break;
+            }
+            if pos + 2 > data.len() {
+                break;
+            }
+            let seg_len = u16::from_be_bytes([data[pos], data[pos + 1]]) as usize;
+            if seg_len < 2 || pos + seg_len > data.len() {
+                break;
+            }
+            let seg = &data[pos + 2..pos + seg_len];
+            if marker == 0xE1 && seg.len() >= 14 && &seg[0..6] == b"Exif\0\0" {
+                if let Some(ori) = parse_tiff_exif_orientation(&seg[6..]) {
+                    return ori;
+                }
+            }
+            pos += seg_len;
+        }
+    }
+    1
+}
+
+fn apply_exif_orientation_dyn(img: image::DynamicImage, ori: u16) -> image::DynamicImage {
+    match ori {
+        2 => img.fliph(),
+        3 => img.rotate180(),
+        4 => img.flipv(),
+        5 => img.rotate90().fliph(),
+        6 => img.rotate90(),
+        7 => img.rotate270().fliph(),
+        8 => img.rotate270(),
+        _ => img,
+    }
+}
+
 fn decode_standard_to_dyn(path: &Path) -> Result<image::DynamicImage, CoreError> {
     let reader = open_standard_reader(path)?;
-    reader.decode().map_err(|e| CoreError::Decode(e.to_string()))
+    let img = reader.decode().map_err(|e| CoreError::Decode(e.to_string()))?;
+    let ori = read_standard_exif_orientation(path);
+    Ok(apply_exif_orientation_dyn(img, ori))
 }
 
 #[inline]
@@ -206,7 +329,9 @@ pub fn inspect_image_metadata(path: &Path) -> Result<ImageMetadata, CoreError> {
     }
 
     if let Ok(reader) = open_standard_reader(path) {
-        if let Ok((w, h)) = reader.into_dimensions() {
+        if let Ok((raw_w, raw_h)) = reader.into_dimensions() {
+            let ori = read_standard_exif_orientation(path);
+            let (w, h) = if matches!(ori, 5 | 6 | 7 | 8) { (raw_h, raw_w) } else { (raw_w, raw_h) };
             return Ok(ImageMetadata {
                 path: path.display().to_string(),
                 width: w,
@@ -390,7 +515,8 @@ fn decode_raw_to_rec2020(
 
     let raw = rawler::decode_file(path).map_err(|e| CoreError::Decode(e.to_string()))?;
     let wb = normalize_wb(&raw);
-    let cam_to_rec2020 = compute_cam_to_rec2020(&raw);
+    let cam_to_rec2020 = try_compute_dng_spec_cam_to_rec2020(path, wb)
+        .unwrap_or_else(|| compute_cam_to_rec2020(&raw));
 
     let crop = raw.crop_area.or(raw.active_area);
     let (crop_x, crop_y, crop_w, crop_h) = match crop {
@@ -418,7 +544,7 @@ fn decode_raw_to_rec2020(
         wl_vec.get(ch).or_else(|| wl_vec.first()).copied().unwrap_or(65535.0)
     };
 
-    let raw_f32: Vec<f32> = match &raw.data {
+    let mut raw_f32: Vec<f32> = match &raw.data {
         RawImageData::Integer(v) => v.par_iter().map(|&x| x as f32).collect(),
         RawImageData::Float(v) => v.clone(),
     };
@@ -426,19 +552,29 @@ fn decode_raw_to_rec2020(
     let (dem_w, dem_h, mut rgb_pixels) = match &raw.photometric {
         RawPhotometricInterpretation::Cfa(cfg) if raw.cpp == 1 => {
             let is_2x2 = cfg.cfa.width == 2 && cfg.cfa.height == 2;
-            if bin >= 2 {
-                let (noise_a, noise_b) = estimate_cfa_noise_model(
-                    &raw_f32,
+            if is_2x2 {
+                let black = raw.blacklevel.as_bayer_array();
+                let white = raw.whitelevel.as_bayer_array();
+                let blk_avg = (black[0] + black[1] + black[2] + black[3]) * 0.25;
+                let wht_avg = (white[0] + white[1] + white[2] + white[3]) * 0.25;
+                // Normalize hot-pixel threshold back to 0-EV reference dynamic range on HDR DNGs
+                // whose WhiteLevel was stretched to hold +1..+10 EV highlight headroom.
+                let hdr_stops = crate::hdr_merge::read_pm_hdr_headroom_stops(path).unwrap_or(0.0);
+                let hdr_scale = if hdr_stops > 0.05 { 2.0_f32.powf(hdr_stops) } else { 1.0_f32 };
+                let eff_wht_0ev = blk_avg + ((wht_avg - blk_avg).max(1.0) / hdr_scale);
+                suppress_bayer_hot_pixels(
+                    &mut raw_f32,
                     raw.width,
+                    raw.height,
                     crop_x,
                     crop_y,
                     crop_w,
                     crop_h,
-                    &cfg.cfa,
-                    &black_at,
-                    &white_at,
-                    wb,
+                    blk_avg,
+                    eff_wht_0ev,
                 );
+            }
+            if bin >= 2 {
                 if is_2x2 {
                     let black = raw.blacklevel.as_bayer_array();
                     let white = raw.whitelevel.as_bayer_array();
@@ -456,8 +592,6 @@ fn decode_raw_to_rec2020(
                         wb,
                         &cam_to_rec2020,
                         bin as usize,
-                        noise_a,
-                        noise_b,
                     )
                 } else {
                     demosaic_generic_cfa_binned_robust(
@@ -474,8 +608,6 @@ fn decode_raw_to_rec2020(
                         wb,
                         &cam_to_rec2020,
                         bin as usize,
-                        noise_a,
-                        noise_b,
                     )
                 }
             } else {
@@ -503,7 +635,7 @@ fn decode_raw_to_rec2020(
                 } else if is_2x2 {
                     let black = raw.blacklevel.as_bayer_array();
                     let white = raw.whitelevel.as_bayer_array();
-                    demosaic_bayer_bilinear(
+                    demosaic_bayer_malvar_he_cutler(
                         &raw_f32,
                         raw.width,
                         raw.height,
@@ -555,7 +687,7 @@ fn decode_raw_to_rec2020(
                             (((raw_slice[idx + 1] - b1) / (w1 - b1).max(1.0)).max(0.0)) * wb[1];
                         let b =
                             (((raw_slice[idx + 2] - b2) / (w2 - b2).max(1.0)).max(0.0)) * wb[2];
-                        let rec = mul_mat3(&cam_to_rec2020, [r, g, b]);
+                        let rec = mul_mat3(&cam_to_rec2020, clip_wb_highlights_cam_rgb([r, g, b], wb));
                         [rec[0].max(0.0), rec[1].max(0.0), rec[2].max(0.0)]
                     })
                 })
@@ -588,6 +720,20 @@ fn decode_raw_to_rec2020(
         }
     };
 
+    // Restore physical HDR highlight headroom for Photon Meteor multi-frame merged DNGs.
+    // Note: if any pixel was clipped at the base-frame ceiling (raw ~= 1.0 / gain) without -EV
+    // recovery, clamp neutral highlights cleanly so WB multiplication cannot produce magenta.
+    if let Some(hdr_stops) = crate::hdr_merge::read_pm_hdr_headroom_stops(path) {
+        if hdr_stops > 1e-4 {
+            let gain = 2.0_f32.powf(hdr_stops);
+            rgb_pixels.par_iter_mut().for_each(|px| {
+                px[0] *= gain;
+                px[1] *= gain;
+                px[2] *= gain;
+            });
+        }
+    }
+
     // Apply orientation
     let (mut w, mut h) = (dem_w, dem_h);
     (w, h, rgb_pixels) = apply_orientation_pub(w, h, rgb_pixels, raw.orientation);
@@ -615,6 +761,27 @@ fn decode_raw_to_rec2020(
         distortion,
         detected_color_space,
     })
+}
+
+#[inline]
+fn clip_wb_highlights_cam_rgb(rgb: [f32; 3], wb: [f32; 4]) -> [f32; 3] {
+    let w0 = wb[0].max(1e-4);
+    let w1 = wb[1].max(1e-4);
+    let w2 = wb[2].max(1e-4);
+    let raw_r = rgb[0] / w0;
+    let raw_g = rgb[1] / w1;
+    let raw_b = rgb[2] / w2;
+    let max_raw = raw_r.max(raw_g).max(raw_b);
+    if max_raw <= 0.94 {
+        return rgb;
+    }
+    let t = ((max_raw - 0.94) / 0.06).clamp(0.0, 1.0);
+    let ceil = w0.min(w1).min(w2);
+    [
+        rgb[0] + t * (rgb[0].min(ceil) - rgb[0]),
+        rgb[1] + t * (rgb[1].min(ceil) - rgb[1]),
+        rgb[2] + t * (rgb[2].min(ceil) - rgb[2]),
+    ]
 }
 
 fn normalize_wb(raw: &RawImage) -> [f32; 4] {
@@ -679,7 +846,130 @@ fn compute_cam_to_rec2020(raw: &RawImage) -> [[f32; 3]; 3] {
     m
 }
 
+fn illuminant_cct_kelvin(ill: Illuminant) -> Option<f32> {
+    match ill {
+        Illuminant::A | Illuminant::Tungsten => Some(2856.0),
+        Illuminant::IsoStudioTungsten => Some(3200.0),
+        Illuminant::WhiteFluorescent => Some(3450.0),
+        Illuminant::CoolWhiteFluorescent => Some(4150.0),
+        Illuminant::Fluorescent => Some(4200.0),
+        Illuminant::B => Some(4874.0),
+        Illuminant::D50 | Illuminant::DaylightWhiteFluorescent => Some(5000.0),
+        Illuminant::D55 | Illuminant::Daylight | Illuminant::FineWeather | Illuminant::Flash => {
+            Some(5500.0)
+        }
+        Illuminant::D65 | Illuminant::CloudyWeather | Illuminant::DaylightFluorescent => {
+            Some(6504.0)
+        }
+        Illuminant::C => Some(6774.0),
+        Illuminant::D75 | Illuminant::Shade => Some(7500.0),
+        Illuminant::Unknown => None,
+    }
+}
+
+fn mccamy_cct_from_xyz(xyz: [f32; 3]) -> Option<f32> {
+    let sum = xyz[0] + xyz[1] + xyz[2];
+    if !sum.is_finite() || sum <= 1e-6 {
+        return None;
+    }
+    let x = (xyz[0] / sum) as f64;
+    let y = (xyz[1] / sum) as f64;
+    let denom = 0.1858 - y;
+    if denom.abs() < 1e-6 {
+        return None;
+    }
+    let n = (x - 0.3320) / denom;
+    let cct = 449.0 * n * n * n + 3525.0 * n * n + 6823.3 * n + 5520.33;
+    if cct.is_finite() {
+        Some((cct as f32).clamp(1800.0, 15000.0))
+    } else {
+        None
+    }
+}
+
+/// DNG 1.4 dual-illuminant ColorMatrix interpolation (reciprocal-temperature / mired weighting)
+/// driven by AsShotNeutral (`1 / wb_coeffs`), eliminating warm-indoor vs. daylight color shifts.
+fn interpolate_dual_illuminant_xyz_to_cam(
+    entries: &[(f32, [[f32; 3]; 3])],
+    wb: [f32; 4],
+) -> Option<[[f32; 3]; 3]> {
+    if entries.len() < 2 {
+        return entries.first().map(|(_, m)| *m);
+    }
+    let mut sorted: Vec<(f32, [[f32; 3]; 3])> = entries.to_vec();
+    sorted.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let (t1, m1) = sorted[0];
+    let (t2, m2) = *sorted.last().unwrap();
+    if (t2 - t1).abs() < 50.0 {
+        return Some(m2);
+    }
+
+    let as_shot_neutral = [
+        1.0 / wb[0].max(1e-4),
+        1.0 / wb[1].max(1e-4),
+        1.0 / wb[2].max(1e-4),
+    ];
+
+    let inv_t1 = 1.0 / t1;
+    let inv_t2 = 1.0 / t2;
+    let inv_span = inv_t2 - inv_t1; // negative since t2 > t1
+    if inv_span.abs() < 1e-9 {
+        return Some(m2);
+    }
+
+    let mut weight = 0.5_f32; // 0.0 => m1 (warm), 1.0 => m2 (cool)
+    let mut mat = m2;
+    for _ in 0..5 {
+        for r in 0..3 {
+            for c in 0..3 {
+                mat[r][c] = m1[r][c] * (1.0 - weight) + m2[r][c] * weight;
+            }
+        }
+        let Some(cam_to_xyz) = invert_3x3(mat) else {
+            break;
+        };
+        let xyz = mul_mat3(&cam_to_xyz, as_shot_neutral);
+        let Some(cct) = mccamy_cct_from_xyz(xyz) else {
+            break;
+        };
+        let next_w = ((1.0 / cct - inv_t1) / inv_span).clamp(0.0, 1.0);
+        if (next_w - weight).abs() < 1e-4 {
+            weight = next_w;
+            break;
+        }
+        weight = next_w;
+    }
+    for r in 0..3 {
+        for c in 0..3 {
+            mat[r][c] = m1[r][c] * (1.0 - weight) + m2[r][c] * weight;
+        }
+    }
+    Some(mat)
+}
+
 fn extract_xyz_to_cam(raw: &RawImage) -> [[f32; 3]; 3] {
+    let mut calibrated: Vec<(f32, [[f32; 3]; 3])> = Vec::new();
+    for (&ill, m) in &raw.color_matrix {
+        if m.len() >= 9 && m[0..9].iter().any(|&v| v.abs() > 1e-6) {
+            if let Some(cct) = illuminant_cct_kelvin(ill) {
+                calibrated.push((
+                    cct,
+                    [
+                        [m[0], m[1], m[2]],
+                        [m[3], m[4], m[5]],
+                        [m[6], m[7], m[8]],
+                    ],
+                ));
+            }
+        }
+    }
+    if calibrated.len() >= 2 {
+        let wb = normalize_wb(raw);
+        if let Some(interp) = interpolate_dual_illuminant_xyz_to_cam(&calibrated, wb) {
+            return interp;
+        }
+    }
+
     let flat = raw
         .color_matrix
         .get(&Illuminant::D65)
@@ -747,110 +1037,271 @@ fn combine_mat3(a: &[[f32; 3]; 3], b: &[[f32; 3]; 3]) -> [[f32; 3]; 3] {
 }
 
 #[inline]
-fn fast_median_slice(vals: &mut [f32]) -> f32 {
-    if vals.is_empty() {
-        return 0.0;
-    }
-    vals.sort_by(|a, b| a.total_cmp(b));
-    let n = vals.len();
-    if n & 1 == 1 {
-        vals[n / 2]
+fn mitchell_netravali(x: f32) -> f32 {
+    // Mitchell-Netravali cubic kernel (B = 1/3, C = 1/3, support radius = 2.0).
+    // Provides isotropic anti-aliasing with minimal ringing on sharp linear HDR edges.
+    let ax = x.abs();
+    if ax < 1.0 {
+        ((7.0 * ax - 12.0) * ax * ax + (16.0 / 3.0)) / 6.0
+    } else if ax < 2.0 {
+        ((((-7.0 / 3.0) * ax + 12.0) * ax - 20.0) * ax + (32.0 / 3.0)) / 6.0
     } else {
-        0.5 * (vals[n / 2 - 1] + vals[n / 2])
+        0.0
     }
 }
 
-/// Estimates signal-dependent Poisson-Gaussian noise parameters `(a, b)` where `sigma^2 = a*max(I,0) + b`
-/// in linear normalized camera units from directional MAD differences on green CFA pixels.
-#[allow(clippy::too_many_arguments)]
-fn estimate_cfa_noise_model(
-    raw_f32: &[f32],
-    stride: usize,
-    crop_x: usize,
-    crop_y: usize,
-    crop_w: usize,
-    crop_h: usize,
-    cfa: &rawler::CFA,
-    black_at: &(dyn Fn(usize, usize, usize) -> f32 + Sync),
-    white_at: &(dyn Fn(usize) -> f32 + Sync),
-    wb: [f32; 4],
-) -> (f32, f32) {
-    let px_step = cfa.width.max(2);
-    let py_step = cfa.height.max(2);
-    let sample_at = |y: usize, x: usize| -> (usize, f32) {
-        let c = cfa.color_at(y, x).min(2);
-        let b = black_at(y, x, c);
-        let w = white_at(c);
-        let denom = (w - b).max(1.0);
-        let v = ((raw_f32[y * stride + x] - b) / denom) * wb[c];
-        (c, v)
-    };
+struct ResamplePlan1D {
+    starts: Vec<usize>,
+    lens: Vec<usize>,
+    indices: Vec<usize>,
+    weights: Vec<f32>,
+}
 
-    let mut shadows = Vec::with_capacity(4096);
-    let mut mids_d = Vec::with_capacity(4096);
-    let mut mids_l = Vec::with_capacity(4096);
+fn build_mitchell_plan_1d(src_len: usize, dst_len: usize) -> ResamplePlan1D {
+    let mut starts = Vec::with_capacity(dst_len);
+    let mut lens = Vec::with_capacity(dst_len);
+    let scale = src_len as f32 / dst_len.max(1) as f32;
+    let filter_scale = scale.max(1.0);
+    let support = 2.0 * filter_scale;
+    let est_taps = ((2.0 * support).ceil() as usize + 2) * dst_len;
+    let mut indices = Vec::with_capacity(est_taps);
+    let mut weights = Vec::with_capacity(est_taps);
+    let max_idx = src_len.saturating_sub(1);
 
-    let y_start = crop_y + py_step;
-    let y_end = crop_y + crop_h.saturating_sub(py_step);
-    let x_start = crop_x + px_step;
-    let x_end = crop_x + crop_w.saturating_sub(px_step);
-    let step_y = ((y_end.saturating_sub(y_start)) / 48).max(2);
-    let step_x = ((x_end.saturating_sub(x_start)) / 48).max(2);
+    let mut local_idx: Vec<usize> = Vec::with_capacity(32);
+    let mut local_w: Vec<f32> = Vec::with_capacity(32);
 
-    let mut y = y_start;
-    while y < y_end {
-        let mut x = x_start;
-        while x < x_end {
-            let (c, v0) = sample_at(y, x);
-            if c == 1 {
-                let (_, vxp) = sample_at(y, x + px_step);
-                let (_, vxm) = sample_at(y, x - px_step);
-                let (_, vyp) = sample_at(y + py_step, x);
-                let (_, vym) = sample_at(y - py_step, x);
-                let dx2 = (vxp - 2.0 * v0 + vxm).abs() / 6.0_f32.sqrt();
-                let dy2 = (vyp - 2.0 * v0 + vym).abs() / 6.0_f32.sqrt();
-                let diff = dx2.min(dy2);
-                if v0 < 0.08 {
-                    shadows.push(dx2);
-                    shadows.push(dy2);
-                } else if v0 < 0.55 {
-                    mids_d.push(diff);
-                    mids_l.push(v0);
-                }
+    for d in 0..dst_len {
+        let center = (d as f32 + 0.5) * scale - 0.5;
+        let left = (center - support).floor() as isize;
+        let right = (center + support).ceil() as isize;
+
+        local_idx.clear();
+        local_w.clear();
+        let mut w_sum = 0.0_f32;
+
+        for s in left..=right {
+            let w = mitchell_netravali((s as f32 - center) / filter_scale);
+            if w.abs() < 1e-7 {
+                continue;
             }
-            x += step_x;
+            let ci = s.clamp(0, max_idx as isize) as usize;
+            if let Some(pos) = local_idx.iter().position(|&idx| idx == ci) {
+                local_w[pos] += w;
+            } else {
+                local_idx.push(ci);
+                local_w.push(w);
+            }
+            w_sum += w;
         }
-        y += step_y;
+
+        let start = indices.len();
+        if w_sum.abs() > 1e-6 && !local_idx.is_empty() {
+            let inv_w = 1.0 / w_sum;
+            for k in 0..local_idx.len() {
+                indices.push(local_idx[k]);
+                weights.push(local_w[k] * inv_w);
+            }
+        } else {
+            let nearest = (center.round() as isize).clamp(0, max_idx as isize) as usize;
+            indices.push(nearest);
+            weights.push(1.0);
+        }
+        starts.push(start);
+        lens.push(indices.len() - start);
     }
 
-    let sig_s = if shadows.len() >= 16 {
-        (1.4826 * fast_median_slice(&mut shadows)).clamp(1e-4, 0.08)
-    } else {
-        0.0025
-    };
-    let b = (sig_s * sig_s).clamp(1e-8, 0.0064);
-
-    let a = if mids_d.len() >= 16 {
-        let sig_m = (1.4826 * fast_median_slice(&mut mids_d)).clamp(sig_s, 0.14);
-        let l_med = fast_median_slice(&mut mids_l).max(0.08);
-        ((sig_m * sig_m - b) / l_med).clamp(0.0, 0.10)
-    } else {
-        (b * 2.5).clamp(1e-6, 0.025)
-    };
-    (a, b)
+    ResamplePlan1D {
+        starts,
+        lens,
+        indices,
+        weights,
+    }
 }
 
-/// CFA-aware Poisson-Gaussian variance-weighted robust pixel binning (`2x2`, `3x3`, `4x4`) on Bayer raw data.
-/// - Applies per-channel white-balance noise variance scaling `(a_c, b_c)` for R/G/B so high-WB channels
-///   receive true physical variance gating rather than mistaking dark readout noise for signal edges.
-/// - For `bin == 2`, green takes strictly the in-cell 2-sample average (zero spatial smearing); R/B (1 physical
-///   sample/cell) applies luminance-guided `±2px` color-difference Cauchy gating so flat shadows lose chroma
-///   noise while high-contrast luminance or chroma boundaries stay razor sharp with zero color bleeding.
-/// - For `bin == 3`, G and >=2-sample channels stay strictly inside the 3x3 block; only single-sample R/B
-///   uses luminance-guided `±2px` color-difference merging.
-/// - For `bin == 4`, all 4R/8G/4B samples lie inside the 4x4 block with strictly zero cross-block reads.
+/// Two-pass separable anti-aliased Mitchell-Netravali linear RGB resampler.
+/// Preserves energy conservation and eliminates horizontal/vertical grid aliasing
+/// across both integer pixel binning and arbitrary preview downscale ratios.
+fn resample_linear_separable_mitchell(
+    src: &[[f32; 3]],
+    sw: usize,
+    sh: usize,
+    dw: usize,
+    dh: usize,
+    clamp_non_neg: bool,
+) -> Vec<[f32; 3]> {
+    if sw == 0 || sh == 0 || dw == 0 || dh == 0 {
+        return Vec::new();
+    }
+    if sw == dw && sh == dh {
+        if clamp_non_neg {
+            return src
+                .iter()
+                .map(|p| [p[0].max(0.0), p[1].max(0.0), p[2].max(0.0)])
+                .collect();
+        }
+        return src.to_vec();
+    }
+
+    let plan_x = build_mitchell_plan_1d(sw, dw);
+    let plan_y = build_mitchell_plan_1d(sh, dh);
+
+    // Pass 1: Horizontal resample (sw -> dw) for each source row in parallel.
+    let tmp: Vec<[f32; 3]> = (0..sh)
+        .into_par_iter()
+        .flat_map_iter(|sy| {
+            let row = &src[sy * sw..(sy + 1) * sw];
+            let plan_x = &plan_x;
+            (0..dw).map(move |dx| {
+                let start = plan_x.starts[dx];
+                let end = start + plan_x.lens[dx];
+                let mut r = 0.0_f32;
+                let mut g = 0.0_f32;
+                let mut b = 0.0_f32;
+                for t in start..end {
+                    let p = row[plan_x.indices[t]];
+                    let w = plan_x.weights[t];
+                    r += p[0] * w;
+                    g += p[1] * w;
+                    b += p[2] * w;
+                }
+                [r, g, b]
+            })
+        })
+        .collect();
+
+    // Pass 2: Vertical resample (sh -> dh) for each destination row in parallel.
+    (0..dh)
+        .into_par_iter()
+        .flat_map_iter(|dy| {
+            let start = plan_y.starts[dy];
+            let end = start + plan_y.lens[dy];
+            let tmp = &tmp;
+            let plan_y = &plan_y;
+            (0..dw).map(move |dx| {
+                let mut r = 0.0_f32;
+                let mut g = 0.0_f32;
+                let mut b = 0.0_f32;
+                for t in start..end {
+                    let p = tmp[plan_y.indices[t] * dw + dx];
+                    let w = plan_y.weights[t];
+                    r += p[0] * w;
+                    g += p[1] * w;
+                    b += p[2] * w;
+                }
+                if clamp_non_neg {
+                    [r.max(0.0), g.max(0.0), b.max(0.0)]
+                } else {
+                    [r, g, b]
+                }
+            })
+        })
+        .collect()
+}
+
+/// Phase-aligned linear pixel binning (`2x2`, `3x3`, `4x4`) on 2x2 Bayer raw data.
+///
+/// Pipeline:
+/// 1. Streaming per-row 5x5 Malvar-He-Cutler gradient-corrected linear demosaicing in signed
+///    white-balanced camera RGB space (co-locates R/G/B at every sensor photosite, eliminating
+///    2x2 half-pixel chroma offset and 3x3 odd/even Bayer phase grids, while preserving negative
+///    readout noise so dark regions average unbiased without purple shadow lift).
+/// 2. Fused 1D horizontal + 1D vertical separable Mitchell-Netravali anti-aliased linear binning
+///    directly to `(crop_w / bin, crop_h / bin)` without allocating a full-res RGB buffer.
+/// 3. Highlight WB clipping + `cam_to_rec2020` matrix conversion at the binned resolution.
 #[allow(clippy::too_many_arguments)]
-fn demosaic_bayer_binned_robust(
+/// Anti-ringing edge-bounded Malvar-He-Cutler 5x5 Bayer demosaic kernel at a single pixel.
+/// Preserves full cross-channel sharpening on normal textures while bounding interpolated
+/// channels to immediate same-color neighbor extrema on high-contrast HDR highlight edges,
+/// eliminating negative overshoot (pure black spots) and cross-channel false color fringes.
+#[inline(always)]
+fn malvar_he_cutler_bounded_pixel<F>(
+    cfa: &rawler::CFA,
+    y: isize,
+    x: isize,
+    s: F,
+) -> [f32; 3]
+where
+    F: Fn(isize, isize) -> f32,
+{
+    let c = cfa.color_at(y as usize, x as usize).min(2);
+    let v0 = s(0, 0);
+    let n_u = s(-1, 0);
+    let n_d = s(1, 0);
+    let n_l = s(0, -1);
+    let n_r = s(0, 1);
+    let d_ul = s(-1, -1);
+    let d_ur = s(-1, 1);
+    let d_dl = s(1, -1);
+    let d_dr = s(1, 1);
+    // Immediate 3x3 neighborhood bounds: preserves 100% of 1px Nyquist cross-channel sharpness
+    // while strictly preventing 5x5 outer taps (s(+-2,0), s(0,+-2)) from ringing across 50:1..200:1
+    // HDR highlight edges into negative values (pure black spots) or false pure-color halos.
+    let p3_min = v0
+        .min(n_u)
+        .min(n_d)
+        .min(n_l)
+        .min(n_r)
+        .min(d_ul)
+        .min(d_ur)
+        .min(d_dl)
+        .min(d_dr)
+        .max(0.0);
+    let p3_max = v0
+        .max(n_u)
+        .max(n_d)
+        .max(n_l)
+        .max(n_r)
+        .max(d_ul)
+        .max(d_ur)
+        .max(d_dl)
+        .max(d_dr)
+        .max(p3_min);
+
+    let v0_pos = v0.max(0.0);
+    if c == 0 || c == 2 {
+        let c_u = s(-2, 0);
+        let c_d = s(2, 0);
+        let c_l = s(0, -2);
+        let c_r = s(0, 2);
+        let c_sum = c_u + c_d + c_l + c_r;
+        // Edge-directed Hamilton-Adams green interpolation: follows curved/diagonal HDR
+        // highlight rims along the edge tangent instead of isotropically averaging across
+        // the edge, eliminating 1-2px zipper/sawtooth artifacts while preserving 1px detail.
+        let dh = (n_l - n_r).abs() + (2.0 * v0 - c_l - c_r).abs();
+        let dv = (n_u - n_d).abs() + (2.0 * v0 - c_u - c_d).abs();
+        let gh = 0.5 * (n_l + n_r) + 0.25 * (2.0 * v0 - c_l - c_r);
+        let gv = 0.5 * (n_u + n_d) + 0.25 * (2.0 * v0 - c_u - c_d);
+        let eps = 1e-4_f32 + 0.01 * p3_max;
+        let wh = 1.0 / (dh * dh + eps * eps);
+        let wv = 1.0 / (dv * dv + eps * eps);
+        let g_raw = (wh * gh + wv * gv) / (wh + wv);
+        let opp_raw = (6.0 * v0 + 2.0 * (d_ul + d_ur + d_dl + d_dr) - 1.5 * c_sum) * 0.125;
+        let g = g_raw.clamp(p3_min, p3_max);
+        let opp = opp_raw.clamp(p3_min, p3_max);
+        if c == 0 {
+            [v0_pos, g, opp]
+        } else {
+            [opp, g, v0_pos]
+        }
+    } else {
+        let h_color = cfa.color_at(y as usize, (x as usize) + 1).min(2);
+        let diag = d_ul + d_ur + d_dl + d_dr;
+        let h2 = s(0, -2) + s(0, 2);
+        let v2 = s(-2, 0) + s(2, 0);
+        let vh_raw = (5.0 * v0 + 4.0 * (n_l + n_r) - (h2 + diag) + 0.5 * v2) * 0.125;
+        let vv_raw = (5.0 * v0 + 4.0 * (n_u + n_d) - (v2 + diag) + 0.5 * h2) * 0.125;
+        let vh = vh_raw.clamp(p3_min, p3_max);
+        let vv = vv_raw.clamp(p3_min, p3_max);
+        if h_color == 0 {
+            [vh, v0_pos, vv]
+        } else {
+            [vv, v0_pos, vh]
+        }
+    }
+}
+
+pub(crate) fn demosaic_bayer_binned_robust(
     raw_f32: &[f32],
     stride: usize,
     full_h: usize,
@@ -864,260 +1315,137 @@ fn demosaic_bayer_binned_robust(
     wb: [f32; 4],
     cam_to_rec2020: &[[f32; 3]; 3],
     bin: usize,
-    noise_a: f32,
-    noise_b: f32,
 ) -> (u32, u32, Vec<[f32; 3]>) {
+    let bin = bin.clamp(1, 4);
     let ow = (crop_w / bin).max(1);
     let oh = (crop_h / bin).max(1);
-    let wb_g = wb[1].max(1e-4);
-    let mut chan_noise = [(noise_a, noise_b); 3];
-    for c in 0..3 {
-        let r = (wb[c] / wb_g).clamp(0.25, 8.0);
-        chan_noise[c] = (noise_a * r, noise_b * r * r);
-    }
 
-    let sample_norm = |y: isize, x: isize| -> (usize, f32) {
-        let cy = y.clamp(0, (full_h as isize) - 1) as usize;
-        let cx = x.clamp(0, (stride as isize) - 1) as usize;
+    let y_min = crop_y as isize;
+    let y_max = ((crop_y + crop_h).min(full_h)).saturating_sub(1) as isize;
+    let x_min = crop_x as isize;
+    let x_max = ((crop_x + crop_w).min(stride)).saturating_sub(1) as isize;
+
+    // Parity-preserving reflection at crop borders so Bayer CFA color alignment never flips.
+    let reflect_coord = |v: isize, center: isize, lo: isize, hi: isize| -> usize {
+        if v < lo || v > hi {
+            (2 * center - v).clamp(lo, hi) as usize
+        } else {
+            v as usize
+        }
+    };
+
+    let sample_norm = |py: isize, px: isize, cy_center: isize, cx_center: isize| -> f32 {
+        let cy = reflect_coord(py, cy_center, y_min, y_max);
+        let cx = reflect_coord(px, cx_center, x_min, x_max);
         let c = cfa.color_at(cy, cx).min(2);
         let sub_idx = (cy % 2) * 2 + (cx % 2);
         let denom = (white[sub_idx] - black[sub_idx]).max(1.0);
-        // Keep signed black-subtracted signal during superpixel averaging so +/- readout noise
-        // cancels physically without positive half-normal purple bias!
-        let v = ((raw_f32[cy * stride + cx] - black[sub_idx]) / denom) * wb[c];
-        (c, v)
+        // Keep signed black-subtracted signal during linear demosaic + binning so +/- readout
+        // noise cancels physically without positive half-normal purple shadow bias.
+        ((raw_f32[cy * stride + cx] - black[sub_idx]) / denom) * wb[c]
     };
 
-    let cell_green = |cy0: isize, cx0: isize| -> f32 {
-        let mut g_sum = 0.0_f32;
-        let mut g_cnt = 0.0_f32;
-        for dy in 0..2_isize {
-            for dx in 0..2_isize {
-                let (c, v) = sample_norm(cy0 + dy, cx0 + dx);
-                if c == 1 {
-                    g_sum += v;
-                    g_cnt += 1.0;
+    let plan_x = build_mitchell_plan_1d(crop_w, ow);
+    let plan_y = build_mitchell_plan_1d(crop_h, oh);
+
+    // Pass 1 (Fused): Per-row 5x5 Malvar-He-Cutler signed demosaic + horizontal Mitchell resample.
+    // Allocates only `ow * crop_h` intermediate buffer instead of full-resolution `crop_w * crop_h`.
+    let horiz: Vec<[f32; 3]> = (0..crop_h)
+        .into_par_iter()
+        .flat_map_iter(|row| {
+            let y = (crop_y + row) as isize;
+            let mut row_rgb = vec![[0.0_f32; 3]; crop_w];
+            for col in 0..crop_w {
+                let x = (crop_x + col) as isize;
+                let s = |dy: isize, dx: isize| sample_norm(y + dy, x + dx, y, x);
+                row_rgb[col] = malvar_he_cutler_bounded_pixel(cfa, y, x, s);
+            }
+
+            let mut out_row = Vec::with_capacity(ow);
+            for dx in 0..ow {
+                let start = plan_x.starts[dx];
+                let end = start + plan_x.lens[dx];
+                let mut r = 0.0_f32;
+                let mut g = 0.0_f32;
+                let mut b = 0.0_f32;
+                let mut min_r = f32::INFINITY;
+                let mut max_r = f32::NEG_INFINITY;
+                let mut min_g = f32::INFINITY;
+                let mut max_g = f32::NEG_INFINITY;
+                let mut min_b = f32::INFINITY;
+                let mut max_b = f32::NEG_INFINITY;
+                for t in start..end {
+                    let p = row_rgb[plan_x.indices[t]];
+                    let w = plan_x.weights[t];
+                    r += p[0] * w;
+                    g += p[1] * w;
+                    b += p[2] * w;
+                    min_r = min_r.min(p[0]);
+                    max_r = max_r.max(p[0]);
+                    min_g = min_g.min(p[1]);
+                    max_g = max_g.max(p[1]);
+                    min_b = min_b.min(p[2]);
+                    max_b = max_b.max(p[2]);
                 }
+                // Anti-ringing clamp prevents Mitchell negative side-lobes from creating
+                // black spots or chromatic halos around 100:1 HDR highlight edges.
+                out_row.push([
+                    r.clamp(min_r.max(0.0), max_r.max(0.0)),
+                    g.clamp(min_g.max(0.0), max_g.max(0.0)),
+                    b.clamp(min_b.max(0.0), max_b.max(0.0)),
+                ]);
             }
-        }
-        g_sum / g_cnt.max(1.0)
-    };
+            out_row
+        })
+        .collect();
 
-    let merge_chroma_diff_2px = |py: isize, px: isize, c: usize, v0: f32, g0: f32| -> f32 {
-        let (a_c, b_c) = chan_noise[c];
-        let anchor_y = py - ((py - crop_y as isize).rem_euclid(2));
-        let anchor_x = px - ((px - crop_x as isize).rem_euclid(2));
-        let g_center = cell_green(anchor_y, anchor_x);
-        let _ = g0;
-        let mut vals = [0.0_f32; 5];
-        let mut dcs = [0.0_f32; 5];
-        let mut n_cnt = 0_usize;
-        for &(ry, rx) in &[(0_isize, 0_isize), (0, -2), (0, 2), (-2, 0), (2, 0)] {
-            let (nc, nv) = sample_norm(py + ry, px + rx);
-            if nc == c && n_cnt < 5 {
-                let gn = cell_green(anchor_y + ry, anchor_x + rx);
-                vals[n_cnt] = nv;
-                dcs[n_cnt] = nv - gn;
-                n_cnt += 1;
-            }
-        }
-        if n_cnt <= 1 {
-            return v0;
-        }
-        let mut tmp_v = vals;
-        let mut tmp_d = dcs;
-        let med_c = fast_median_slice(&mut tmp_v[..n_cnt]);
-        let med_dc = fast_median_slice(&mut tmp_d[..n_cnt]);
-        let sig_g = ((noise_a * g_center.max(0.0) + noise_b) * 0.5).sqrt().max(1e-4);
-        let sig_dc = (a_c * med_c.max(0.0) + b_c + sig_g * sig_g).sqrt().max(1e-4);
-        let dc_center = dcs[0];
-        let dc_ref = if (dc_center - med_dc).abs() > 4.2 * sig_dc {
-            med_dc
-        } else {
-            dc_center
-        };
-        let mut w_sum = 1.0_f32;
-        let mut dc_sum = if (dc_center - med_dc).abs() > 4.2 * sig_dc {
-            med_dc
-        } else {
-            dc_center
-        };
-        for k in 1..n_cnt {
-            let gn = vals[k] - dcs[k];
-            let dd = dcs[k] - dc_ref;
-            let dg = gn - g_center;
-            let w = 0.55
-                / ((1.0 + (dd / (2.2 * sig_dc)).powi(2)) * (1.0 + (dg / (2.4 * sig_g)).powi(2)));
-            dc_sum += w * dcs[k];
-            w_sum += w;
-        }
-        (g_center + dc_sum / w_sum).max(0.0)
-    };
-
+    // Pass 2: Vertical Mitchell resample (anti-ringing clamped) + highlight WB clipping + Rec.2020.
     let out: Vec<[f32; 3]> = (0..oh)
         .into_par_iter()
-        .flat_map_iter(|oy| {
-            let y0 = (crop_y + oy * bin) as isize;
-            (0..ow).map(move |ox| {
-                let x0 = (crop_x + ox * bin) as isize;
-                let mut ch_vals: [[f32; 16]; 3] = [[0.0; 16]; 3];
-                let mut ch_pos: [[(isize, isize); 16]; 3] = [[(0, 0); 16]; 3];
-                let mut ch_sp: [[f32; 16]; 3] = [[0.0; 16]; 3];
-                let mut ch_cnt = [0_usize; 3];
-
-                if bin == 2 {
-                    for dy in 0..2_isize {
-                        for dx in 0..2_isize {
-                            let py = y0 + dy;
-                            let px = x0 + dx;
-                            let (c, v) = sample_norm(py, px);
-                            let idx = ch_cnt[c];
-                            if idx < 16 {
-                                ch_vals[c][idx] = v;
-                                ch_pos[c][idx] = (py, px);
-                                ch_cnt[c] += 1;
-                            }
-                        }
-                    }
-                    let mut rgb = [0.0_f32; 3];
-                    // Strictly in-cell 2-sample green average (zero cross-cell smearing)
-                    let g_center = if ch_cnt[1] >= 2 {
-                        0.5 * (ch_vals[1][0] + ch_vals[1][1])
-                    } else if ch_cnt[1] == 1 {
-                        ch_vals[1][0]
-                    } else {
-                        0.0
-                    };
-                    rgb[1] = g_center;
-                    for c in [0_usize, 2_usize] {
-                        if ch_cnt[c] == 0 {
-                            continue;
-                        }
-                        if ch_cnt[c] >= 2 {
-                            rgb[c] = 0.5 * (ch_vals[c][0] + ch_vals[c][1]);
-                        } else {
-                            let (py, px) = ch_pos[c][0];
-                            rgb[c] = merge_chroma_diff_2px(py, px, c, ch_vals[c][0], g_center);
-                        }
-                    }
-                    let rec = mul_mat3(cam_to_rec2020, rgb);
-                    return [rec[0].max(0.0), rec[1].max(0.0), rec[2].max(0.0)];
+        .flat_map_iter(|dy| {
+            let start = plan_y.starts[dy];
+            let end = start + plan_y.lens[dy];
+            let horiz = &horiz;
+            let plan_y = &plan_y;
+            (0..ow).map(move |dx| {
+                let mut r = 0.0_f32;
+                let mut g = 0.0_f32;
+                let mut b = 0.0_f32;
+                let mut min_r = f32::INFINITY;
+                let mut max_r = f32::NEG_INFINITY;
+                let mut min_g = f32::INFINITY;
+                let mut max_g = f32::NEG_INFINITY;
+                let mut min_b = f32::INFINITY;
+                let mut max_b = f32::NEG_INFINITY;
+                for t in start..end {
+                    let p = horiz[plan_y.indices[t] * ow + dx];
+                    let w = plan_y.weights[t];
+                    r += p[0] * w;
+                    g += p[1] * w;
+                    b += p[2] * w;
+                    min_r = min_r.min(p[0]);
+                    max_r = max_r.max(p[0]);
+                    min_g = min_g.min(p[1]);
+                    max_g = max_g.max(p[1]);
+                    min_b = min_b.min(p[2]);
+                    max_b = max_b.max(p[2]);
                 }
-
-                // bin == 3 or bin == 4: strictly collect ONLY inside the B x B physical block
-                let cx = x0 as f32 + 0.5 * (bin as f32 - 1.0);
-                let cy = y0 as f32 + 0.5 * (bin as f32 - 1.0);
-                let inv_2sig_sp = 1.0 / (2.0 * (0.95 * bin as f32).powi(2));
-
-                for dy in 0..(bin as isize) {
-                    for dx in 0..(bin as isize) {
-                        let py = y0 + dy;
-                        let px = x0 + dx;
-                        let (c, v) = sample_norm(py, px);
-                        let idx = ch_cnt[c];
-                        if idx < 16 {
-                            let d2 = (px as f32 - cx).powi(2) + (py as f32 - cy).powi(2);
-                            ch_vals[c][idx] = v;
-                            ch_pos[c][idx] = (py, px);
-                            ch_sp[c][idx] = (-d2 * inv_2sig_sp).exp();
-                            ch_cnt[c] += 1;
-                        }
-                    }
-                }
-
-                let mut rgb = [0.0_f32; 3];
-                // Compute G strictly inside B x B first (also guides single-sample R/B in odd 3x3 alignment)
-                if ch_cnt[1] > 0 {
-                    let cnt = ch_cnt[1];
-                    let mut tmp = [0.0_f32; 16];
-                    tmp[..cnt].copy_from_slice(&ch_vals[1][..cnt]);
-                    let med = fast_median_slice(&mut tmp[..cnt]);
-                    let (a_g, b_g) = chan_noise[1];
-                    let sigma = (a_g * med.max(0.0) + b_g).sqrt().max(1e-4);
-                    let inv_scale2 = 1.0 / (2.5 * sigma).powi(2);
-                    let mut w_sum = 0.0_f32;
-                    let mut v_sum = 0.0_f32;
-                    for k in 0..cnt {
-                        let dv = ch_vals[1][k] - med;
-                        let w = ch_sp[1][k] / (1.0 + dv * dv * inv_scale2);
-                        v_sum += w * ch_vals[1][k];
-                        w_sum += w;
-                    }
-                    rgb[1] = v_sum / w_sum.max(1e-6);
-                }
-
-                for c in [0_usize, 2_usize] {
-                    let cnt = ch_cnt[c];
-                    if cnt == 0 {
-                        continue;
-                    }
-                    let mut tmp = [0.0_f32; 16];
-                    tmp[..cnt].copy_from_slice(&ch_vals[c][..cnt]);
-                    let med = fast_median_slice(&mut tmp[..cnt]);
-                    let (a_c, b_c) = chan_noise[c];
-                    let sigma = (a_c * med.max(0.0) + b_c).sqrt().max(1e-4);
-                    let inv_scale2 = 1.0 / (2.5 * sigma).powi(2);
-
-                    let mut w_sum = 0.0_f32;
-                    let mut v_sum = 0.0_f32;
-                    for k in 0..cnt {
-                        let dv = ch_vals[c][k] - med;
-                        let w = ch_sp[c][k] / (1.0 + dv * dv * inv_scale2);
-                        v_sum += w * ch_vals[c][k];
-                        w_sum += w;
-                    }
-                    let in_block_c = v_sum / w_sum.max(1e-6);
-
-                    if (bin == 3 && cnt < 4) || bin == 4 {
-                        // Odd 3x3 block parity (1-2 R/B samples) or 4x4 (4 R/B vs 8 G): merge immediate 1px
-                        // outer-ring same-channel color-difference samples under joint luminance + chroma
-                        // Cauchy edge gating while keeping G strictly inside the B x B block.
-                        let dc0 = in_block_c - rgb[1];
-                        let sig_g = ((noise_a * rgb[1].max(0.0) + noise_b) * 0.25).sqrt().max(1e-4);
-                        let sig_dc = (a_c * med.max(0.0) + b_c + sig_g * sig_g).sqrt().max(1e-4);
-                        let outer_w = if bin == 3 { 0.45_f32 } else { 0.28_f32 };
-                        let mut c_w_sum = cnt as f32;
-                        let mut c_dc_sum = (cnt as f32) * dc0;
-                        let hi = bin as isize;
-                        for dy in -1_isize..=hi {
-                            for dx in -1_isize..=hi {
-                                if dy >= 0 && dy < hi && dx >= 0 && dx < hi {
-                                    continue;
-                                }
-                                let py = y0 + dy;
-                                let px = x0 + dx;
-                                let (nc, nv) = sample_norm(py, px);
-                                if nc != c {
-                                    continue;
-                                }
-                                let anchor_y = py - ((py - crop_y as isize).rem_euclid(2));
-                                let anchor_x = px - ((px - crop_x as isize).rem_euclid(2));
-                                let gn = cell_green(anchor_y, anchor_x);
-                                let dcn = nv - gn;
-                                let dd = dcn - dc0;
-                                let dg = gn - rgb[1];
-                                let w = outer_w
-                                    / ((1.0 + (dd / (2.2 * sig_dc)).powi(2))
-                                        * (1.0 + (dg / (2.4 * sig_g)).powi(2)));
-                                c_dc_sum += w * dcn;
-                                c_w_sum += w;
-                            }
-                        }
-                        rgb[c] = (rgb[1] + c_dc_sum / c_w_sum).max(0.0);
-                    } else {
-                        rgb[c] = in_block_c;
-                    }
-                }
-
-                let rec = mul_mat3(cam_to_rec2020, rgb);
+                let rgb = [
+                    r.clamp(min_r.max(0.0), max_r.max(0.0)),
+                    g.clamp(min_g.max(0.0), max_g.max(0.0)),
+                    b.clamp(min_b.max(0.0), max_b.max(0.0)),
+                ];
+                let rec = mul_mat3(cam_to_rec2020, clip_wb_highlights_cam_rgb(rgb, wb));
                 [rec[0].max(0.0), rec[1].max(0.0), rec[2].max(0.0)]
             })
         })
         .collect();
+
     (ow as u32, oh as u32, out)
 }
 
-/// Generic CFA variance-weighted robust pixel binning supporting X-Trans 6x6 / Quad-Bayer 4x4.
+/// Phase-aligned linear pixel binning supporting generic CFA patterns (X-Trans 6x6 / Quad-Bayer 4x4).
+/// Performs streaming signed linear demosaicing fused with separable Mitchell-Netravali downsampling.
 #[allow(clippy::too_many_arguments)]
 fn demosaic_generic_cfa_binned_robust(
     raw_f32: &[f32],
@@ -1133,21 +1461,19 @@ fn demosaic_generic_cfa_binned_robust(
     wb: [f32; 4],
     cam_to_rec2020: &[[f32; 3]; 3],
     bin: usize,
-    noise_a: f32,
-    noise_b: f32,
 ) -> (u32, u32, Vec<[f32; 3]>) {
+    let bin = bin.clamp(1, 4);
     let ow = (crop_w / bin).max(1);
     let oh = (crop_h / bin).max(1);
-    let wb_g = wb[1].max(1e-4);
-    let mut chan_noise = [(noise_a, noise_b); 3];
-    for c in 0..3 {
-        let r = (wb[c] / wb_g).clamp(0.25, 8.0);
-        chan_noise[c] = (noise_a * r, noise_b * r * r);
-    }
 
-    let sample_norm = |y: isize, x: isize| -> (usize, f32) {
-        let cy = y.clamp(0, (full_h as isize) - 1) as usize;
-        let cx = x.clamp(0, (stride as isize) - 1) as usize;
+    let y_min = crop_y as isize;
+    let y_max = ((crop_y + crop_h).min(full_h)).saturating_sub(1) as isize;
+    let x_min = crop_x as isize;
+    let x_max = ((crop_x + crop_w).min(stride)).saturating_sub(1) as isize;
+
+    let sample_norm = |py: isize, px: isize| -> (usize, f32) {
+        let cy = py.clamp(y_min, y_max) as usize;
+        let cx = px.clamp(x_min, x_max) as usize;
         let c = cfa.color_at(cy, cx).min(2);
         let b = black_at(cy, cx, c);
         let w = white_at(c);
@@ -1156,90 +1482,105 @@ fn demosaic_generic_cfa_binned_robust(
         (c, v)
     };
 
+    let plan_x = build_mitchell_plan_1d(crop_w, ow);
+    let plan_y = build_mitchell_plan_1d(crop_h, oh);
+
+    // Pass 1 (Fused): Per-row signed linear neighborhood demosaic + horizontal Mitchell resample.
+    let horiz: Vec<[f32; 3]> = (0..crop_h)
+        .into_par_iter()
+        .flat_map_iter(|row| {
+            let y = (crop_y + row) as isize;
+            let mut row_rgb = vec![[0.0_f32; 3]; crop_w];
+            for col in 0..crop_w {
+                let x = (crop_x + col) as isize;
+                let mut sums = [0.0_f32; 3];
+                let mut wts = [0.0_f32; 3];
+                for dy in -1_isize..=1 {
+                    for dx in -1_isize..=1 {
+                        let (c, v) = sample_norm(y + dy, x + dx);
+                        let w = match dy.abs() + dx.abs() {
+                            0 => 4.0_f32,
+                            1 => 2.0_f32,
+                            _ => 1.0_f32,
+                        };
+                        sums[c] += v * w;
+                        wts[c] += w;
+                    }
+                }
+                if wts[0] == 0.0 || wts[1] == 0.0 || wts[2] == 0.0 {
+                    for dy in -2_isize..=2 {
+                        for dx in -2_isize..=2 {
+                            if dy.abs() <= 1 && dx.abs() <= 1 {
+                                continue;
+                            }
+                            let (c, v) = sample_norm(y + dy, x + dx);
+                            if wts[c] == 0.0 {
+                                let w = 1.0 / ((dy * dy + dx * dx) as f32);
+                                sums[c] += v * w;
+                                wts[c] += w;
+                            }
+                        }
+                    }
+                }
+                row_rgb[col] = [
+                    if wts[0] > 0.0 { sums[0] / wts[0] } else { 0.0 },
+                    if wts[1] > 0.0 { sums[1] / wts[1] } else { 0.0 },
+                    if wts[2] > 0.0 { sums[2] / wts[2] } else { 0.0 },
+                ];
+            }
+
+            let mut out_row = Vec::with_capacity(ow);
+            for dx in 0..ow {
+                let start = plan_x.starts[dx];
+                let end = start + plan_x.lens[dx];
+                let mut r = 0.0_f32;
+                let mut g = 0.0_f32;
+                let mut b = 0.0_f32;
+                for t in start..end {
+                    let p = row_rgb[plan_x.indices[t]];
+                    let w = plan_x.weights[t];
+                    r += p[0] * w;
+                    g += p[1] * w;
+                    b += p[2] * w;
+                }
+                out_row.push([r, g, b]);
+            }
+            out_row
+        })
+        .collect();
+
+    // Pass 2: Vertical Mitchell resample + highlight WB clipping + Rec.2020 conversion.
     let out: Vec<[f32; 3]> = (0..oh)
         .into_par_iter()
-        .flat_map_iter(|oy| {
-            let y0 = (crop_y + oy * bin) as isize;
-            (0..ow).map(move |ox| {
-                let x0 = (crop_x + ox * bin) as isize;
-                let cx = x0 as f32 + 0.5 * (bin as f32 - 1.0);
-                let cy = y0 as f32 + 0.5 * (bin as f32 - 1.0);
-                let inv_2sig_sp = 1.0 / (2.0 * (0.55 * bin as f32).powi(2));
-
-                let mut ch_vals: [[f32; 32]; 3] = [[0.0; 32]; 3];
-                let mut ch_sp: [[f32; 32]; 3] = [[0.0; 32]; 3];
-                let mut ch_cnt = [0_usize; 3];
-
-                for dy in 0..(bin as isize) {
-                    for dx in 0..(bin as isize) {
-                        let py = y0 + dy;
-                        let px = x0 + dx;
-                        let (c, v) = sample_norm(py, px);
-                        let idx = ch_cnt[c];
-                        if idx < 32 {
-                            let d2 = (px as f32 - cx).powi(2) + (py as f32 - cy).powi(2);
-                            ch_vals[c][idx] = v;
-                            ch_sp[c][idx] = (-d2 * inv_2sig_sp).exp();
-                            ch_cnt[c] += 1;
-                        }
-                    }
+        .flat_map_iter(|dy| {
+            let start = plan_y.starts[dy];
+            let end = start + plan_y.lens[dy];
+            let horiz = &horiz;
+            let plan_y = &plan_y;
+            (0..ow).map(move |dx| {
+                let mut r = 0.0_f32;
+                let mut g = 0.0_f32;
+                let mut b = 0.0_f32;
+                for t in start..end {
+                    let p = horiz[plan_y.indices[t] * ow + dx];
+                    let w = plan_y.weights[t];
+                    r += p[0] * w;
+                    g += p[1] * w;
+                    b += p[2] * w;
                 }
-                if ch_cnt[0] < 2 || ch_cnt[1] < 2 || ch_cnt[2] < 2 {
-                    let missing = [ch_cnt[0] < 2, ch_cnt[1] < 2, ch_cnt[2] < 2];
-                    for dy in -1_isize..=(bin as isize) {
-                        for dx in -1_isize..=(bin as isize) {
-                            if dy >= 0 && dy < bin as isize && dx >= 0 && dx < bin as isize {
-                                continue;
-                            }
-                            let py = y0 + dy;
-                            let px = x0 + dx;
-                            let (c, v) = sample_norm(py, px);
-                            if !missing[c] {
-                                continue;
-                            }
-                            let idx = ch_cnt[c];
-                            if idx < 32 {
-                                let d2 = (px as f32 - cx).powi(2) + (py as f32 - cy).powi(2);
-                                ch_vals[c][idx] = v;
-                                ch_sp[c][idx] = 0.45 * (-d2 * inv_2sig_sp).exp();
-                                ch_cnt[c] += 1;
-                            }
-                        }
-                    }
-                }
-
-                let mut rgb = [0.0_f32; 3];
-                for c in 0..3 {
-                    let cnt = ch_cnt[c];
-                    if cnt == 0 {
-                        continue;
-                    }
-                    let mut tmp = [0.0_f32; 32];
-                    tmp[..cnt].copy_from_slice(&ch_vals[c][..cnt]);
-                    let med = fast_median_slice(&mut tmp[..cnt]);
-                    let (a_c, b_c) = chan_noise[c];
-                    let sigma = (a_c * med.max(0.0) + b_c).sqrt().max(1e-4);
-                    let inv_scale2 = 1.0 / (2.5 * sigma).powi(2);
-
-                    let mut w_sum = 0.0_f32;
-                    let mut v_sum = 0.0_f32;
-                    for k in 0..cnt {
-                        let dv = ch_vals[c][k] - med;
-                        let w = ch_sp[c][k] / (1.0 + dv * dv * inv_scale2);
-                        v_sum += w * ch_vals[c][k];
-                        w_sum += w;
-                    }
-                    rgb[c] = v_sum / w_sum.max(1e-6);
-                }
-                let rec = mul_mat3(cam_to_rec2020, rgb);
+                let rec = mul_mat3(cam_to_rec2020, clip_wb_highlights_cam_rgb([r, g, b], wb));
                 [rec[0].max(0.0), rec[1].max(0.0), rec[2].max(0.0)]
             })
         })
         .collect();
+
     (ow as u32, oh as u32, out)
 }
 
-/// Linear Rec.2020 Poisson-Gaussian variance-weighted robust pixel binning for non-RAW & DRI DNG images.
+/// Anti-aliased separable linear Rec.2020 pixel binning for non-RAW & DRI DNG images.
+/// Eliminates hard non-overlapping block boundaries and nonlinear median phase-flipping
+/// that caused horizontal/vertical grid distortion on edges and fine textures, while
+/// achieving near-optimal `1/B^2` linear variance reduction.
 pub fn bin_linear_rec2020_robust(
     src: &[[f32; 3]],
     w: u32,
@@ -1253,92 +1594,9 @@ pub fn bin_linear_rec2020_robust(
         return (w, h, src.to_vec());
     }
 
-    let luma = |p: [f32; 3]| -> f32 { 0.2627 * p[0] + 0.6780 * p[1] + 0.0593 * p[2] };
-    let mut shadows = Vec::with_capacity(2048);
-    let mut mids_d = Vec::with_capacity(2048);
-    let mut mids_l = Vec::with_capacity(2048);
-    let step_y = (hu / 48).max(1);
-    let step_x = (wu / 48).max(1);
-    let mut y = 1_usize;
-    while y + 1 < hu {
-        let mut x = 1_usize;
-        while x + 1 < wu {
-            let v0 = luma(src[y * wu + x]);
-            let vxp = luma(src[y * wu + (x + 1)]);
-            let vxm = luma(src[y * wu + (x - 1)]);
-            let vyp = luma(src[(y + 1) * wu + x]);
-            let vym = luma(src[(y - 1) * wu + x]);
-            let d = (vxp - 2.0 * v0 + vxm)
-                .abs()
-                .min((vyp - 2.0 * v0 + vym).abs())
-                / 6.0_f32.sqrt();
-            if v0 < 0.08 {
-                shadows.push(d);
-            } else if v0 < 0.65 {
-                mids_d.push(d);
-                mids_l.push(v0);
-            }
-            x += step_x;
-        }
-        y += step_y;
-    }
-    let sig_s = if shadows.len() >= 16 {
-        (1.4826 * fast_median_slice(&mut shadows)).clamp(1e-4, 0.06)
-    } else {
-        0.0025
-    };
-    let noise_b = (sig_s * sig_s).clamp(1e-8, 0.004);
-    let noise_a = if mids_d.len() >= 16 {
-        let sig_m = (1.4826 * fast_median_slice(&mut mids_d)).clamp(sig_s, 0.10);
-        let l_med = fast_median_slice(&mut mids_l).max(0.08);
-        ((sig_m * sig_m - noise_b) / l_med).clamp(0.0, 0.06)
-    } else {
-        (noise_b * 2.0).clamp(1e-6, 0.015)
-    };
-
     let ow = wu / bin;
     let oh = hu / bin;
-    let out: Vec<[f32; 3]> = (0..oh)
-        .into_par_iter()
-        .flat_map_iter(|oy| {
-            let y0 = oy * bin;
-            (0..ow).map(move |ox| {
-                let x0 = ox * bin;
-                let mut lums = [0.0_f32; 16];
-                let mut px_buf = [[0.0_f32; 3]; 16];
-                let mut cnt = 0_usize;
-                for dy in 0..bin {
-                    for dx in 0..bin {
-                        let p = src[(y0 + dy) * wu + (x0 + dx)];
-                        px_buf[cnt] = p;
-                        lums[cnt] = luma(p);
-                        cnt += 1;
-                    }
-                }
-                let mut sorted_l = [0.0_f32; 16];
-                sorted_l[..cnt].copy_from_slice(&lums[..cnt]);
-                let med_l = fast_median_slice(&mut sorted_l[..cnt]);
-                let sigma = (noise_a * med_l.max(0.0) + noise_b).sqrt().max(1e-4);
-                let inv_scale2 = 1.0 / (2.6 * sigma).powi(2);
-
-                let mut acc = [0.0_f32; 3];
-                let mut wsum = 0.0_f32;
-                for k in 0..cnt {
-                    let dl = lums[k] - med_l;
-                    let w = 1.0 / (1.0 + dl * dl * inv_scale2);
-                    acc[0] += w * px_buf[k][0];
-                    acc[1] += w * px_buf[k][1];
-                    acc[2] += w * px_buf[k][2];
-                    wsum += w;
-                }
-                [
-                    (acc[0] / wsum.max(1e-6)).max(0.0),
-                    (acc[1] / wsum.max(1e-6)).max(0.0),
-                    (acc[2] / wsum.max(1e-6)).max(0.0),
-                ]
-            })
-        })
-        .collect();
+    let out = resample_linear_separable_mitchell(src, wu, hu, ow, oh, true);
     (ow as u32, oh as u32, out)
 }
 
@@ -1383,7 +1641,7 @@ fn demosaic_bayer_half(
                     sum[1] / cnt[1].max(1.0),
                     sum[2] / cnt[2].max(1.0),
                 ];
-                let rec = mul_mat3(cam_to_rec2020, rgb);
+                let rec = mul_mat3(cam_to_rec2020, clip_wb_highlights_cam_rgb(rgb, wb));
                 [rec[0].max(0.0), rec[1].max(0.0), rec[2].max(0.0)]
             })
         })
@@ -1391,6 +1649,184 @@ fn demosaic_bayer_half(
     (hw as u32, hh as u32, out)
 }
 
+/// High-resolution 5x5 Malvar-He-Cutler gradient-corrected linear Bayer demosaicing.
+/// Preserves full per-pixel Nyquist detail and crisp micro-contrast/grain without the
+/// low-pass softening of 3x3 isotropic bilinear averaging, while keeping signed
+/// black-subtracted signal before highlight WB clipping to avoid shadow purple bias.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn demosaic_bayer_malvar_he_cutler(
+    raw_f32: &[f32],
+    stride: usize,
+    full_h: usize,
+    crop_x: usize,
+    crop_y: usize,
+    crop_w: usize,
+    crop_h: usize,
+    cfa: &rawler::CFA,
+    black: [f32; 4],
+    white: [f32; 4],
+    wb: [f32; 4],
+    cam_to_rec2020: &[[f32; 3]; 3],
+) -> (u32, u32, Vec<[f32; 3]>) {
+    let min_x = crop_x as isize;
+    let max_x = (crop_x + crop_w).saturating_sub(1).min(stride.saturating_sub(1)) as isize;
+    let min_y = crop_y as isize;
+    let max_y = (crop_y + crop_h).saturating_sub(1).min(full_h.saturating_sub(1)) as isize;
+
+    let sample_norm = |y: isize, x: isize, ref_y: isize, ref_x: isize| -> f32 {
+        let mut cy = y;
+        let mut cx = x;
+        if cy < min_y {
+            cy = min_y + ((y - min_y).rem_euclid(2));
+        } else if cy > max_y {
+            cy = max_y - ((max_y - y).rem_euclid(2));
+        }
+        if cx < min_x {
+            cx = min_x + ((x - min_x).rem_euclid(2));
+        } else if cx > max_x {
+            cx = max_x - ((max_x - x).rem_euclid(2));
+        }
+        let cy = cy.clamp(0, (full_h as isize) - 1) as usize;
+        let cx = cx.clamp(0, (stride as isize) - 1) as usize;
+        let _ = (ref_y, ref_x);
+        let c = cfa.color_at(cy, cx).min(2);
+        let sub_idx = (cy % 2) * 2 + (cx % 2);
+        let denom = (white[sub_idx] - black[sub_idx]).max(1.0);
+        ((raw_f32[cy * stride + cx] - black[sub_idx]) / denom) * wb[c]
+    };
+
+    // Pass 1: Precompute normalized Bayer plane and Edge-Directed Hamilton-Adams Green plane.
+    // Following the edge tangent for G + reconstructing R/B via smooth color-difference (R-G, B-G)
+    // eliminates 1-2px zipper/sawtooth and false-color fringes on curved/diagonal HDR highlight rims.
+    let mut bayer_norm = vec![0.0_f32; crop_w * crop_h];
+    bayer_norm
+        .par_chunks_mut(crop_w)
+        .enumerate()
+        .for_each(|(row, dst)| {
+            let y = (crop_y + row) as isize;
+            for col in 0..crop_w {
+                let x = (crop_x + col) as isize;
+                dst[col] = sample_norm(y, x, y, x);
+            }
+        });
+
+    let b_at = |r: isize, c: isize| -> f32 {
+        let rr = if r < 0 {
+            r.rem_euclid(2) as usize
+        } else if r >= crop_h as isize {
+            let max_r = crop_h.saturating_sub(1) as isize;
+            (max_r - (r - max_r).rem_euclid(2)).max(0) as usize
+        } else {
+            r as usize
+        };
+        let cc = if c < 0 {
+            c.rem_euclid(2) as usize
+        } else if c >= crop_w as isize {
+            let max_c = crop_w.saturating_sub(1) as isize;
+            (max_c - (c - max_c).rem_euclid(2)).max(0) as usize
+        } else {
+            c as usize
+        };
+        bayer_norm[rr * crop_w + cc]
+    };
+
+    let mut g_plane = vec![0.0_f32; crop_w * crop_h];
+    g_plane
+        .par_chunks_mut(crop_w)
+        .enumerate()
+        .for_each(|(row, g_row)| {
+            let y = crop_y + row;
+            let ri = row as isize;
+            for col in 0..crop_w {
+                let x = crop_x + col;
+                let ci = col as isize;
+                let ch = cfa.color_at(y, x).min(2);
+                let v0 = bayer_norm[row * crop_w + col];
+                if ch == 1 {
+                    g_row[col] = v0.max(0.0);
+                } else {
+                    let n_u = b_at(ri - 1, ci);
+                    let n_d = b_at(ri + 1, ci);
+                    let n_l = b_at(ri, ci - 1);
+                    let n_r = b_at(ri, ci + 1);
+                    let c_u = b_at(ri - 2, ci);
+                    let c_d = b_at(ri + 2, ci);
+                    let c_l = b_at(ri, ci - 2);
+                    let c_r = b_at(ri, ci + 2);
+                    let g_min = n_u.min(n_d).min(n_l).min(n_r).max(0.0);
+                    let g_max = n_u.max(n_d).max(n_l).max(n_r).max(g_min);
+                    let dh = (n_l - n_r).abs() + (2.0 * v0 - c_l - c_r).abs();
+                    let dv = (n_u - n_d).abs() + (2.0 * v0 - c_u - c_d).abs();
+                    let gh = 0.5 * (n_l + n_r) + 0.25 * (2.0 * v0 - c_l - c_r);
+                    let gv = 0.5 * (n_u + n_d) + 0.25 * (2.0 * v0 - c_u - c_d);
+                    let eps = 1e-4_f32 + 0.01 * g_max;
+                    let wh = 1.0 / (dh * dh + eps * eps);
+                    let wv = 1.0 / (dv * dv + eps * eps);
+                    let g_est = (wh * gh + wv * gv) / (wh + wv);
+                    g_row[col] = g_est.clamp(g_min, g_max);
+                }
+            }
+        });
+
+    let g_at = |r: isize, c: isize| -> f32 {
+        let rr = r.clamp(0, crop_h.saturating_sub(1) as isize) as usize;
+        let cc = c.clamp(0, crop_w.saturating_sub(1) as isize) as usize;
+        g_plane[rr * crop_w + cc]
+    };
+
+    // Pass 2: Reconstruct R & B using smooth color-difference (C - G) interpolation.
+    let out: Vec<[f32; 3]> = (0..crop_h)
+        .into_par_iter()
+        .flat_map_iter(|row| {
+            let y = crop_y + row;
+            let ri = row as isize;
+            let b_at_ref = &b_at;
+            let g_at_ref = &g_at;
+            let bayer_ref = &bayer_norm;
+            let g_ref = &g_plane;
+            (0..crop_w).map(move |col| {
+                let x = crop_x + col;
+                let ci = col as isize;
+                let idx = row * crop_w + col;
+                let ch = cfa.color_at(y, x).min(2);
+                let v0 = bayer_ref[idx].max(0.0);
+                let g = g_ref[idx];
+                let rgb = if ch == 0 || ch == 2 {
+                    let d_ul = b_at_ref(ri - 1, ci - 1) - g_at_ref(ri - 1, ci - 1);
+                    let d_ur = b_at_ref(ri - 1, ci + 1) - g_at_ref(ri - 1, ci + 1);
+                    let d_dl = b_at_ref(ri + 1, ci - 1) - g_at_ref(ri + 1, ci - 1);
+                    let d_dr = b_at_ref(ri + 1, ci + 1) - g_at_ref(ri + 1, ci + 1);
+                    let opp = (g + 0.25 * (d_ul + d_ur + d_dl + d_dr)).max(0.0);
+                    if ch == 0 {
+                        [v0, g, opp]
+                    } else {
+                        [opp, g, v0]
+                    }
+                } else {
+                    let h_color = cfa.color_at(y, x + 1).min(2);
+                    let dh_diff = 0.5
+                        * ((b_at_ref(ri, ci - 1) - g_at_ref(ri, ci - 1))
+                            + (b_at_ref(ri, ci + 1) - g_at_ref(ri, ci + 1)));
+                    let dv_diff = 0.5
+                        * ((b_at_ref(ri - 1, ci) - g_at_ref(ri - 1, ci))
+                            + (b_at_ref(ri + 1, ci) - g_at_ref(ri + 1, ci)));
+                    let ch_val = (g + dh_diff).max(0.0);
+                    let cv_val = (g + dv_diff).max(0.0);
+                    if h_color == 0 {
+                        [ch_val, g, cv_val]
+                    } else {
+                        [cv_val, g, ch_val]
+                    }
+                };
+                let rec = mul_mat3(cam_to_rec2020, clip_wb_highlights_cam_rgb(rgb, wb));
+                [rec[0].max(0.0), rec[1].max(0.0), rec[2].max(0.0)]
+            })
+        })
+        .collect();
+    (crop_w as u32, crop_h as u32, out)
+}
+
+#[allow(dead_code)]
 #[allow(clippy::too_many_arguments)]
 fn demosaic_bayer_bilinear(
     raw_f32: &[f32],
@@ -1448,7 +1884,7 @@ fn demosaic_bayer_bilinear(
                     sum[1] / cnt[1].max(1.0),
                     sum[2] / cnt[2].max(1.0),
                 ];
-                let rec = mul_mat3(cam_to_rec2020, rgb);
+                let rec = mul_mat3(cam_to_rec2020, clip_wb_highlights_cam_rgb(rgb, wb));
                 [rec[0].max(0.0), rec[1].max(0.0), rec[2].max(0.0)]
             })
         })
@@ -1515,7 +1951,7 @@ pub fn demosaic_generic_cfa(
                     sum[1] / cnt[1].max(1.0),
                     sum[2] / cnt[2].max(1.0),
                 ];
-                let rec = mul_mat3(cam_to_rec2020, rgb);
+                let rec = mul_mat3(cam_to_rec2020, clip_wb_highlights_cam_rgb(rgb, wb));
                 [rec[0].max(0.0), rec[1].max(0.0), rec[2].max(0.0)]
             })
         })
@@ -1612,46 +2048,473 @@ pub(crate) fn resize_linear_bilinear_pub(
     dw: u32,
     dh: u32,
 ) -> Vec<[f32; 3]> {
-    let swu = sw as usize;
-    let shu = sh as usize;
-    let dwu = dw as usize;
-    let dhu = dh as usize;
+    resample_linear_separable_mitchell(src, sw as usize, sh as usize, dw as usize, dh as usize, true)
+}
 
-    (0..dhu)
+/// Fast parallel pre-demosaic Bayer hot-pixel suppression.
+/// Detects isolated single-photosite impulse spikes that exceed all 8 same-CFA-color neighbors
+/// by a conservative ratio + noise floor, replacing them with the 4-neighbor orthogonal median.
+pub(crate) fn suppress_bayer_hot_pixels(
+    raw: &mut [f32],
+    width: usize,
+    height: usize,
+    crop_x: usize,
+    crop_y: usize,
+    crop_w: usize,
+    crop_h: usize,
+    black_level: f32,
+    white_level: f32,
+) -> usize {
+    if width < 5 || height < 5 || crop_w < 5 || crop_h < 5 {
+        return 0;
+    }
+    let dyn_range = (white_level - black_level).max(1.0);
+    // Sensitive enough to clear ultrawide high-ISO shadow hotspots while staying above read noise.
+    let min_spike_floor = dyn_range * 0.0045;
+    let additive_margin = dyn_range * 0.0060;
+    let ratio_thresh = 1.65_f32;
+
+    let y_start = (crop_y + 2).min(height.saturating_sub(2));
+    let y_end = (crop_y + crop_h).min(height).saturating_sub(2);
+    let x_start = (crop_x + 2).min(width.saturating_sub(2));
+    let x_end = (crop_x + crop_w).min(width).saturating_sub(2);
+    if y_start >= y_end || x_start >= x_end {
+        return 0;
+    }
+
+    let raw_ref: &[f32] = raw;
+    let patches: Vec<(usize, f32)> = (y_start..y_end)
         .into_par_iter()
-        .flat_map_iter(|dy| {
-            let fy = if dhu > 1 {
-                dy as f32 * (shu - 1) as f32 / (dhu - 1) as f32
-            } else {
-                0.0
-            };
-            let y0 = (fy.floor() as usize).min(shu.saturating_sub(2));
-            let y1 = (y0 + 1).min(shu - 1);
-            let wy = fy - y0 as f32;
-
-            (0..dwu).map(move |dx| {
-                let fx = if dwu > 1 {
-                    dx as f32 * (swu - 1) as f32 / (dwu - 1) as f32
-                } else {
-                    0.0
-                };
-                let x0 = (fx.floor() as usize).min(swu.saturating_sub(2));
-                let x1 = (x0 + 1).min(swu - 1);
-                let wx = fx - x0 as f32;
-
-                let p00 = src[y0 * swu + x0];
-                let p10 = src[y0 * swu + x1];
-                let p01 = src[y1 * swu + x0];
-                let p11 = src[y1 * swu + x1];
-
-                let mut out = [0.0_f32; 3];
-                for c in 0..3 {
-                    let top = p00[c] * (1.0 - wx) + p10[c] * wx;
-                    let bot = p01[c] * (1.0 - wx) + p11[c] * wx;
-                    out[c] = top * (1.0 - wy) + bot * wy;
+        .flat_map_iter(|y| {
+            let row = y * width;
+            let row_u = (y - 2) * width;
+            let row_d = (y + 2) * width;
+            let mut local = Vec::new();
+            for x in x_start..x_end {
+                let v = raw_ref[row + x];
+                let v_rel = v - black_level;
+                if v_rel <= min_spike_floor {
+                    continue;
                 }
-                out
-            })
+                let mut nb = [
+                    raw_ref[row_u + x - 2],
+                    raw_ref[row_u + x],
+                    raw_ref[row_u + x + 2],
+                    raw_ref[row + x - 2],
+                    raw_ref[row + x + 2],
+                    raw_ref[row_d + x - 2],
+                    raw_ref[row_d + x],
+                    raw_ref[row_d + x + 2],
+                ];
+                nb.sort_by(|a, b| a.total_cmp(b));
+                // Compare against 2nd-largest neighbor (nb[6]) + median so BOTH isolated 1-pixel
+                // spikes and 2-pixel paired hot clusters are caught while real edges (>=2 bright
+                // same-color neighbors) remain intact.
+                let nb_max = nb[7];
+                let nb_second_max = nb[6];
+                let nb_med = 0.5 * (nb[3] + nb[4]);
+                let max_rel = (nb_max - black_level).max(0.0);
+                let second_rel = (nb_second_max - black_level).max(0.0);
+                let med_rel = (nb_med - black_level).max(0.0);
+                let robust_spread = (nb[6] - nb[1]).max(0.0);
+                // Protect protruding bright staircase corners on shallow diagonal HDR/highlight edges:
+                // real sensor hot pixels are dark-current leakage spikes in shadows/midtones, not
+                // >=0.85 white-level highlight edges connected to a bright same-color neighbor.
+                if v_rel >= dyn_range * 0.85 && max_rel >= v_rel * 0.55 {
+                    continue;
+                }
+                if v_rel > second_rel * ratio_thresh + additive_margin
+                    && v_rel > med_rel * 1.95 + robust_spread * 1.25 + min_spike_floor
+                {
+                    local.push((row + x, nb_med));
+                }
+            }
+            local
         })
-        .collect()
+        .collect();
+
+    let count = patches.len();
+    for (idx, val) in patches {
+        raw[idx] = val;
+    }
+    count
+}
+
+#[cfg(test)]
+mod hot_pixel_tests {
+    use super::*;
+
+    #[test]
+    fn round79_curved_hdr_lampshade_rim_demosaic_is_zipper_free() {
+        let w = 64usize;
+        let h = 64usize;
+        let cfa = rawler::CFA::new("RGGB");
+        let mut raw = vec![0.0_f32; w * h];
+        // Bright curved HDR lampshade (4.5) against soft neutral wall (0.25) with 1.5px optical rolloff
+        for y in 0..h {
+            for x in 0..w {
+                let dx = x as f32 - 32.0;
+                let dy = y as f32 - 36.0;
+                let dist = (dx * dx + dy * dy).sqrt();
+                let t = ((18.0 - dist + 0.75) / 1.5).clamp(0.0, 1.0);
+                raw[y * w + x] = 0.25 + (4.5 - 0.25) * t;
+            }
+        }
+        let identity = [[1.0_f32, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+        let (_fw, _fh, rgb) = demosaic_bayer_malvar_he_cutler(
+            &raw, w, h, 0, 0, w, h, &cfa, [0.0; 4], [1.0; 4], [1.0; 4], &identity,
+        );
+        // Check along the curved top rim: no negative values and minimal RGB channel divergence (no zipper/fringe)
+        let mut max_chroma_ratio = 0.0_f32;
+        for y in 14..24 {
+            for x in 20..44 {
+                let p = rgb[y * w + x];
+                assert!(p[0] >= 0.0 && p[1] >= 0.0 && p[2] >= 0.0, "negative overshoot at ({x},{y}): {p:?}");
+                let luma = (p[0] + p[1] + p[2]) / 3.0;
+                if luma > 0.35 {
+                    let spread = (p[0].max(p[1]).max(p[2]) - p[0].min(p[1]).min(p[2])) / luma;
+                    if spread > max_chroma_ratio {
+                        max_chroma_ratio = spread;
+                    }
+                }
+            }
+        }
+        assert!(
+            max_chroma_ratio < 0.22,
+            "curved HDR lampshade rim must have low zipper/chroma divergence, got {max_chroma_ratio}"
+        );
+    }
+
+    #[test]
+    fn round78_hot_pixel_suppression_preserves_diagonal_hdr_highlight_corners() {
+        let w = 32usize;
+        let h = 32usize;
+        let mut raw = vec![0.10_f32; w * h];
+        // Shallow ~22-degree bright HDR diagonal region (values 3.2 above 0-EV white=1.0).
+        // Protruding Bayer staircase corners have 1 bright neighbor and 7 dark/edge neighbors.
+        for y in 0..h {
+            for x in 0..w {
+                if (y as f32) > 10.0 + 0.42 * (x as f32) {
+                    raw[y * w + x] = 3.2;
+                } else if (y as f32) > 8.8 + 0.42 * (x as f32) {
+                    raw[y * w + x] = 0.55;
+                }
+            }
+        }
+        // Also plant a real shadow hot pixel in the dark ceiling region.
+        raw[4 * w + 6] = 0.45;
+
+        let fixed = suppress_bayer_hot_pixels(&mut raw, w, h, 0, 0, w, h, 0.0, 1.0);
+        assert!(fixed >= 1, "real shadow hot pixel should still be fixed");
+        assert!(
+            raw[4 * w + 6] < 0.15,
+            "shadow hot pixel should be suppressed to dark median, got {}",
+            raw[4 * w + 6]
+        );
+        // Every interior bright HDR diagonal pixel must remain bright (no punched black dots).
+        for y in 2..(h - 2) {
+            for x in 2..(w - 2) {
+                if (y as f32) > 10.0 + 0.42 * (x as f32) {
+                    assert!(
+                        raw[y * w + x] >= 3.0,
+                        "HDR diagonal corner at ({x},{y}) was punched dark: {}",
+                        raw[y * w + x]
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn round36_fix2_bayer_hot_pixel_suppression_removes_spikes_preserves_edges() {
+        let w = 24usize;
+        let h = 24usize;
+        let black = 64.0_f32;
+        let white = 4095.0_f32;
+        let mut buf = vec![black + 200.0; w * h];
+
+        // 1. Inject isolated single-pixel hot pixels (like smartphone ultra-wide sensor defects)
+        buf[6 * w + 6] = 3900.0;
+        buf[12 * w + 15] = 3500.0;
+
+        // 2. Inject a real bright 6x6 highlight block (must NOT be altered)
+        for y in 14..20 {
+            for x in 4..10 {
+                buf[y * w + x] = 3600.0;
+            }
+        }
+
+        let fixed = suppress_bayer_hot_pixels(&mut buf, w, h, 0, 0, w, h, black, white);
+        assert_eq!(fixed, 2, "Only the 2 isolated hot pixels should be suppressed");
+        assert!((buf[6 * w + 6] - (black + 200.0)).abs() < 1e-3);
+        assert!((buf[12 * w + 15] - (black + 200.0)).abs() < 1e-3);
+        // Real bright highlight block remains untouched
+        assert!((buf[16 * w + 6] - 3600.0).abs() < 1e-3);
+        assert!((buf[14 * w + 4] - 3600.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn round36_fix5_dual_illuminant_dng_matrix_interpolation() {
+        // Synthetic mobile sensor dual-illuminant XYZ->Cam matrices (StandardA 2856K vs D65 6504K)
+        let m_a: [[f32; 3]; 3] = [
+            [1.15, -0.35, -0.05],
+            [-0.40, 1.25, 0.10],
+            [-0.08, 0.15, 0.72],
+        ];
+        let m_d65: [[f32; 3]; 3] = [
+            [0.85, -0.22, -0.08],
+            [-0.35, 1.18, 0.14],
+            [-0.04, 0.12, 0.92],
+        ];
+        let entries = [(2856.0_f32, m_a), (6504.0_f32, m_d65)];
+
+        // Illuminant A XYZ whitepoint ~ [1.0985, 1.0000, 0.3558]
+        let cam_neutral_a = mul_mat3(&m_a, [1.0985, 1.0, 0.3558]);
+        let wb_a = [
+            cam_neutral_a[1] / cam_neutral_a[0],
+            1.0,
+            cam_neutral_a[1] / cam_neutral_a[2],
+            1.0,
+        ];
+        let out_a = interpolate_dual_illuminant_xyz_to_cam(&entries, wb_a).unwrap();
+        assert!(
+            (out_a[0][0] - m_a[0][0]).abs() < 0.03,
+            "Warm tungsten shot should select StandardA matrix, got {:?}",
+            out_a[0]
+        );
+
+        // Illuminant D65 XYZ whitepoint ~ [0.9505, 1.0000, 1.0888]
+        let cam_neutral_d65 = mul_mat3(&m_d65, [0.95047, 1.0, 1.08883]);
+        let wb_d65 = [
+            cam_neutral_d65[1] / cam_neutral_d65[0],
+            1.0,
+            cam_neutral_d65[1] / cam_neutral_d65[2],
+            1.0,
+        ];
+        let out_d65 = interpolate_dual_illuminant_xyz_to_cam(&entries, wb_d65).unwrap();
+        assert!(
+            (out_d65[0][0] - m_d65[0][0]).abs() < 0.03,
+            "Daylight shot should select D65 matrix, got {:?}",
+            out_d65[0]
+        );
+    }
+
+    #[test]
+    fn dng_spec_forward_matrix_and_bradford_preserve_neutral_and_adapt_illuminants() {
+        use crate::dng_ljpeg::{solve_dng_spec_wb_cam_to_rec2020, DngColorProfile};
+
+        let cm_a = [
+            [1.10, -0.35, -0.08],
+            [-0.42, 1.25, 0.19],
+            [-0.06, 0.22, 0.62],
+        ];
+        let cm_d65 = [
+            [0.82, -0.24, -0.07],
+            [-0.38, 1.18, 0.22],
+            [-0.08, 0.16, 0.78],
+        ];
+        let fm_a = [
+            [0.7163, 0.1301, 0.1179],
+            [0.1926, 0.9543, -0.1469],
+            [-0.0278, -0.3830, 1.2359],
+        ];
+        let fm_d65 = [
+            [0.7239, 0.1838, 0.0566],
+            [0.2467, 1.0246, -0.2713],
+            [-0.0112, -0.1754, 1.0117],
+        ];
+        let cc = [
+            [0.95, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [0.0, 0.0, 0.98],
+        ];
+        let profile_with_fm = DngColorProfile {
+            cm1: cm_a,
+            cm2: Some(cm_d65),
+            cc1: cc,
+            cc2: cc,
+            analog_balance: [1.0, 1.0, 1.0],
+            fm1: Some(fm_a),
+            fm2: Some(fm_d65),
+            ill1_kelvin: Some(2856.0),
+            ill2_kelvin: Some(6504.0),
+        };
+        let profile_cm_only = DngColorProfile {
+            fm1: None,
+            fm2: None,
+            ..profile_with_fm.clone()
+        };
+
+        let neutral_d65 = mul_mat3(&cm_d65, [0.95047, 1.0, 1.08883]);
+        let m_fm = solve_dng_spec_wb_cam_to_rec2020(&profile_with_fm, neutral_d65).unwrap();
+        let m_cm = solve_dng_spec_wb_cam_to_rec2020(&profile_cm_only, neutral_d65).unwrap();
+
+        let w_fm = mul_mat3(&m_fm, [1.0, 1.0, 1.0]);
+        let w_cm = mul_mat3(&m_cm, [1.0, 1.0, 1.0]);
+        for c in 0..3 {
+            assert!((w_fm[c] - 1.0).abs() < 1e-4, "FM neutral drift: {:?}", w_fm);
+            assert!((w_cm[c] - 1.0).abs() < 1e-4, "CM Bradford neutral drift: {:?}", w_cm);
+        }
+    }
+
+    #[test]
+    fn round42_jpeg_exif_orientation_rotates_pixels_and_swaps_dims() {
+        // Build a tiny 4x2 landscape RGB JPEG with an injected APP1 Exif Orientation=8 (270 deg CCW, front camera portrait)
+        let mut img = image::RgbImage::new(4, 2);
+        img.put_pixel(0, 0, image::Rgb([255, 0, 0]));
+        img.put_pixel(3, 1, image::Rgb([0, 0, 255]));
+        let mut jpeg_raw = Vec::new();
+        {
+            let mut cur = std::io::Cursor::new(&mut jpeg_raw);
+            image::DynamicImage::ImageRgb8(img)
+                .write_to(&mut cur, ImageFormat::Jpeg)
+                .expect("encode jpeg");
+        }
+        // Build minimal APP1 Exif header (little-endian TIFF, 1 IFD0 entry: tag 0x0112 = 8)
+        let mut tiff = Vec::new();
+        tiff.extend_from_slice(b"II");
+        tiff.extend_from_slice(&42u16.to_le_bytes());
+        tiff.extend_from_slice(&8u32.to_le_bytes()); // IFD0 offset
+        tiff.extend_from_slice(&1u16.to_le_bytes()); // 1 entry
+        tiff.extend_from_slice(&0x0112u16.to_le_bytes()); // Orientation
+        tiff.extend_from_slice(&3u16.to_le_bytes()); // SHORT
+        tiff.extend_from_slice(&1u32.to_le_bytes()); // count = 1
+        tiff.extend_from_slice(&8u16.to_le_bytes()); // value = 8 (ROTATE_270)
+        tiff.extend_from_slice(&0u16.to_le_bytes()); // pad
+        tiff.extend_from_slice(&0u32.to_le_bytes()); // next IFD
+
+        let mut app1 = Vec::new();
+        app1.extend_from_slice(&[0xFF, 0xE1]);
+        let seg_len = (2 + 6 + tiff.len()) as u16;
+        app1.extend_from_slice(&seg_len.to_be_bytes());
+        app1.extend_from_slice(b"Exif\0\0");
+        app1.extend_from_slice(&tiff);
+
+        let mut with_exif = Vec::new();
+        with_exif.extend_from_slice(&jpeg_raw[0..2]); // FF D8
+        with_exif.extend_from_slice(&app1);
+        with_exif.extend_from_slice(&jpeg_raw[2..]);
+
+        let tmp = std::env::temp_dir().join("pm_round42_exif_ori8_test.jpg");
+        std::fs::write(&tmp, &with_exif).expect("write tmp jpeg");
+
+        assert_eq!(read_standard_exif_orientation(&tmp), 8);
+        let meta = inspect_image_metadata(&tmp).expect("inspect meta");
+        assert_eq!((meta.width, meta.height), (2, 4), "Orientation 8 must swap 4x2 -> 2x4");
+        let dyn_img = decode_standard_to_dyn(&tmp).expect("decode dyn");
+        assert_eq!((dyn_img.width(), dyn_img.height()), (2, 4), "Decoded pixels must be rotated 270 deg");
+
+        let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn clip_wb_highlights_prevents_magenta_and_preserves_unclipped() {
+        let wb = [1.75_f32, 1.0, 1.88, 1.0];
+        // Saturated white highlight: raw [1.0, 1.0, 1.0] -> WB [1.75, 1.0, 1.88] => must converge to [1.0, 1.0, 1.0]
+        let sat = clip_wb_highlights_cam_rgb([1.75, 1.0, 1.88], wb);
+        assert!((sat[0] - 1.0).abs() < 1e-5);
+        assert!((sat[1] - 1.0).abs() < 1e-5);
+        assert!((sat[2] - 1.0).abs() < 1e-5);
+
+        // Unclipped vivid red/blue: raw [0.70, 0.50, 0.40] => untouched
+        let vivid = [0.70 * 1.75, 0.50, 0.40 * 1.88];
+        let out = clip_wb_highlights_cam_rgb(vivid, wb);
+        assert_eq!(out, vivid);
+    }
+
+    #[test]
+    fn round76_paired_hot_pixels_and_low_signal_spikes_suppressed_while_line_preserved() {
+        let w = 28usize;
+        let h = 28usize;
+        let black = 64.0_f32;
+        let white = 4095.0_f32;
+        // Dark ultrawide shadow background
+        let mut buf = vec![black + 35.0; w * h];
+        // Inject a 2-pixel paired same-CFA hot cluster at (8,8) and (8,10)
+        buf[8 * w + 8] = black + 480.0;
+        buf[8 * w + 10] = black + 460.0;
+        // Inject a subtle shadow hot pixel (~0.8% dyn range) that old 1.2% floor missed
+        buf[14 * w + 14] = black + 180.0;
+        // Inject a real horizontal bright line on row 20 (same-CFA even columns)
+        for x in (4..24).step_by(2) {
+            buf[20 * w + x] = black + 1200.0;
+        }
+        let fixed = suppress_bayer_hot_pixels(&mut buf, w, h, 0, 0, w, h, black, white);
+        assert!(fixed >= 3, "expected paired + subtle hot pixels suppressed, got {fixed}");
+        assert!(buf[8 * w + 8] < black + 80.0, "pair px 1 should be suppressed: {}", buf[8 * w + 8]);
+        assert!(buf[8 * w + 10] < black + 80.0, "pair px 2 should be suppressed: {}", buf[8 * w + 10]);
+        assert!(buf[14 * w + 14] < black + 80.0, "subtle shadow hotspot should be suppressed: {}", buf[14 * w + 14]);
+        // Interior of bright line must remain intact
+        assert!(buf[20 * w + 12] > black + 1100.0, "real line edge must be preserved: {}", buf[20 * w + 12]);
+    }
+
+    #[test]
+    fn round77_hdr_highlight_edge_demosaic_has_no_black_spots_or_color_fringe() {
+        let w = 48usize;
+        let h = 48usize;
+        let cfa = rawler::CFA::new("RGGB");
+        let black = [64.0_f32; 4];
+        let white = [65535.0_f32; 4];
+        let wb = [1.85_f32, 1.0, 1.75, 1.0];
+        let cam_to_rec2020 = [
+            [1.0_f32, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [0.0, 0.0, 1.0],
+        ];
+        // Neutral 100:1 HDR lamp box (center 16..32 at 0.90, background at 0.015)
+        let mut raw_f32 = vec![0.0_f32; w * h];
+        for y in 0..h {
+            for x in 0..w {
+                let c = cfa.color_at(y, x).min(2);
+                let in_lamp = (16..32).contains(&y) && (16..32).contains(&x);
+                let target_neutral = if in_lamp { 0.90_f32 } else { 0.015_f32 };
+                // Divide by wb[c] so after WB multiplication the scene is strictly neutral gray/white
+                let raw_norm = (target_neutral / wb[c]).clamp(0.0, 1.0);
+                raw_f32[y * w + x] = black[0] + raw_norm * (white[0] - black[0]);
+            }
+        }
+
+        // Check full-res Malvar-He-Cutler demosaic
+        let (fw, fh, full_rgb) = demosaic_bayer_malvar_he_cutler(
+            &raw_f32, w, h, 0, 0, w, h, &cfa, black, white, wb, &cam_to_rec2020,
+        );
+        assert_eq!((fw, fh), (w as u32, h as u32));
+        for y in 12..36 {
+            for x in 12..36 {
+                let p = full_rgb[y * w + x];
+                let min_c = p[0].min(p[1]).min(p[2]);
+                let max_c = p[0].max(p[1]).max(p[2]);
+                // Must NEVER dip below background 0.015 into pure black spots (0.0)
+                assert!(
+                    min_c >= 0.014,
+                    "full-res pixel ({x},{y}) dipped into black spot: {p:?}"
+                );
+                // Outside the immediate 1px boundary, pixels must remain neutral (no colored halo)
+                let dist_out_y = if y < 16 { 16 - y } else if y >= 32 { y - 31 } else { 0 };
+                let dist_out_x = if x < 16 { 16 - x } else if x >= 32 { x - 31 } else { 0 };
+                if dist_out_y.max(dist_out_x) >= 2 {
+                    assert!(
+                        (max_c - min_c) < 1e-4,
+                        "full-res outer rim ({x},{y}) must have zero color fringe: {p:?}"
+                    );
+                }
+            }
+        }
+
+        // Check 2x2 binned robust demosaic (Malvar + Mitchell anti-ringing)
+        let (bw, bh, bin_rgb) = demosaic_bayer_binned_robust(
+            &raw_f32, w, h, 0, 0, w, h, &cfa, black, white, wb, &cam_to_rec2020, 2,
+        );
+        assert_eq!((bw, bh), ((w / 2) as u32, (h / 2) as u32));
+        for y in 4..(bh as usize - 4) {
+            for x in 4..(bw as usize - 4) {
+                let p = bin_rgb[y * (bw as usize) + x];
+                let min_c = p[0].min(p[1]).min(p[2]);
+                assert!(
+                    min_c >= 0.014,
+                    "binned pixel ({x},{y}) dipped into black spot: {p:?}"
+                );
+            }
+        }
+    }
 }

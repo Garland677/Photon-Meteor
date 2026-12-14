@@ -28,6 +28,7 @@ impl Curve1D {
         Self {
             points: vec![
                 CurvePoint { x: -6.0, y: -6.0 },
+                CurvePoint { x: 0.0, y: 0.0 },
                 CurvePoint { x: 6.0, y: 6.0 },
             ],
         }
@@ -39,6 +40,7 @@ impl Curve1D {
         Self {
             points: vec![
                 CurvePoint { x: -6.0, y: h },
+                CurvePoint { x: 0.0, y: h },
                 CurvePoint { x: 6.0, y: h },
             ],
         }
@@ -49,6 +51,7 @@ impl Curve1D {
         Self {
             points: vec![
                 CurvePoint { x: -6.0, y: 0.0 },
+                CurvePoint { x: 0.0, y: 0.0 },
                 CurvePoint { x: 6.0, y: 0.0 },
             ],
         }
@@ -59,7 +62,19 @@ impl Curve1D {
         Self {
             points: vec![
                 CurvePoint { x: 380.0, y: 0.0 },
+                CurvePoint { x: 580.0, y: 0.0 },
                 CurvePoint { x: 780.0, y: 0.0 },
+            ],
+        }
+    }
+
+    /// Default flat y = 1.0 identity curve on normalized frequency axis [0.0, 1.0] (Texture Activation).
+    pub fn flat_texture_activation() -> Self {
+        Self {
+            points: vec![
+                CurvePoint { x: 0.0, y: 1.0 },
+                CurvePoint { x: 0.5, y: 1.0 },
+                CurvePoint { x: 1.0, y: 1.0 },
             ],
         }
     }
@@ -138,10 +153,56 @@ pub struct WavelengthSource {
     pub wavelength_nm: f32,
     pub tolerance_nm: f32,
     pub softness: f32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tolerance_left_nm: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tolerance_right_nm: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sensitivity_curve: Option<Curve1D>,
+}
+
+impl WavelengthSource {
+    #[inline]
+    pub fn effective_left_half_nm(&self) -> f32 {
+        self.tolerance_left_nm
+            .unwrap_or(self.tolerance_nm * 0.5)
+            .max(0.5)
+    }
+
+    #[inline]
+    pub fn effective_right_half_nm(&self) -> f32 {
+        self.tolerance_right_nm
+            .unwrap_or(self.tolerance_nm * 0.5)
+            .max(0.5)
+    }
+
+    /// Full physical spectral coverage `[lo, hi]` in nm including softness feathering,
+    /// clamped to visible `[380, 780] nm`. Normalized x in `[0, 1]` of `sensitivity_curve`
+    /// maps linearly across `[lo, hi]`.
+    #[inline]
+    pub fn effective_cover_bounds_nm(&self) -> (f32, f32) {
+        let s = self.softness.clamp(0.0, 1.0);
+        let lo = (self.wavelength_nm - self.effective_left_half_nm() * (1.0 + s)).clamp(380.0, 780.0);
+        let hi = (self.wavelength_nm + self.effective_right_half_nm() * (1.0 + s)).clamp(380.0, 780.0);
+        if hi <= lo + 1e-3 {
+            let c = self.wavelength_nm.clamp(380.0, 780.0);
+            ((c - 1.0).max(380.0), (c + 1.0).min(780.0))
+        } else {
+            (lo, hi)
+        }
+    }
 }
 
 pub const DEFAULT_V_DIR_STRENGTH: f32 = 0.12;
 pub const DEFAULT_V_DIR_TOLERANCE: f32 = 0.35;
+
+fn default_texture_activation_curve() -> Curve1D {
+    Curve1D::flat_texture_activation()
+}
+
+fn default_texture_activation_enabled() -> bool {
+    true
+}
 
 fn default_stray_light_permeability() -> f32 {
     1.0
@@ -159,30 +220,49 @@ fn default_v_dir_tolerance() -> f32 {
     DEFAULT_V_DIR_TOLERANCE
 }
 
-/// Computes the effective `(inhibition_adjacent, inhibition_cross)` weights for chromogenic
-/// layer `idx` within an ordered slice of visible chromogenic layers.
+/// Computes the effective per-layer inhibition weights for chromogenic layer `idx`
+/// within an ordered slice of visible chromogenic layers.
 ///
-/// When `v_dir_enabled` is false, returns the layer's manual `inhibition_adjacent` and
-/// `inhibition_cross` sliders verbatim. When `v_dir_enabled` is true, solves a closed-form
-/// 2-variable non-negative least squares (NNLS) problem aligning the combined adjacent + cross
-/// emitted light removal with the complement of layer `idx`'s output hue (`W` or `Curve B`),
-/// normalizes so `max(adj, cross) == 1.0` at `v_dir_strength == 1.0`, and applies a C1 raised-cosine
-/// angular tolerance gate controlled by `v_dir_tolerance`.
-pub fn resolve_chromogenic_inhibitions(layers: &[&ChromogenicLayer], idx: usize) -> (f32, f32) {
-    if idx >= layers.len() {
-        return (0.0, 0.0);
+/// The returned vector has length `layers.len()`, where entry `j` is the inhibition
+/// weight applied by releaser `idx` onto receiver `j` (`0.0` at `j == idx`, since self
+/// inhibition is controlled separately by `inhibition_self`).
+///
+/// When `v_dir_enabled` is false, returns the layer's manual `inhibition_adjacent`
+/// (for `|j - idx| == 1`) and `inhibition_cross` (for `|j - idx| >= 2`) sliders.
+/// When `v_dir_enabled` is true:
+/// 1. Derives each layer's pure output chromaticity `c` from its effective Curve B @ 0 EV
+///    (falling back to W[0] output color when Curve B is disabled).
+/// 2. Solves regularized per-layer NNLS aligning `sum_{j != idx} w_j * c_j` with
+///    `target = max(c_self)*1 - c_self` and normalizes to `w_nnls[j] in [0, 1]`.
+///    Solving per-layer prevents non-adjacent / 4th+ layers from polluting group sums.
+/// 3. Computes normalized angular mismatch `err = acos(cos_theta) / (PI/2) in [0, 1]`,
+///    gates pure matching by a C1 raised-cosine soft gate `G(err, tol)` (strict 0 at `tol = 0` when `err > 0`),
+///    and smoothly relaxes via `beta = tol^2` toward uniform full suppression of all other layers
+///    so `tol = 1` inhibits all other layers at full `v_dir_strength` regardless of hue.
+pub fn resolve_chromogenic_inhibition_weights(
+    layers: &[&ChromogenicLayer],
+    idx: usize,
+) -> Vec<f32> {
+    let n = layers.len();
+    if idx >= n {
+        return vec![0.0; n];
     }
     let cur = layers[idx];
     if !cur.v_dir_enabled {
-        return (
-            cur.inhibition_adjacent.clamp(0.0, 1.0),
-            cur.inhibition_cross.clamp(0.0, 1.0),
-        );
+        let adj = cur.inhibition_adjacent.clamp(0.0, 1.0);
+        let cross = cur.inhibition_cross.clamp(0.0, 1.0);
+        return (0..n)
+            .map(|j| match j.abs_diff(idx) {
+                0 => 0.0,
+                1 => adj,
+                _ => cross,
+            })
+            .collect();
     }
 
     let strength = cur.v_dir_strength.clamp(0.0, 1.0);
-    if strength <= 1e-6 || layers.len() < 2 {
-        return (0.0, 0.0);
+    if strength <= 1e-6 || n < 2 {
+        return vec![0.0; n];
     }
 
     let layer_output_vec = |layer: &ChromogenicLayer| -> [f32; 3] {
@@ -198,6 +278,13 @@ pub fn resolve_chromogenic_inhibitions(layers: &[&ChromogenicLayer], idx: usize)
 
     let dot3 = |a: [f32; 3], b: [f32; 3]| -> f32 { a[0] * b[0] + a[1] * b[1] + a[2] * b[2] };
 
+    let other_indices: Vec<usize> = (0..n).filter(|&j| j != idx).collect();
+    let other_vecs: Vec<[f32; 3]> = other_indices
+        .iter()
+        .map(|&j| layer_output_vec(layers[j]))
+        .collect();
+    let m_vars = other_indices.len();
+
     let c_self = layer_output_vec(cur);
     let c_max = c_self[0].max(c_self[1]).max(c_self[2]);
     let target = [
@@ -206,103 +293,138 @@ pub fn resolve_chromogenic_inhibitions(layers: &[&ChromogenicLayer], idx: usize)
         (c_max - c_self[2]).max(0.0),
     ];
     let tt = dot3(target, target);
-    if tt <= 1e-10 {
-        return (0.0, 0.0);
-    }
 
-    let mut a_adj = [0.0_f32; 3];
-    let mut a_cross = [0.0_f32; 3];
-    for (j, other) in layers.iter().enumerate() {
-        if j == idx {
-            continue;
+    let mut w_nnls = vec![0.0_f32; m_vars];
+    let mut err = 1.0_f32;
+
+    if tt > 1e-10 {
+        // Solve regularized NNLS: min_{w >= 0} || sum_k w_k c_k - target ||^2 + lambda ||w||^2
+        // Tiny Tikhonov regularization guarantees uniqueness and equal sharing among identical-hue layers.
+        let lambda = 1e-5_f32 * tt;
+        let mut h_mat = vec![0.0_f32; m_vars * m_vars];
+        let mut g_vec = vec![0.0_f32; m_vars];
+        for a in 0..m_vars {
+            g_vec[a] = dot3(other_vecs[a], target);
+            for b in 0..m_vars {
+                let mut val = dot3(other_vecs[a], other_vecs[b]);
+                if a == b {
+                    val += lambda;
+                }
+                h_mat[a * m_vars + b] = val;
+            }
         }
-        let cj = layer_output_vec(other);
-        if j.abs_diff(idx) == 1 {
-            a_adj[0] += cj[0];
-            a_adj[1] += cj[1];
-            a_adj[2] += cj[2];
-        } else {
-            a_cross[0] += cj[0];
-            a_cross[1] += cj[1];
-            a_cross[2] += cj[2];
+
+        let mut w = vec![0.0_f32; m_vars];
+        for _iter in 0..64 {
+            let mut max_delta = 0.0_f32;
+            for a in 0..m_vars {
+                let diag = h_mat[a * m_vars + a];
+                if diag <= 1e-12 {
+                    continue;
+                }
+                let mut off = 0.0_f32;
+                for b in 0..m_vars {
+                    if b != a {
+                        off += h_mat[a * m_vars + b] * w[b];
+                    }
+                }
+                let new_w = ((g_vec[a] - off) / diag).max(0.0);
+                let delta = (new_w - w[a]).abs();
+                if delta > max_delta {
+                    max_delta = delta;
+                }
+                w[a] = new_w;
+            }
+            if max_delta < 1e-6 {
+                break;
+            }
+        }
+
+        let max_w = w.iter().copied().fold(0.0_f32, f32::max);
+        if max_w > 1e-6 {
+            let mut s_star = [0.0_f32; 3];
+            for (k, &wk) in w.iter().enumerate() {
+                s_star[0] += wk * other_vecs[k][0];
+                s_star[1] += wk * other_vecs[k][1];
+                s_star[2] += wk * other_vecs[k][2];
+            }
+            let s_norm = dot3(s_star, s_star).sqrt();
+            let t_norm = tt.sqrt();
+            if s_norm > 1e-6 && t_norm > 1e-6 {
+                let cos_theta = (dot3(s_star, target) / (s_norm * t_norm)).clamp(0.0, 1.0);
+                err = (cos_theta.acos() / FRAC_PI_2).clamp(0.0, 1.0);
+                for k in 0..m_vars {
+                    w_nnls[k] = (w[k] / max_w).clamp(0.0, 1.0);
+                }
+            }
         }
     }
-
-    let aa = dot3(a_adj, a_adj);
-    let cc = dot3(a_cross, a_cross);
-    let ac = dot3(a_adj, a_cross);
-    let at = dot3(a_adj, target);
-    let ct = dot3(a_cross, target);
-
-    let mut candidates: [(f32, f32); 4] = [(0.0, 0.0); 4];
-    let mut n_cand = 1;
-    if aa > 1e-10 {
-        candidates[n_cand] = ((at / aa).max(0.0), 0.0);
-        n_cand += 1;
-    }
-    if cc > 1e-10 {
-        candidates[n_cand] = (0.0, (ct / cc).max(0.0));
-        n_cand += 1;
-    }
-    let det = aa * cc - ac * ac;
-    if det > 1e-10 {
-        let wa = (cc * at - ac * ct) / det;
-        let wc = (aa * ct - ac * at) / det;
-        if wa >= 0.0 && wc >= 0.0 {
-            candidates[n_cand] = (wa, wc);
-            n_cand += 1;
-        }
-    }
-
-    let mut best = (0.0_f32, 0.0_f32);
-    let mut best_err2 = f32::INFINITY;
-    for &(wa, wc) in &candidates[..n_cand] {
-        let rx = wa * a_adj[0] + wc * a_cross[0] - target[0];
-        let ry = wa * a_adj[1] + wc * a_cross[1] - target[1];
-        let rz = wa * a_adj[2] + wc * a_cross[2] - target[2];
-        let err2 = rx * rx + ry * ry + rz * rz;
-        if err2 < best_err2 {
-            best_err2 = err2;
-            best = (wa, wc);
-        }
-    }
-
-    let m = best.0.max(best.1);
-    if m <= 1e-6 {
-        return (0.0, 0.0);
-    }
-
-    let s_star = [
-        best.0 * a_adj[0] + best.1 * a_cross[0],
-        best.0 * a_adj[1] + best.1 * a_cross[1],
-        best.0 * a_adj[2] + best.1 * a_cross[2],
-    ];
-    let s_norm = dot3(s_star, s_star).sqrt();
-    let t_norm = tt.sqrt();
-    if s_norm <= 1e-6 || t_norm <= 1e-6 {
-        return (0.0, 0.0);
-    }
-
-    let cos_theta = (dot3(s_star, target) / (s_norm * t_norm)).clamp(0.0, 1.0);
-    let err = (cos_theta.acos() / FRAC_PI_2).clamp(0.0, 1.0);
 
     let tol = cur.v_dir_tolerance.clamp(0.0, 1.0);
-    let r_in = 0.45 * tol;
-    let r_out = (1.35 * tol).max(0.04);
-    let gate = if err <= r_in {
+    let gate = if err <= 1e-4 {
         1.0
-    } else if err >= r_out {
+    } else if tol <= 1e-5 {
         0.0
     } else {
-        let u = (err - r_in) / (r_out - r_in);
-        0.5 * (1.0 + (PI * u).cos())
+        let u = ((tol - 0.5 * err) / (0.75 * err).max(0.05)).clamp(0.0, 1.0);
+        0.5 - 0.5 * (PI * u).cos()
     };
 
-    let scale = strength * gate;
+    let beta = tol * tol;
+    let mut out = vec![0.0_f32; n];
+    for (k, &orig_j) in other_indices.iter().enumerate() {
+        let w_pure = gate * w_nnls[k];
+        out[orig_j] = (strength * (w_pure + (1.0 - w_pure) * beta)).clamp(0.0, 1.0);
+    }
+    out
+}
+
+/// Computes the effective `(inhibition_adjacent, inhibition_cross)` summary weights for
+/// chromogenic layer `idx` by averaging the per-layer weights from
+/// [`resolve_chromogenic_inhibition_weights`] within each distance group.
+pub fn resolve_chromogenic_inhibitions(layers: &[&ChromogenicLayer], idx: usize) -> (f32, f32) {
+    let weights = resolve_chromogenic_inhibition_weights(layers, idx);
+    let mut adj_sum = 0.0_f32;
+    let mut adj_cnt = 0_u32;
+    let mut cross_sum = 0.0_f32;
+    let mut cross_cnt = 0_u32;
+    for (j, &w) in weights.iter().enumerate() {
+        match j.abs_diff(idx) {
+            0 => {}
+            1 => {
+                adj_sum += w;
+                adj_cnt += 1;
+            }
+            _ => {
+                cross_sum += w;
+                cross_cnt += 1;
+            }
+        }
+    }
     (
-        (scale * (best.0 / m)).clamp(0.0, 1.0),
-        (scale * (best.1 / m)).clamp(0.0, 1.0),
+        if adj_cnt > 0 { adj_sum / adj_cnt as f32 } else { 0.0 },
+        if cross_cnt > 0 { cross_sum / cross_cnt as f32 } else { 0.0 },
     )
+}
+
+/// Computes the unit-strength (`strength = 1.0`) V-DIR complementary channel distribution
+/// weights for chromogenic layer `idx`, regardless of whether `v_dir_enabled` is currently
+/// toggled on. Used by Texture Activation (`y > 1`) so inter-layer inhibitor release always
+/// follows V-DIR complementary proportions toward `1.0` on top of existing DIR inhibition.
+pub fn resolve_chromogenic_vdir_unit_weights(
+    layers: &[&ChromogenicLayer],
+    idx: usize,
+) -> Vec<f32> {
+    let n = layers.len();
+    if idx >= n || n < 2 {
+        return vec![0.0; n];
+    }
+    let mut forced = layers[idx].clone();
+    forced.v_dir_enabled = true;
+    forced.v_dir_strength = 1.0;
+    let mut temp: Vec<&ChromogenicLayer> = layers.to_vec();
+    temp[idx] = &forced;
+    resolve_chromogenic_inhibition_weights(&temp, idx)
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -324,6 +446,10 @@ pub struct ChromogenicLayer {
     pub v_dir_tolerance: f32,
     pub inhibition_adjacent: f32,
     pub inhibition_cross: f32,
+    #[serde(default = "default_texture_activation_curve")]
+    pub texture_activation_curve: Curve1D,
+    #[serde(default = "default_texture_activation_enabled")]
+    pub texture_activation_enabled: bool,
     pub curve_a: Curve1D,
     pub curve_b: Curve1D,
     pub curve_a_enabled: bool,
@@ -377,6 +503,27 @@ impl ChromogenicLayer {
             Curve1D::flat_hue_exposure(self.primary_hue_norm())
         }
     }
+
+    /// Returns active Texture Activation curve (`x in [0, 1]`, `y in [0, 2]`),
+    /// falling back to flat `y = 1.0` identity when toggled off or empty.
+    pub fn effective_texture_activation_curve(&self) -> Curve1D {
+        if self.texture_activation_enabled && !self.texture_activation_curve.points.is_empty() {
+            self.texture_activation_curve.clone()
+        } else {
+            Curve1D::flat_texture_activation()
+        }
+    }
+
+    /// Returns true iff Texture Activation is enabled and deviates from flat `y = 1.0`.
+    pub fn has_active_texture_activation(&self) -> bool {
+        if !self.texture_activation_enabled || self.texture_activation_curve.points.is_empty() {
+            return false;
+        }
+        self.texture_activation_curve
+            .points
+            .iter()
+            .any(|p| (p.y - 1.0).abs() > 1e-4)
+    }
 }
 
 impl Default for ChromogenicLayer {
@@ -386,18 +533,20 @@ impl Default for ChromogenicLayer {
             sources: vec![WavelengthSource {
                 wavelength_nm: default_nm,
                 tolerance_nm: 72.0,
-                softness: 0.42,
+                softness: 0.42, tolerance_left_nm: None, tolerance_right_nm: None, sensitivity_curve: None
             }],
             stray_light_tolerance: 0.0,
             stray_light_permeability: 1.0,
             absorption: 0.45,
-            inhibition_tolerance: 0.35,
+            inhibition_tolerance: 0.5,
             inhibition_self: 0.0,
             v_dir_enabled: true,
             v_dir_strength: DEFAULT_V_DIR_STRENGTH,
             v_dir_tolerance: DEFAULT_V_DIR_TOLERANCE,
             inhibition_adjacent: 0.12,
             inhibition_cross: 0.12,
+            texture_activation_curve: Curve1D::flat_texture_activation(),
+            texture_activation_enabled: true,
             curve_a: Curve1D::linear_exposure_identity(),
             curve_b: Curve1D::flat_hue_exposure(wavelength_to_hue_norm(default_nm)),
             curve_a_enabled: false,
@@ -541,7 +690,7 @@ impl Default for PrintParams {
             crop_height: 1.0,
             quarter_turns: 0,
             rotation_deg: 0.0,
-            distortion_strength: 0.0,
+            distortion_strength: 1.0,
             output_color_space: OutputColorSpace::SRgb,
         }
     }
@@ -579,10 +728,10 @@ pub fn default_neutral_layers() -> Vec<LayerItem> {
                 sources: vec![WavelengthSource {
                     wavelength_nm: 442.0,
                     tolerance_nm: 104.0,
-                    softness: 0.32,
+                    softness: 0.32, tolerance_left_nm: None, tolerance_right_nm: None, sensitivity_curve: None
                 }],
                 absorption: 0.500,
-                inhibition_tolerance: 0.20,
+                inhibition_tolerance: 0.50,
                 inhibition_self: 0.0,
                 inhibition_adjacent: 0.12,
                 inhibition_cross: 0.12,
@@ -604,10 +753,10 @@ pub fn default_neutral_layers() -> Vec<LayerItem> {
                 sources: vec![WavelengthSource {
                     wavelength_nm: 536.0,
                     tolerance_nm: 86.0,
-                    softness: 0.34,
+                    softness: 0.34, tolerance_left_nm: None, tolerance_right_nm: None, sensitivity_curve: None
                 }],
                 absorption: 0.514,
-                inhibition_tolerance: 0.20,
+                inhibition_tolerance: 0.50,
                 inhibition_self: 0.0,
                 inhibition_adjacent: 0.12,
                 inhibition_cross: 0.12,
@@ -629,10 +778,10 @@ pub fn default_neutral_layers() -> Vec<LayerItem> {
                 sources: vec![WavelengthSource {
                     wavelength_nm: 620.0,
                     tolerance_nm: 158.0,
-                    softness: 0.36,
+                    softness: 0.36, tolerance_left_nm: None, tolerance_right_nm: None, sensitivity_curve: None
                 }],
                 absorption: 0.583,
-                inhibition_tolerance: 0.20,
+                inhibition_tolerance: 0.50,
                 inhibition_self: 0.0,
                 inhibition_adjacent: 0.12,
                 inhibition_cross: 0.12,
@@ -656,6 +805,14 @@ pub struct FilmPreset {
     pub name: String,
     pub created_at_ms: u64,
     pub layers: Vec<LayerItem>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preset_kind: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spectral_init_config: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_luma_curve: Option<Curve1D>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dynamic_range_stops: Option<f32>,
 }
 
 impl FilmPreset {
@@ -667,6 +824,10 @@ impl FilmPreset {
             name: name.into(),
             created_at_ms,
             layers,
+            preset_kind: None,
+            spectral_init_config: None,
+            input_luma_curve: None,
+            dynamic_range_stops: None,
         }
     }
 
@@ -703,14 +864,24 @@ pub struct CopySections {
 }
 
 pub fn apply_copied_sections(src: &EditDocument, dst: &mut EditDocument, sections: CopySections) {
+    let prev_luma_curve = dst.input.luma_curve.clone();
+    let prev_dynamic_range = dst.print.dynamic_range_stops;
     if sections.input {
         dst.input = src.input.clone();
-    }
-    if sections.layers {
-        dst.layers = src.layers.clone();
+        if !sections.layers {
+            dst.input.luma_curve = prev_luma_curve;
+        }
     }
     if sections.print {
         dst.print = src.print.clone();
+        if !sections.layers {
+            dst.print.dynamic_range_stops = prev_dynamic_range;
+        }
+    }
+    if sections.layers {
+        dst.layers = src.layers.clone();
+        dst.input.luma_curve = src.input.luma_curve.clone();
+        dst.print.dynamic_range_stops = src.print.dynamic_range_stops;
     }
 }
 
@@ -779,12 +950,16 @@ mod tests {
         assert!((o_cross - 1.0).abs() < 1e-3, "cross (Blue) should be 1.0, got {o_cross}");
         assert!(o_adj > 0.30 && o_adj < 0.85, "adj (Green) should be partial ~0.55-0.65, got {o_adj}");
 
-        // Yellow Curve B on layer 2 suppresses Blue (cross=1.0) and spares Green (adj~0)
+        // Yellow Curve B on layer 2 suppresses Blue (cross=1.0) and spares Green at tol=0; at tol=0.35 gives tol^2 = 0.1225
         orange_red.curve_b = Curve1D::flat_hue_exposure(0.60); // Yellow
-        let yel_stack = [chromo_refs[0], chromo_refs[1], &orange_red];
-        let (y_adj, y_cross) = resolve_chromogenic_inhibitions(&yel_stack, 2);
+        orange_red.v_dir_tolerance = 0.0;
+        let (y_adj0, y_cross0) = resolve_chromogenic_inhibitions(&[chromo_refs[0], chromo_refs[1], &orange_red], 2);
+        assert!((y_cross0 - 1.0).abs() < 1e-3);
+        assert!(y_adj0 < 1e-3, "Yellow at tol=0 should spare adjacent Green, got {y_adj0}");
+        orange_red.v_dir_tolerance = 0.35;
+        let (y_adj, y_cross) = resolve_chromogenic_inhibitions(&[chromo_refs[0], chromo_refs[1], &orange_red], 2);
         assert!((y_cross - 1.0).abs() < 1e-3);
-        assert!(y_adj < 1e-3, "Yellow should spare adjacent Green, got {y_adj}");
+        assert!((y_adj - 0.1225).abs() < 1e-3, "Yellow at tol=0.35 should relax to tol^2=0.1225, got {y_adj}");
 
         // Soft tolerance smoothness across 2-layer partial mismatch (Red + Green only -> 45 deg = 0.50 err)
         let mut red_only_g = chromo_refs[2].clone();
@@ -793,13 +968,106 @@ mod tests {
         for step in 0..=20 {
             red_only_g.v_dir_tolerance = step as f32 * 0.05;
             let two_stack = [chromo_refs[1], &red_only_g];
-            let (adj_s, _) = resolve_chromogenic_inhibitions(&two_stack, 1);
+            let (adj_s, cross_s) = resolve_chromogenic_inhibitions(&two_stack, 1);
+            assert_eq!(cross_s, 0.0, "2-layer stack should have zero cross weight");
             assert!(adj_s >= prev - 1e-5, "non-monotonic gate at step {step}: {adj_s} < {prev}");
             if prev >= 0.0 {
                 assert!((adj_s - prev).abs() < 0.35, "hard cutoff jump at step {step}: {prev} -> {adj_s}");
             }
+            if step == 0 {
+                assert!(adj_s.abs() < 1e-5, "tol=0 should strictly forbid off-color 2-layer inhibition, got {adj_s}");
+            }
+            if step == 20 {
+                assert!((adj_s - 1.0).abs() < 1e-4, "tol=1 should fully inhibit existing layer, got {adj_s}");
+            }
             prev = adj_s;
         }
-        assert!(prev > 0.85, "high tolerance should allow partial adjacent suppression, got {prev}");
+        assert!(prev > 0.99, "high tolerance should allow full adjacent suppression, got {prev}");
+
+        // Round 16 V-DIR: 2-layer same-hue stack (Red + Red -> err = 1.0): tol=0->0, tol=0.5->0.25, tol=1->1.0
+        let mut red_same = red_only_g.clone();
+        red_same.v_dir_tolerance = 0.0;
+        let same0 = resolve_chromogenic_inhibitions(&[&red_only_g, &red_same], 1);
+        assert!(same0.0.abs() < 1e-5 && same0.1 == 0.0);
+        red_same.v_dir_tolerance = 0.5;
+        let same5 = resolve_chromogenic_inhibitions(&[&red_only_g, &red_same], 1);
+        assert!((same5.0 - 0.25).abs() < 1e-3, "expected ~0.25 at tol=0.5, got {}", same5.0);
+        red_same.v_dir_tolerance = 1.0;
+        let same1 = resolve_chromogenic_inhibitions(&[&red_only_g], 0);
+        assert_eq!(same1, (0.0, 0.0));
+        let same_full = resolve_chromogenic_inhibitions(&[&red_only_g, &red_same], 1);
+        assert!((same_full.0 - 1.0).abs() < 1e-4);
+
+        // Round 16 V-DIR: 3-layer Blue + Green + Orange at tol=1.0 converges uniformly to (1.0, 1.0)
+        orange_red.curve_b = Curve1D::flat_hue_exposure(0.72);
+        orange_red.v_dir_tolerance = 1.0;
+        let full_tol_stack = [chromo_refs[0], chromo_refs[1], &orange_red];
+        let (f_adj, f_cross) = resolve_chromogenic_inhibitions(&full_tol_stack, 2);
+        assert!((f_adj - 1.0).abs() < 1e-4 && (f_cross - 1.0).abs() < 1e-4);
+
+        // 4-layer stack: Blue (0) - Green (1) - Red (2) - Blue (3)
+        // Per-layer V-DIR for Blue (0) must suppress Green (1) and Red (2) at 1.0 while sparing Blue (3) at tol=0!
+        let mut blue_main = chromo_refs[0].clone();
+        blue_main.v_dir_strength = 1.0;
+        blue_main.v_dir_tolerance = 0.0;
+        let mut blue_4th = chromo_refs[0].clone();
+        blue_4th.v_dir_strength = 1.0;
+        blue_4th.v_dir_tolerance = 0.0;
+        let four_stack = [&blue_main, chromo_refs[1], chromo_refs[2], &blue_4th];
+        let w_b0 = resolve_chromogenic_inhibition_weights(&four_stack, 0);
+        assert!(w_b0[0].abs() < 1e-6);
+        assert!((w_b0[1] - 1.0).abs() < 1e-3, "Green should be 1.0, got {}", w_b0[1]);
+        assert!((w_b0[2] - 1.0).abs() < 1e-3, "Red should be 1.0, got {}", w_b0[2]);
+        assert!(w_b0[3] < 1e-3, "4th same-hue Blue layer must be spared, got {}", w_b0[3]);
+
+        // 4-layer stack with Yellow 4th layer: Blue (0) - Green (1) - Red (2) - Yellow (3)
+        // Red (2) has adjacent layers Green (1) and Yellow (3): Green must be suppressed at 1.0 while Yellow is spared!
+        let mut red_main = chromo_refs[2].clone();
+        red_main.v_dir_strength = 1.0;
+        red_main.v_dir_tolerance = 0.0;
+        let mut yellow_4th = chromo_refs[2].clone();
+        yellow_4th.curve_b_enabled = true;
+        yellow_4th.curve_b = Curve1D::flat_hue_exposure(0.60); // Yellow
+        let four_stack_y = [chromo_refs[0], chromo_refs[1], &red_main, &yellow_4th];
+        let w_r2 = resolve_chromogenic_inhibition_weights(&four_stack_y, 2);
+        assert!((w_r2[0] - 1.0).abs() < 1e-3, "Blue should be 1.0, got {}", w_r2[0]);
+        assert!((w_r2[1] - 1.0).abs() < 1e-3, "Green should be 1.0, got {}", w_r2[1]);
+        assert!(w_r2[2].abs() < 1e-6);
+        assert!(w_r2[3] < 1e-3, "4th Yellow layer containing Red must be spared, got {}", w_r2[3]);
+    }
+
+    #[test]
+    fn round34_dynamic_range_belongs_to_imaging_copy_and_film_preset() {
+        let mut src = EditDocument::default();
+        src.print.exposure_ev = 1.5;
+        src.print.dynamic_range_stops = 16.5;
+
+        // Copying Projection alone preserves destination dynamic_range_stops
+        let mut dst_proj = EditDocument::default();
+        dst_proj.print.dynamic_range_stops = 8.0;
+        apply_copied_sections(&src, &mut dst_proj, CopySections { input: false, layers: false, print: true });
+        assert!((dst_proj.print.exposure_ev - 1.5).abs() < 1e-5);
+        assert!((dst_proj.print.dynamic_range_stops - 8.0).abs() < 1e-5);
+
+        // Copying Imaging (layers) copies dynamic_range_stops without altering destination print.exposure_ev
+        let mut dst_img = EditDocument::default();
+        dst_img.print.exposure_ev = -0.75;
+        dst_img.print.dynamic_range_stops = 8.0;
+        apply_copied_sections(&src, &mut dst_img, CopySections { input: false, layers: true, print: false });
+        assert!((dst_img.print.exposure_ev - (-0.75)).abs() < 1e-5);
+        assert!((dst_img.print.dynamic_range_stops - 16.5).abs() < 1e-5);
+
+        // FilmPreset round-trip with dynamic_range_stops + backward compat when omitted
+        let mut preset = FilmPreset::new("r34_p", "R34 Preset", 12345, EditDocument::default().layers);
+        preset.dynamic_range_stops = Some(14.2);
+        let json = preset.to_pm_json().expect("serialize");
+        let parsed = FilmPreset::from_pm_json(&json).expect("deserialize");
+        assert!((parsed.dynamic_range_stops.unwrap() - 14.2).abs() < 1e-4);
+
+        let mut val: serde_json::Value = serde_json::from_str(&json).expect("json value");
+        val.as_object_mut().unwrap().remove("dynamic_range_stops");
+        let legacy_json = serde_json::to_string(&val).expect("legacy json");
+        let legacy_parsed = FilmPreset::from_pm_json(&legacy_json).expect("legacy deserialize");
+        assert!(legacy_parsed.dynamic_range_stops.is_none());
     }
 }

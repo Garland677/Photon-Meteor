@@ -29,6 +29,79 @@ impl LensDistortionModel {
         let raw_scale = s0 * (1.0 - t) + s1 * t;
         1.0 + strength.clamp(0.0, 1.5) * (raw_scale - 1.0)
     }
+
+    /// Evaluates the raw (un-inscribed) warped source UV for an input UV in `[0, 1]^2`.
+    pub fn eval_warped_uv_raw(
+        &self,
+        uv: [f32; 2],
+        aspect_w: f32,
+        aspect_h: f32,
+        strength: f32,
+    ) -> [f32; 2] {
+        let aw = aspect_w.max(1.0);
+        let ah = aspect_h.max(1.0);
+        let max_dx = self.center[0].max(1.0 - self.center[0]) * aw;
+        let max_dy = self.center[1].max(1.0 - self.center[1]) * ah;
+        let max_r = (max_dx * max_dx + max_dy * max_dy).sqrt().max(1.0);
+
+        let delta_u = uv[0] - self.center[0];
+        let delta_v = uv[1] - self.center[1];
+        let px = delta_u * aw;
+        let py = delta_v * ah;
+        let r_norm = ((px * px + py * py).sqrt() / max_r).clamp(0.0, 1.0);
+        let scale = self.eval_radial_scale(r_norm, strength);
+
+        let r2 = r_norm * r_norm;
+        let kt0 = self.tangential[0];
+        let kt1 = self.tangential[1];
+        let dt_x = 2.0 * kt0 * delta_u * delta_v + kt1 * (r2 + 2.0 * delta_u * delta_u);
+        let dt_y = kt0 * (r2 + 2.0 * delta_v * delta_v) + 2.0 * kt1 * delta_u * delta_v;
+
+        [
+            self.center[0] + delta_u * scale + dt_x * strength,
+            self.center[1] + delta_v * scale + dt_y * strength,
+        ]
+    }
+
+    /// Computes the largest uniform inward zoom factor `<= 1.0` around `self.center`
+    /// so that 100% of perimeter & corner pixels of `[0, 1]^2` warp strictly inside
+    /// `[0, 1]^2`, preventing clamp-to-edge stretched color bands at frame borders.
+    pub fn compute_inscribe_zoom(&self, aspect_w: f32, aspect_h: f32, strength: f32) -> f32 {
+        if strength.abs() <= 1e-6 || self.radial_scale_lut.len() < 2 {
+            return 1.0;
+        }
+        const STEPS: usize = 48;
+        let all_inside = |zoom: f32| -> bool {
+            let check = |u: f32, v: f32| -> bool {
+                let eff_u = self.center[0] + (u - self.center[0]) * zoom;
+                let eff_v = self.center[1] + (v - self.center[1]) * zoom;
+                let w = self.eval_warped_uv_raw([eff_u, eff_v], aspect_w, aspect_h, strength);
+                w[0] >= 0.0 && w[0] <= 1.0 && w[1] >= 0.0 && w[1] <= 1.0
+            };
+            for i in 0..=STEPS {
+                let t = i as f32 / STEPS as f32;
+                if !check(t, 0.0) || !check(t, 1.0) || !check(0.0, t) || !check(1.0, t) {
+                    return false;
+                }
+            }
+            true
+        };
+        if all_inside(1.0) {
+            return 1.0;
+        }
+        let mut lo = 0.5_f32;
+        let mut hi = 1.0_f32;
+        for _ in 0..18 {
+            let mid = 0.5 * (lo + hi);
+            if all_inside(mid) {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        // Tiny inward guard against f32 shader rounding at exact 0.0 / 1.0 edges
+        (lo - 2e-4).clamp(0.5, 1.0)
+    }
 }
 
 fn read_file_range(file: &mut File, off: u64, len: usize) -> Option<Vec<u8>> {
@@ -782,8 +855,9 @@ fn build_sony_distortion_model(raw_params: &[i16]) -> Option<LensDistortionModel
     })
 }
 
-/// Parses Adobe DNG OpcodeList3 (always big-endian) for WarpRectilinear (ID=4),
-/// WarpFisheye (ID=5), and WarpRectilinear2 (ID=14).
+/// Parses Adobe DNG OpcodeList3 (always big-endian) for standard WarpRectilinear (ID=1),
+/// WarpFisheye (ID=2), and WarpRectilinear2 (ID=14), with read-only backward compatibility
+/// for legacy Photon Meteor DNGs written with ID=4 (param_size >= 68, distinct from 8-byte FixBadPixelsConstant).
 pub fn parse_dng_opcode3_distortion(bytes: &[u8]) -> Option<LensDistortionModel> {
     if bytes.len() < 4 {
         return None;
@@ -810,8 +884,9 @@ pub fn parse_dng_opcode3_distortion(bytes: &[u8]) -> Option<LensDistortionModel>
             Some(f64::from_be_bytes(p.get(off..off + 8)?.try_into().ok()?))
         };
 
-        // Opcode 4: WarpRectilinear (6*f64 per plane + cx, cy)
-        if opcode_id == 4 && p.len() >= 4 + 6 * 8 + 16 {
+        // Opcode 1: standard DNG 1.3 WarpRectilinear (6*f64 per plane + cx, cy).
+        // Also accept legacy ID=4 only when payload >= 68 bytes (real FixBadPixelsConstant is 8 bytes).
+        if (opcode_id == 1 || opcode_id == 4) && p.len() >= 4 + 6 * 8 + 16 {
             let planes = u32::from_be_bytes(p[0..4].try_into().ok()?) as usize;
             if planes >= 1 && p.len() >= 4 + planes * 48 + 16 {
                 let base = if planes >= 2 { 4 + 48 } else { 4 };
@@ -843,8 +918,9 @@ pub fn parse_dng_opcode3_distortion(bytes: &[u8]) -> Option<LensDistortionModel>
             }
         }
 
-        // Opcode 5: WarpFisheye (4*f64 kr0..kr3 per plane + cx, cy)
-        if opcode_id == 5 && p.len() >= 4 + 4 * 8 + 16 {
+        // Opcode 2: standard DNG 1.3 WarpFisheye (4*f64 kr0..kr3 per plane + cx, cy).
+        // Also accept legacy ID=5 only when payload >= 52 bytes with valid plane count.
+        if (opcode_id == 2 || opcode_id == 5) && p.len() >= 4 + 4 * 8 + 16 {
             let planes = u32::from_be_bytes(p[0..4].try_into().ok()?) as usize;
             if planes >= 1 && p.len() >= 4 + planes * 32 + 16 {
                 let base = if planes >= 2 { 4 + 32 } else { 4 };
@@ -910,4 +986,113 @@ pub fn parse_dng_opcode3_distortion(bytes: &[u8]) -> Option<LensDistortionModel>
         }
     }
     None
+}
+
+#[cfg(test)]
+mod android_opcode3_tests {
+    use super::*;
+
+    #[test]
+    fn round41_android_lens_distortion_opcode3_parses_cleanly() {
+        // Simulates the exact 88-byte big-endian DNG 1.3 OpcodeList3 (WarpRectilinear ID=4)
+        // generated by PhotonCameraController.buildDngWarpRectilinearOpcodeList3.
+        let mut bytes = Vec::with_capacity(88);
+        bytes.extend_from_slice(&1u32.to_be_bytes()); // numOpcodes
+        bytes.extend_from_slice(&4u32.to_be_bytes()); // WarpRectilinear
+        bytes.extend_from_slice(&0x01030000u32.to_be_bytes()); // DNG 1.3.0.0
+        bytes.extend_from_slice(&0u32.to_be_bytes()); // flags
+        bytes.extend_from_slice(&68u32.to_be_bytes()); // paramSize
+        bytes.extend_from_slice(&1u32.to_be_bytes()); // planes = 1
+        let kr0: f64 = 1.0;
+        let kr1: f64 = -0.08;
+        let kr2: f64 = 0.02;
+        let kr3: f64 = 0.0;
+        let kt0: f64 = 0.001;
+        let kt1: f64 = -0.0005;
+        let cx: f64 = 0.502;
+        let cy: f64 = 0.498;
+        for v in [kr0, kr1, kr2, kr3, kt0, kt1, cx, cy] {
+            bytes.extend_from_slice(&v.to_be_bytes());
+        }
+        assert_eq!(bytes.len(), 88);
+
+        let model = parse_dng_opcode3_distortion(&bytes).expect("must parse Android WarpRectilinear");
+        assert_eq!(model.source, "DNG WarpRectilinear");
+        assert!((model.center[0] - 0.502).abs() < 1e-4);
+        assert!((model.center[1] - 0.498).abs() < 1e-4);
+        assert!((model.radial_scale_lut[0] - 1.0).abs() < 1e-5);
+        // At r = 1.0: 1.0 - 0.08 + 0.02 = 0.94
+        assert!((model.radial_scale_lut[DISTORTION_LUT_LEN - 1] - 0.94).abs() < 1e-4);
+        assert!((model.tangential[0] - 0.001).abs() < 1e-5);
+        assert!((model.tangential[1] - (-0.0005)).abs() < 1e-5);
+    }
+
+    #[test]
+    fn round45_merged_opcode3_with_leading_gainmap_and_warp_rectilinear_parses() {
+        // Simulates Android DngCreator writing a leading GainMap (ID=9) in OpcodeList3,
+        // then PhotonCameraController.mergeOpcodeList3 incrementing numOpcodes to 2 and
+        // appending our 84-byte WarpRectilinear (ID=4) opcode.
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&2u32.to_be_bytes()); // numOpcodes = 2
+        // Opcode #1: dummy GainMap (ID=9, paramSize=12)
+        bytes.extend_from_slice(&9u32.to_be_bytes());
+        bytes.extend_from_slice(&0x01030000u32.to_be_bytes());
+        bytes.extend_from_slice(&0u32.to_be_bytes());
+        bytes.extend_from_slice(&12u32.to_be_bytes());
+        bytes.extend_from_slice(&[0u8; 12]);
+        // Opcode #2: appended WarpRectilinear (ID=4, paramSize=68)
+        bytes.extend_from_slice(&4u32.to_be_bytes());
+        bytes.extend_from_slice(&0x01030000u32.to_be_bytes());
+        bytes.extend_from_slice(&0u32.to_be_bytes());
+        bytes.extend_from_slice(&68u32.to_be_bytes());
+        bytes.extend_from_slice(&1u32.to_be_bytes()); // planes = 1
+        for v in [1.0f64, -0.06, 0.01, 0.0, 0.0002, -0.0003, 0.5, 0.5] {
+            bytes.extend_from_slice(&v.to_be_bytes());
+        }
+
+        let model = parse_dng_opcode3_distortion(&bytes)
+            .expect("must skip leading GainMap and parse appended WarpRectilinear");
+        assert_eq!(model.source, "DNG WarpRectilinear");
+        assert!((model.radial_scale_lut[DISTORTION_LUT_LEN - 1] - 0.95).abs() < 1e-4);
+    }
+
+    #[test]
+    fn round49_standard_dng_warp_rectilinear_id1_and_ignore_fix_bad_pixels_id4() {
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&2u32.to_be_bytes()); // numOpcodes = 2
+        // Opcode #1: real FixBadPixelsConstant (ID=4, paramSize=8) -> must be skipped safely
+        bytes.extend_from_slice(&4u32.to_be_bytes());
+        bytes.extend_from_slice(&0x01030000u32.to_be_bytes());
+        bytes.extend_from_slice(&0u32.to_be_bytes());
+        bytes.extend_from_slice(&8u32.to_be_bytes());
+        bytes.extend_from_slice(&0u32.to_be_bytes());
+        bytes.extend_from_slice(&0u32.to_be_bytes());
+        // Opcode #2: standard WarpRectilinear (ID=1, flags=1 Optional, paramSize=68)
+        bytes.extend_from_slice(&1u32.to_be_bytes());
+        bytes.extend_from_slice(&0x01030000u32.to_be_bytes());
+        bytes.extend_from_slice(&1u32.to_be_bytes()); // flags = Optional
+        bytes.extend_from_slice(&68u32.to_be_bytes());
+        bytes.extend_from_slice(&1u32.to_be_bytes()); // planes = 1
+        for v in [1.0_f64, 0.06, 0.01, 0.0, 0.0, 0.0, 0.5, 0.5] {
+            bytes.extend_from_slice(&v.to_be_bytes());
+        }
+        let model = parse_dng_opcode3_distortion(&bytes)
+            .expect("must skip 8-byte FixBadPixelsConstant and parse standard ID=1 WarpRectilinear");
+        assert_eq!(model.source, "DNG WarpRectilinear");
+        let zoom = model.compute_inscribe_zoom(4000.0, 3000.0, 1.0);
+        assert!(zoom < 0.99 && zoom > 0.85, "expected outward distortion to inscribe-zoom, got {zoom}");
+        // Verify 100% of perimeter UVs map strictly inside [0, 1]^2 after inscribe zoom
+        for i in 0..=64 {
+            let t = i as f32 / 64.0;
+            for (u, v) in [(t, 0.0), (t, 1.0), (0.0, t), (1.0, t)] {
+                let eu = model.center[0] + (u - model.center[0]) * zoom;
+                let ev = model.center[1] + (v - model.center[1]) * zoom;
+                let w = model.eval_warped_uv_raw([eu, ev], 4000.0, 3000.0, 1.0);
+                assert!(
+                    w[0] >= 0.0 && w[0] <= 1.0 && w[1] >= 0.0 && w[1] <= 1.0,
+                    "border ({u},{v}) escaped bounds: {w:?}"
+                );
+            }
+        }
+    }
 }

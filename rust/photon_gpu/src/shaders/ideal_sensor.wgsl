@@ -11,7 +11,7 @@ struct SensorUniforms {
     dist_info: vec4<f32>,
     // x: sub_x0, y: sub_y0, z: sub_w, w: sub_h (source UV sub-rect, [0,0,1,1] for full frame)
     roi_xform: vec4<f32>,
-    // x: full_sw (0 => use sw), y: full_sh (0 => use sh), z/w: reserved
+    // x: full_sw (0 => use sw), y: full_sh (0 => use sh), z: dist_inscribe_zoom (<=0 => 1.0), w: reserved
     full_dims: vec4<f32>,
 };
 
@@ -40,6 +40,42 @@ fn sample_emitted_bilinear(uv: vec2<f32>, sw: u32, sh: u32) -> vec3<f32> {
     return mix(mix(p00, p10, tx), mix(p01, p11, tx), ty);
 }
 
+fn catmull_rom_w(t: f32) -> vec4<f32> {
+    let t2 = t * t;
+    let t3 = t2 * t;
+    return vec4<f32>(
+        -0.5 * t + t2 - 0.5 * t3,
+        1.0 - 2.5 * t2 + 1.5 * t3,
+        0.5 * t + 2.0 * t2 - 1.5 * t3,
+        -0.5 * t2 + 0.5 * t3,
+    );
+}
+
+fn sample_emitted_catmull_rom(uv: vec2<f32>, sw: u32, sh: u32) -> vec3<f32> {
+    let clamped = clamp(uv, vec2<f32>(0.0), vec2<f32>(1.0));
+    let fx = clamped.x * f32(sw - 1u);
+    let fy = clamped.y * f32(sh - 1u);
+    let ix = i32(floor(fx));
+    let iy = i32(floor(fy));
+    let wx = catmull_rom_w(fx - f32(ix));
+    let wy = catmull_rom_w(fy - f32(iy));
+    let max_x = i32(sw) - 1;
+    let max_y = i32(sh) - 1;
+
+    var acc = vec3<f32>(0.0);
+    for (var j = -1; j <= 2; j = j + 1) {
+        let yy = u32(clamp(iy + j, 0, max_y));
+        let wj = wy[j + 1];
+        var row_acc = vec3<f32>(0.0);
+        for (var i = -1; i <= 2; i = i + 1) {
+            let xx = u32(clamp(ix + i, 0, max_x));
+            row_acc = row_acc + emitted_rec2020[yy * sw + xx].rgb * wx[i + 1];
+        }
+        acc = acc + row_acc * wj;
+    }
+    return max(acc, vec3<f32>(0.0));
+}
+
 fn eval_distortion_uv(uv: vec2<f32>, sw: u32, sh: u32) -> vec2<f32> {
     let strength = u.geom_cs.x;
     if (abs(strength) <= 1e-6) {
@@ -52,7 +88,9 @@ fn eval_distortion_uv(uv: vec2<f32>, sw: u32, sh: u32) -> vec2<f32> {
     let max_dy = max(center.y, 1.0 - center.y) * aspect_h;
     let max_r = max(sqrt(max_dx * max_dx + max_dy * max_dy), 1.0);
 
-    let delta_uv = uv - center;
+    let zoom_in = select(1.0, clamp(u.full_dims.z, 0.5, 1.0), u.full_dims.z > 1e-4);
+    let eff_uv = center + (uv - center) * zoom_in;
+    let delta_uv = eff_uv - center;
     let delta_px = vec2<f32>(delta_uv.x * aspect_w, delta_uv.y * aspect_h);
     let r_norm = clamp(length(delta_px) / max_r, 0.0, 1.0);
 
@@ -84,14 +122,23 @@ fn neutral_drt_channel(x_in: f32, dr_stops: f32) -> f32 {
     if (x <= 1e-7) {
         return 0.0;
     }
+    let dr = clamp(dr_stops, 3.0, 32.0);
     let mid = 0.184;
     let head = 1.0 - mid; // 0.816
-    let gamma = clamp(1.04 - (dr_stops - 11.0) * 0.025, 0.88, 1.25);
+    // Smooth, monotonic latitude response across 3..32 EV anchored at default 11.0 EV
+    var gamma: f32;
+    if (dr <= 11.0) {
+        gamma = 1.04 + (11.0 - dr) * 0.095; // 1.04 at 11 EV -> 1.80 at 3 EV
+    } else {
+        gamma = clamp(1.04 - (dr - 11.0) * 0.029, 0.42, 1.04); // 1.04 at 11 EV -> 0.43 at 32 EV
+    }
     if (x <= mid) {
         return mid * pow(x / mid, gamma);
     }
-    let p = clamp(3.4 - (dr_stops - 11.0) * 0.34, 1.35, 6.0);
-    let u_val = (gamma * (x - mid)) / head;
+    let p = clamp(3.4 - (dr - 11.0) * 0.34, 1.15, 8.0);
+    let u_raw = (gamma * (x - mid)) / head;
+    let k = max(dr - 11.0, 0.0) * 0.18;
+    let u_val = select(u_raw, log(1.0 + k * u_raw) / k, k > 1e-4);
     let shoulder = u_val / pow(1.0 + pow(u_val, p), 1.0 / p);
     return mid + head * shoulder;
 }
@@ -212,14 +259,18 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             }
         }
         rec2020 = acc / 9.0;
+    } else if (abs(u.geom_cs.x) > 1e-6 || abs(rot_rad) > 1e-6) {
+        rec2020 = sample_emitted_catmull_rom(sampled_uv, sw, sh);
     } else {
         rec2020 = sample_emitted_bilinear(sampled_uv, sw, sh);
     }
 
     let total_gain = max(u.exposure_dr.x, 1e-6);
     let hdr_rec2020 = rec2020 * total_gain;
-    let write_high_bit = u.geom_cs.w > 0.5;
-    if (write_high_bit) {
+    let high_bit_flags = u32(max(u.geom_cs.w, 0.0) + 0.5);
+    let write_rgba16 = (high_bit_flags & 1u) != 0u;
+    let write_hdr = (high_bit_flags & 2u) != 0u;
+    if (write_hdr) {
         out_hdr_rec2020[out_idx] = vec4<f32>(hdr_rec2020, 1.0);
     }
 
@@ -241,7 +292,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let q8 = vec3<u32>(round(clamp(out_encoded + dither, vec3<f32>(0.0), vec3<f32>(1.0)) * 255.0));
     out_rgba8[out_idx] = q8.r | (q8.g << 8u) | (q8.b << 16u) | (0xFFu << 24u);
 
-    if (write_high_bit) {
+    if (write_rgba16) {
         let q16 = vec3<u32>(round(clamp(out_encoded, vec3<f32>(0.0), vec3<f32>(1.0)) * 65535.0));
         out_rgba16[out_idx] = vec2<u32>(q16.r | (q16.g << 16u), q16.b | (0xFFFFu << 16u));
     }

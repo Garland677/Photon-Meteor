@@ -1,9 +1,19 @@
 package com.photonmeteor.photon_meteor
 
+import android.Manifest
 import android.app.Activity
+import android.content.pm.PackageManager
+import androidx.core.app.ActivityCompat
+import androidx.core.content.ContextCompat
+import androidx.core.content.FileProvider
+import android.provider.Settings
+import android.content.ContentUris
 import android.content.ContentValues
 import android.content.Intent
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.graphics.Color
+import android.graphics.ImageDecoder
 import android.media.MediaScannerConnection
 import android.net.Uri
 import android.os.Build
@@ -12,6 +22,7 @@ import android.os.Environment
 import android.os.ext.SdkExtensions
 import android.provider.MediaStore
 import android.provider.OpenableColumns
+import android.view.KeyEvent
 import android.view.WindowManager
 import android.webkit.MimeTypeMap
 import androidx.core.view.WindowCompat
@@ -26,14 +37,33 @@ class MainActivity : FlutterActivity() {
     companion object {
         private const val SHARE_CHANNEL = "com.photonmeteor/share"
         private const val STORAGE_CHANNEL = "com.photonmeteor/storage"
+        private const val CAMERA_CHANNEL = "com.photonmeteor/camera"
+        private const val EXPORT_SERVICE_CHANNEL = "com.photonmeteor/export_service"
+        private const val UPDATE_CHANNEL = "com.photonmeteor/update"
         private const val REQ_PICK_PHOTOS = 9101
+        private const val REQ_CAMERA_PERMS = 9102
+        private const val REQ_NOTIF_PERM = 9103
+        private const val REQ_MEDIA_READ_PERM = 9104
+        private const val REQ_DELETE_MEDIA = 9105
         private const val ACTION_PICK_IMAGES = "android.provider.action.PICK_IMAGES"
         private const val EXTRA_PICK_IMAGES_MAX = "android.provider.extra.PICK_IMAGES_MAX"
+        private const val ACTION_OPEN_CAMERA = "com.photonmeteor.photon_meteor.ACTION_OPEN_CAMERA"
     }
 
     private var shareChannel: MethodChannel? = null
     private val pendingSharedUris = mutableListOf<String>()
+    private var pendingOpenCamera: Boolean = false
     private var pendingPickPhotosResult: MethodChannel.Result? = null
+    private var pendingCameraPermResult: MethodChannel.Result? = null
+    private var pendingNotifPermResult: MethodChannel.Result? = null
+    private var pendingMediaReadPermResult: MethodChannel.Result? = null
+    private var pendingDeleteMediaResult: MethodChannel.Result? = null
+    private val pendingDeleteMediaAlreadyDeleted = mutableListOf<String>()
+    private val pendingDeleteMediaPromptedOriginals = mutableListOf<String>()
+    private var cameraController: PhotonCameraController? = null
+    private var cameraChannel: MethodChannel? = null
+    @Volatile private var volumeShutterEnabled: Boolean = false
+    @Volatile private var volumeKeyArmed: Boolean = false
 
     override fun onCreate(savedInstanceState: Bundle?) {
         WindowCompat.setDecorFitsSystemWindows(window, false)
@@ -50,6 +80,9 @@ class MainActivity : FlutterActivity() {
         }
         super.onCreate(savedInstanceState)
         if ((intent?.flags ?: 0) and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY == 0) {
+            if (isOpenCameraIntent(intent)) {
+                pendingOpenCamera = true
+            }
             extractSharedUris(intent)?.let { uris ->
                 pendingSharedUris.addAll(uris)
             }
@@ -67,6 +100,11 @@ class MainActivity : FlutterActivity() {
                     pendingSharedUris.clear()
                     result.success(snapshot)
                 }
+                "consumeInitialOpenCamera" -> {
+                    val open = pendingOpenCamera
+                    pendingOpenCamera = false
+                    result.success(open)
+                }
                 else -> result.notImplemented()
             }
         }
@@ -79,16 +117,22 @@ class MainActivity : FlutterActivity() {
                     val tempPath = call.argument<String>("tempPath")
                     val fileName = call.argument<String>("fileName")
                     val mimeType = call.argument<String>("mimeType") ?: "image/jpeg"
+                    val subDir = call.argument<String>("subDir")
+                    val dateTakenMs = (call.argument<Number>("dateTakenMs"))?.toLong()?.takeIf { it > 0L }
                     if (tempPath.isNullOrEmpty() || fileName.isNullOrEmpty()) {
                         result.error("ARG_ERROR", "Missing tempPath or fileName", null)
                         return@setMethodCallHandler
                     }
-                    try {
-                        val saved = saveToPicturesPhotonMeteor(tempPath, fileName, mimeType)
-                        result.success(saved)
-                    } catch (e: Exception) {
-                        result.error("SAVE_ERROR", e.message, null)
-                    }
+                    Thread {
+                        try {
+                            val saved = saveToPicturesPhotonMeteor(tempPath, fileName, mimeType, subDir, dateTakenMs)
+                            runOnUiThread { result.success(saved) }
+                        } catch (e: Exception) {
+                            runOnUiThread {
+                                result.error("SAVE_ERROR", e.message ?: e.toString(), null)
+                            }
+                        }
+                    }.start()
                 }
                 "materializeContentUri" -> {
                     val uriStr = call.argument<String>("uri")
@@ -103,6 +147,22 @@ class MainActivity : FlutterActivity() {
                     } catch (e: Exception) {
                         result.error("ORIGINAL_MISSING", e.message, null)
                     }
+                }
+                "decodeHeicToPng" -> {
+                    val srcPath = call.argument<String>("srcPath")
+                    val destPath = call.argument<String>("destPath")
+                    if (srcPath.isNullOrEmpty() || destPath.isNullOrEmpty()) {
+                        result.error("ARG_ERROR", "Missing srcPath or destPath", null)
+                        return@setMethodCallHandler
+                    }
+                    Thread {
+                        try {
+                            decodeHeicFileToPng(srcPath, destPath)
+                            runOnUiThread { result.success(destPath) }
+                        } catch (e: Exception) {
+                            runOnUiThread { result.error("HEIC_DECODE_ERROR", e.message, null) }
+                        }
+                    }.start()
                 }
                 "checkUriExists" -> {
                     val uriStr = call.argument<String>("uri")
@@ -120,8 +180,34 @@ class MainActivity : FlutterActivity() {
                         result.success(resolveUriDisplayName(uriStr))
                     }
                 }
+                "getUriRelativePath" -> {
+                    val uriStr = call.argument<String>("uri")
+                    if (uriStr.isNullOrEmpty()) {
+                        result.success(null)
+                    } else {
+                        result.success(resolveUriRelativePath(uriStr))
+                    }
+                }
+                "resolveCanonicalPmCameraUri" -> {
+                    val displayName = call.argument<String>("displayName")
+                    if (displayName.isNullOrBlank()) {
+                        result.success(null)
+                    } else {
+                        val resolved = resolveMediaStoreUriForFilePath("Pictures/Photon Meteor/PMCamera/$displayName")
+                        result.success(resolved?.toString())
+                    }
+                }
                 "pickPhotos" -> {
                     launchAndroidPhotoPicker(result)
+                }
+                "ensureMediaReadPermission" -> {
+                    requestMediaReadPermission(result)
+                }
+                "scanPmCameraPhotos" -> {
+                    Thread {
+                        val uris = scanPmCameraMediaStoreUris()
+                        runOnUiThread { result.success(uris) }
+                    }.start()
                 }
                 "savePresetToDownloads" -> {
                     val fileName = call.argument<String>("fileName")
@@ -130,113 +216,646 @@ class MainActivity : FlutterActivity() {
                         result.error("ARG_ERROR", "Missing fileName or content", null)
                         return@setMethodCallHandler
                     }
-                    try {
-                        val saved = savePresetToDownloads(fileName, content)
-                        result.success(saved)
-                    } catch (e: Exception) {
-                        result.error("SAVE_ERROR", e.message, null)
+                    Thread {
+                        try {
+                            val saved = savePresetToDownloads(fileName, content)
+                            runOnUiThread { result.success(saved) }
+                        } catch (e: Exception) {
+                            runOnUiThread {
+                                result.error("SAVE_ERROR", e.message ?: e.toString(), null)
+                            }
+                        }
+                    }.start()
+                }
+                "deleteMediaUri" -> {
+                    val uriStr = call.argument<String>("uri")
+                    if (uriStr.isNullOrEmpty()) {
+                        result.success(false)
+                    } else {
+                        handleDeleteMediaUris(listOf(uriStr), singleBoolResult = result)
                     }
+                }
+                "deleteMediaUris" -> {
+                    val rawList = call.argument<List<*>>("uris")
+                        ?.mapNotNull { it?.toString()?.trim() }
+                        ?.filter { it.isNotEmpty() }
+                        ?: emptyList()
+                    if (rawList.isEmpty()) {
+                        result.success(emptyList<String>())
+                    } else {
+                        handleDeleteMediaUris(rawList, listResult = result)
+                    }
+                }
+                else -> result.notImplemented()
+            }
+        }
+
+        val camChannel = MethodChannel(flutterEngine.dartExecutor.binaryMessenger, CAMERA_CHANNEL)
+        cameraChannel = camChannel
+        val controller = PhotonCameraController(this, flutterEngine.renderer, camChannel)
+        cameraController = controller
+        camChannel.setMethodCallHandler { call, result ->
+            when (call.method) {
+                "requestPermissions" -> {
+                    val wantLocation = call.argument<Boolean>("includeLocation") ?: false
+                    requestCameraPermissions(wantLocation, result)
+                }
+                "openCamera" -> {
+                    val lensId = call.argument<String>("lensId")
+                    controller.openCamera(lensId, result)
+                }
+                "switchLens" -> {
+                    val lensId = call.argument<String>("lensId")
+                    controller.openCamera(lensId, result)
+                }
+                "closeCamera" -> {
+                    val expectedGen = (call.argument<Number>("expectedGeneration"))?.toLong()
+                    controller.closeCamera(result, expectedGen)
+                }
+                "setExposureCompensation" -> {
+                    val steps = call.argument<Int>("steps") ?: 0
+                    controller.setExposureCompensation(steps)
+                    result.success(true)
+                }
+                "setManualShutter" -> {
+                    val ns = (call.argument<Number>("exposureNs"))?.toLong()
+                    controller.setManualShutter(ns)
+                    result.success(true)
+                }
+                "setManualIso" -> {
+                    val iso = (call.argument<Number>("iso"))?.toInt()
+                    controller.setManualIso(iso)
+                    result.success(true)
+                }
+                "tapFocusMeter" -> {
+                    val nx = call.argument<Double>("nx") ?: 0.5
+                    val ny = call.argument<Double>("ny") ?: 0.5
+                    controller.tapFocusMeter(nx, ny)
+                    result.success(true)
+                }
+                "longPressLockAfAe" -> {
+                    val nx = call.argument<Double>("nx") ?: 0.5
+                    val ny = call.argument<Double>("ny") ?: 0.5
+                    controller.longPressLockAfAe(nx, ny)
+                    result.success(true)
+                }
+                "setSplitAeRegion" -> {
+                    val nx = call.argument<Double>("nx") ?: 0.5
+                    val ny = call.argument<Double>("ny") ?: 0.5
+                    controller.setSplitAeRegion(nx, ny)
+                    result.success(true)
+                }
+                "startFlashPrepare" -> {
+                    val afNx = call.argument<Double>("afNx")
+                    val afNy = call.argument<Double>("afNy")
+                    val aeNx = call.argument<Double>("aeNx")
+                    val aeNy = call.argument<Double>("aeNy")
+                    val triggerAf = call.argument<Boolean>("triggerAf") ?: true
+                    controller.startFlashPrepare(afNx, afNy, aeNx, aeNy, triggerAf, result)
+                }
+                "cancelFlashMode" -> {
+                    controller.cancelFlashMode()
+                    result.success(true)
+                }
+                "unlockAfAe" -> {
+                    controller.unlockAfAe()
+                    result.success(true)
+                }
+                "capturePhoto" -> {
+                    val includeGps = call.argument<Boolean>("includeGps") ?: true
+                    val hdrEnabled = call.argument<Boolean>("hdrEnabled") ?: true
+                    val hdrExtendStops = (call.argument<Number>("hdrExtendStops")?.toInt() ?: 6).coerceIn(1, 10)
+                    controller.capturePhoto(includeGps, hdrEnabled, hdrExtendStops, result)
+                }
+                "syncMergedDngToMediaStore" -> {
+                    val uriStr = call.argument<String>("uri") ?: ""
+                    val localPath = call.argument<String>("localPath") ?: ""
+                    val captureTimestampMs = (call.argument<Number>("captureTimestampMs"))?.toLong()?.takeIf { it > 0L }
+                    controller.syncMergedDngToMediaStore(uriStr, localPath, result, captureTimestampMs)
+                }
+                "grabSubpreviewFrame" -> {
+                    result.success(controller.grabSubpreviewFrame())
+                }
+                "listAllCameraCandidates" -> {
+                    Thread {
+                        val cands = controller.listAllCameraCandidates()
+                        runOnUiThread { result.success(cands) }
+                    }.start()
+                }
+                "testOpenCandidate" -> {
+                    @Suppress("UNCHECKED_CAST")
+                    val spec = call.arguments as? Map<String, Any?> ?: emptyMap()
+                    controller.testOpenCandidate(spec, result)
+                }
+                "setCustomLenses" -> {
+                    @Suppress("UNCHECKED_CAST")
+                    val slots = call.argument<List<Map<String, Any?>>>("slots")
+                        ?: call.argument<List<Map<String, Any?>>>("lenses")
+                    controller.setCustomLenses(slots)
+                    result.success(true)
+                }
+                "setSubpreviewFps" -> {
+                    val fps = (call.argument<Number>("fps")?.toInt() ?: 10).coerceIn(5, 15)
+                    controller.setSubpreviewFps(fps)
+                    result.success(true)
+                }
+                "setAntibandingMode" -> {
+                    val mode = call.argument<String>("mode") ?: "auto"
+                    controller.setAntibandingMode(mode)
+                    result.success(true)
+                }
+                "probeHdrBurstCapture" -> {
+                    val stops = (call.argument<Number>("hdrExtendStops")?.toInt() ?: 6).coerceIn(1, 10)
+                    controller.probeHdrBurstCapture(stops, result)
+                }
+                "runCameraDiagnostics" -> {
+                    val slotLabel = call.argument<String>("slotLabel")
+                    val skipSave = call.argument<Boolean>("skipSave") ?: false
+                    controller.runCameraDiagnostics(slotLabel, skipSave, result)
+                }
+                "saveDiagnosticsReport" -> {
+                    val report = call.argument<String>("report") ?: ""
+                    val fileName = call.argument<String>("fileName")
+                    controller.saveDiagnosticsReport(report, fileName, result)
+                }
+                "calibrateCurrentLens" -> {
+                    controller.calibrateCurrentLens(result)
+                }
+                "getCameraEnvironmentReport" -> {
+                    Thread {
+                        val env = controller.getCameraEnvironmentReport()
+                        runOnUiThread { result.success(env) }
+                    }.start()
+                }
+                "probeActivePreviewHealth" -> {
+                    controller.probeActivePreviewHealth(result)
+                }
+                "probeAndCalibrateActiveLens" -> {
+                    val slotLabel = call.argument<String>("slotLabel")
+                    val testManual = call.argument<Boolean>("testManualShutter") ?: true
+                    controller.probeAndCalibrateActiveLens(slotLabel, testManual, result)
+                }
+                "setVolumeShutterEnabled" -> {
+                    val enabled = call.argument<Boolean>("enabled") ?: false
+                    volumeShutterEnabled = enabled
+                    if (!enabled) {
+                        volumeKeyArmed = false
+                    }
+                    result.success(true)
+                }
+                else -> result.notImplemented()
+            }
+        }
+
+
+        val updateChannel = MethodChannel(flutterEngine.dartExecutor.binaryMessenger, UPDATE_CHANNEL)
+        updateChannel.setMethodCallHandler { call, result ->
+            when (call.method) {
+                "getSystemProxy" -> {
+                    try {
+                        val host = System.getProperty("http.proxyHost")?.trim().orEmpty()
+                        val port = System.getProperty("http.proxyPort")?.trim().orEmpty()
+                        if (host.isNotEmpty() && port.isNotEmpty()) {
+                            result.success("$host:$port")
+                        } else {
+                            val httpsHost = System.getProperty("https.proxyHost")?.trim().orEmpty()
+                            val httpsPort = System.getProperty("https.proxyPort")?.trim().orEmpty()
+                            if (httpsHost.isNotEmpty() && httpsPort.isNotEmpty()) {
+                                result.success("$httpsHost:$httpsPort")
+                            } else {
+                                result.success(null)
+                            }
+                        }
+                    } catch (_: Exception) {
+                        result.success(null)
+                    }
+                }
+                "getUpdateCacheDir" -> {
+                    try {
+                        val dir = File(cacheDir, "update_cache")
+                        if (!dir.exists()) dir.mkdirs()
+                        result.success(dir.absolutePath)
+                    } catch (e: Exception) {
+                        result.error("CACHE_DIR_ERROR", e.message, null)
+                    }
+                }
+                "cleanupUpdateCache" -> {
+                    try {
+                        val dir = File(cacheDir, "update_cache")
+                        if (dir.exists()) {
+                            dir.deleteRecursively()
+                        }
+                        result.success(true)
+                    } catch (_: Exception) {
+                        result.success(false)
+                    }
+                }
+                "installApk" -> {
+                    val apkPath = call.argument<String>("apkPath")
+                    if (apkPath.isNullOrBlank()) {
+                        result.success(false)
+                        return@setMethodCallHandler
+                    }
+                    try {
+                        val apkFile = File(apkPath)
+                        if (!apkFile.exists()) {
+                            result.success(false)
+                            return@setMethodCallHandler
+                        }
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
+                            !packageManager.canRequestPackageInstalls()
+                        ) {
+                            val permIntent = Intent(
+                                Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                                Uri.parse("package:$packageName")
+                            ).apply {
+                                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                            }
+                            startActivity(permIntent)
+                            result.success(false)
+                            return@setMethodCallHandler
+                        }
+                        val uri = FileProvider.getUriForFile(
+                            this,
+                            "$packageName.fileprovider",
+                            apkFile
+                        )
+                        val installIntent = Intent(Intent.ACTION_VIEW).apply {
+                            setDataAndType(uri, "application/vnd.android.package-archive")
+                            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                        }
+                        startActivity(installIntent)
+                        result.success(true)
+                    } catch (e: Exception) {
+                        result.error("INSTALL_APK_ERROR", e.message ?: e.toString(), null)
+                    }
+                }
+                else -> result.notImplemented()
+            }
+        }
+
+        val exportChannel = MethodChannel(flutterEngine.dartExecutor.binaryMessenger, EXPORT_SERVICE_CHANNEL)
+        exportChannel.setMethodCallHandler { call, result ->
+            when (call.method) {
+                "requestNotificationPermission" -> {
+                    requestNotifPermission(result)
+                }
+                "updateNotification" -> {
+                    val remaining = call.argument<Int>("remaining") ?: 0
+                    val title = call.argument<String>("title") ?: "Photon Meteor"
+                    val body = call.argument<String>("body") ?: ""
+                    try {
+                        ExportForegroundService.updateProgress(this, remaining, title, body)
+                        result.success(true)
+                    } catch (e: Exception) {
+                        result.success(false)
+                    }
+                }
+                "stopNotification" -> {
+                    ExportForegroundService.stop(this)
+                    result.success(true)
                 }
                 else -> result.notImplemented()
             }
         }
     }
 
+    private fun requestCameraPermissions(includeLocation: Boolean, result: MethodChannel.Result) {
+        val needed = mutableListOf<String>()
+        if (ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
+            needed.add(Manifest.permission.CAMERA)
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+        ) {
+            needed.add(Manifest.permission.POST_NOTIFICATIONS)
+        }
+        if (includeLocation) {
+            val hasFine = ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED
+            val hasCoarse = ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_COARSE_LOCATION) == PackageManager.PERMISSION_GRANTED
+            if (!hasFine || !hasCoarse) {
+                if (!hasFine) needed.add(Manifest.permission.ACCESS_FINE_LOCATION)
+                if (!hasCoarse) needed.add(Manifest.permission.ACCESS_COARSE_LOCATION)
+            }
+        }
+        if (needed.isEmpty()) {
+            result.success(true)
+            return
+        }
+        pendingCameraPermResult?.success(false)
+        pendingCameraPermResult = result
+        ActivityCompat.requestPermissions(this, needed.toTypedArray(), REQ_CAMERA_PERMS)
+    }
+
+    private fun requestNotifPermission(result: MethodChannel.Result) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU ||
+            ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED
+        ) {
+            result.success(true)
+            return
+        }
+        pendingNotifPermResult?.success(false)
+        pendingNotifPermResult = result
+        ActivityCompat.requestPermissions(this, arrayOf(Manifest.permission.POST_NOTIFICATIONS), REQ_NOTIF_PERM)
+    }
+
+    private fun hasMediaReadPermission(): Boolean {
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            ContextCompat.checkSelfPermission(this, Manifest.permission.READ_MEDIA_IMAGES) ==
+                PackageManager.PERMISSION_GRANTED
+        } else {
+            ContextCompat.checkSelfPermission(this, Manifest.permission.READ_EXTERNAL_STORAGE) ==
+                PackageManager.PERMISSION_GRANTED
+        }
+    }
+
+    private fun requestMediaReadPermission(result: MethodChannel.Result) {
+        if (hasMediaReadPermission()) {
+            result.success(true)
+            return
+        }
+        val perm = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            Manifest.permission.READ_MEDIA_IMAGES
+        } else {
+            Manifest.permission.READ_EXTERNAL_STORAGE
+        }
+        pendingMediaReadPermResult?.success(false)
+        pendingMediaReadPermResult = result
+        ActivityCompat.requestPermissions(this, arrayOf(perm), REQ_MEDIA_READ_PERM)
+    }
+
+    override fun onRequestPermissionsResult(
+        requestCode: Int,
+        permissions: Array<out String>,
+        grantResults: IntArray,
+    ) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        when (requestCode) {
+            REQ_CAMERA_PERMS -> {
+                val granted = ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
+                pendingCameraPermResult?.success(granted)
+                pendingCameraPermResult = null
+            }
+            REQ_NOTIF_PERM -> {
+                val granted = Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU ||
+                    ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED
+                pendingNotifPermResult?.success(granted)
+                pendingNotifPermResult = null
+            }
+            REQ_MEDIA_READ_PERM -> {
+                val granted = hasMediaReadPermission()
+                pendingMediaReadPermResult?.success(granted)
+                pendingMediaReadPermResult = null
+            }
+        }
+    }
+
+    override fun onPause() {
+        volumeKeyArmed = false
+        super.onPause()
+    }
+
+    override fun onKeyDown(keyCode: Int, event: KeyEvent?): Boolean {
+        if (volumeShutterEnabled && (keyCode == KeyEvent.KEYCODE_VOLUME_UP || keyCode == KeyEvent.KEYCODE_VOLUME_DOWN)) {
+            if (event == null || event.repeatCount == 0) {
+                volumeKeyArmed = true
+            }
+            return true
+        }
+        return super.onKeyDown(keyCode, event)
+    }
+
+    override fun onKeyUp(keyCode: Int, event: KeyEvent?): Boolean {
+        if (volumeShutterEnabled && (keyCode == KeyEvent.KEYCODE_VOLUME_UP || keyCode == KeyEvent.KEYCODE_VOLUME_DOWN)) {
+            val shouldFire = volumeKeyArmed && (event == null || !event.isCanceled)
+            volumeKeyArmed = false
+            if (shouldFire) {
+                runOnUiThread {
+                    try {
+                        cameraChannel?.invokeMethod("onVolumeShutterRelease", null)
+                    } catch (_: Exception) {}
+                }
+            }
+            return true
+        }
+        return super.onKeyUp(keyCode, event)
+    }
+
+    override fun onDestroy() {
+        cameraController?.dispose()
+        cameraController = null
+        super.onDestroy()
+    }
+
+    private fun savePresetToAppExternalDownloads(fileName: String, bytes: ByteArray): String {
+        val baseDir = getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS) ?: filesDir
+        val dir = File(baseDir, "Lightplates")
+        if (!dir.exists()) dir.mkdirs()
+        val dst = File(dir, fileName)
+        FileOutputStream(dst).use { out ->
+            out.write(bytes)
+            out.flush()
+        }
+        return dst.absolutePath
+    }
+
     private fun savePresetToDownloads(fileName: String, content: String): String {
         val bytes = content.toByteArray(Charsets.UTF_8)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             val resolver = contentResolver
-            val collection = MediaStore.Downloads.EXTERNAL_CONTENT_URI
-            val relativePath = "${Environment.DIRECTORY_DOWNLOADS}/Photon Meteor/Lightplates"
-            val values = ContentValues().apply {
-                put(MediaStore.Downloads.DISPLAY_NAME, fileName)
-                put(MediaStore.Downloads.MIME_TYPE, "application/octet-stream")
-                put(MediaStore.Downloads.RELATIVE_PATH, relativePath)
-                put(MediaStore.Downloads.IS_PENDING, 1)
-            }
-            val itemUri = resolver.insert(collection, values)
-                ?: throw IllegalStateException("Failed to create Downloads MediaStore entry")
-            try {
-                resolver.openOutputStream(itemUri)?.use { out ->
-                    out.write(bytes)
-                    out.flush()
-                } ?: throw IllegalStateException("Failed to open Downloads output stream")
+            val collection = MediaStore.Downloads.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
+            val candidates = listOf(
+                Pair("${Environment.DIRECTORY_DOWNLOADS}/Photon Meteor/Lightplates", "Download/Photon Meteor/Lightplates/$fileName"),
+                Pair("${Environment.DIRECTORY_DOWNLOADS}/PhotonMeteor", "Download/PhotonMeteor/$fileName"),
+                Pair(Environment.DIRECTORY_DOWNLOADS, "Download/$fileName"),
+            )
+            var lastError: Exception? = null
+            for ((relativePath, displayDest) in candidates) {
+                var itemUri: Uri? = null
+                try {
+                    val values = ContentValues().apply {
+                        put(MediaStore.Downloads.DISPLAY_NAME, fileName)
+                        put(MediaStore.Downloads.RELATIVE_PATH, relativePath)
+                        put(MediaStore.Downloads.IS_PENDING, 1)
+                    }
+                    itemUri = resolver.insert(collection, values)
+                        ?: throw IllegalStateException("Failed to create Downloads MediaStore entry for $relativePath")
+                    resolver.openOutputStream(itemUri, "w")?.use { out ->
+                        out.write(bytes)
+                        out.flush()
+                    } ?: throw IllegalStateException("Failed to open Downloads output stream")
 
-                val done = ContentValues().apply {
-                    put(MediaStore.Downloads.IS_PENDING, 0)
+                    val done = ContentValues().apply {
+                        put(MediaStore.Downloads.IS_PENDING, 0)
+                    }
+                    resolver.update(itemUri, done, null, null)
+                    return displayDest
+                } catch (e: Exception) {
+                    lastError = e
+                    if (itemUri != null) {
+                        try {
+                            resolver.delete(itemUri, null, null)
+                        } catch (_: Exception) {
+                        }
+                    }
                 }
-                resolver.update(itemUri, done, null, null)
-                return "Download/Photon Meteor/Lightplates/$fileName"
-            } catch (e: Exception) {
-                resolver.delete(itemUri, null, null)
-                throw e
+            }
+            return try {
+                savePresetToAppExternalDownloads(fileName, bytes)
+            } catch (fallbackError: Exception) {
+                throw lastError ?: fallbackError
             }
         } else {
-            @Suppress("DEPRECATION")
-            val dir = File(
-                Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS),
-                "Photon Meteor/Lightplates"
-            )
-            if (!dir.exists()) dir.mkdirs()
-            val dst = File(dir, fileName)
-            FileOutputStream(dst).use { out ->
-                out.write(bytes)
-                out.flush()
+            return try {
+                @Suppress("DEPRECATION")
+                val dir = File(
+                    Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS),
+                    "Photon Meteor/Lightplates"
+                )
+                if (!dir.exists()) dir.mkdirs()
+                val dst = File(dir, fileName)
+                FileOutputStream(dst).use { out ->
+                    out.write(bytes)
+                    out.flush()
+                }
+                dst.absolutePath
+            } catch (_: Exception) {
+                savePresetToAppExternalDownloads(fileName, bytes)
             }
-            return dst.absolutePath
         }
     }
 
     private fun saveToPicturesPhotonMeteor(
         tempPath: String,
         fileName: String,
-        mimeType: String
+        mimeType: String,
+        subDir: String? = null,
+        dateTakenMs: Long? = null
     ): String {
+        val explicitTakenMs = dateTakenMs?.takeIf { it > 0L }
         val srcFile = File(tempPath)
         if (!srcFile.exists()) {
             throw IllegalStateException("Temporary export file missing: $tempPath")
         }
+        val cleanSub = subDir?.trim()?.trim('/', '\\')
+        val relFolder = if (cleanSub.isNullOrEmpty()) {
+            "Photon Meteor"
+        } else {
+            "Photon Meteor/$cleanSub"
+        }
+
+        val dot = fileName.lastIndexOf('.')
+        val stem = if (dot > 0) fileName.substring(0, dot) else fileName
+        val extWithDot = if (dot > 0) fileName.substring(dot) else ""
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            val values = ContentValues().apply {
-                put(MediaStore.Images.Media.DISPLAY_NAME, fileName)
-                put(MediaStore.Images.Media.MIME_TYPE, mimeType)
-                put(
-                    MediaStore.Images.Media.RELATIVE_PATH,
-                    "${Environment.DIRECTORY_PICTURES}/Photon Meteor"
-                )
-                put(MediaStore.Images.Media.IS_PENDING, 1)
-            }
             val resolver = contentResolver
-            val collection = MediaStore.Images.Media.EXTERNAL_CONTENT_URI
-            val itemUri = resolver.insert(collection, values)
-                ?: throw IllegalStateException("Failed to create MediaStore entry")
+            val collection = MediaStore.Images.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
+            val relPath = "${Environment.DIRECTORY_PICTURES}/$relFolder"
+            val relPathSlash = "$relPath/"
+
+            fun mediaStoreNameExists(candidate: String): Boolean {
+                return try {
+                    resolver.query(
+                        collection,
+                        arrayOf(MediaStore.Images.Media._ID),
+                        "${MediaStore.Images.Media.DISPLAY_NAME} = ? AND (${MediaStore.Images.Media.RELATIVE_PATH} = ? OR ${MediaStore.Images.Media.RELATIVE_PATH} = ?)",
+                        arrayOf(candidate, relPath, relPathSlash),
+                        null,
+                    )?.use { it.moveToFirst() } ?: false
+                } catch (_: Exception) {
+                    false
+                }
+            }
+
+            var finalName = fileName
+            var seq = 1
+            while (mediaStoreNameExists(finalName) && seq < 9999) {
+                finalName = "$stem ($seq)$extWithDot"
+                seq++
+            }
 
             try {
-                resolver.openOutputStream(itemUri)?.use { out ->
-                    FileInputStream(srcFile).use { input ->
-                        input.copyTo(out)
+                val values = ContentValues().apply {
+                    put(MediaStore.Images.Media.DISPLAY_NAME, finalName)
+                    put(MediaStore.Images.Media.MIME_TYPE, mimeType)
+                    put(MediaStore.Images.Media.RELATIVE_PATH, relPathSlash)
+                    if (explicitTakenMs != null) {
+                        put(MediaStore.Images.Media.DATE_TAKEN, explicitTakenMs)
                     }
-                } ?: throw IllegalStateException("Failed to open MediaStore output stream")
-
-                val done = ContentValues().apply {
-                    put(MediaStore.Images.Media.IS_PENDING, 0)
+                    put(MediaStore.Images.Media.IS_PENDING, 1)
                 }
-                resolver.update(itemUri, done, null, null)
-                srcFile.delete()
-                return itemUri.toString()
-            } catch (e: Exception) {
-                resolver.delete(itemUri, null, null)
-                throw e
+                val itemUri = resolver.insert(collection, values)
+                    ?: throw IllegalStateException("Failed to create MediaStore entry")
+
+                try {
+                    resolver.openOutputStream(itemUri)?.use { out ->
+                        FileInputStream(srcFile).use { input ->
+                            input.copyTo(out)
+                        }
+                    } ?: throw IllegalStateException("Failed to open MediaStore output stream")
+
+                    val done = ContentValues().apply {
+                        put(MediaStore.Images.Media.IS_PENDING, 0)
+                    }
+                    resolver.update(itemUri, done, null, null)
+                    if (explicitTakenMs != null) {
+                        try {
+                            val ts = ContentValues().apply {
+                                put(MediaStore.Images.Media.DATE_TAKEN, explicitTakenMs)
+                            }
+                            resolver.update(itemUri, ts, null, null)
+                        } catch (_: Exception) {}
+                    }
+                    srcFile.delete()
+                    return if (cleanSub.isNullOrEmpty()) {
+                        itemUri.toString()
+                    } else {
+                        "Pictures/$relFolder/$finalName"
+                    }
+                } catch (e: Exception) {
+                    try {
+                        resolver.delete(itemUri, null, null)
+                    } catch (_: Exception) {}
+                    throw e
+                }
+            } catch (mediaErr: Exception) {
+                if (!cleanSub.isNullOrEmpty()) {
+                    try {
+                        val baseDir = getExternalFilesDir(Environment.DIRECTORY_PICTURES) ?: filesDir
+                        val fallbackDir = File(baseDir, relFolder)
+                        if (!fallbackDir.exists()) fallbackDir.mkdirs()
+                        var dst = File(fallbackDir, finalName)
+                        var fSeq = 1
+                        while (dst.exists() && fSeq < 9999) {
+                            dst = File(fallbackDir, "$stem ($fSeq)$extWithDot")
+                            fSeq++
+                        }
+                        FileInputStream(srcFile).use { input ->
+                            FileOutputStream(dst).use { out ->
+                                input.copyTo(out)
+                            }
+                        }
+                        srcFile.delete()
+                        return dst.absolutePath
+                    } catch (_: Exception) {}
+                }
+                throw mediaErr
             }
         } else {
             @Suppress("DEPRECATION")
             val dir = File(
                 Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_PICTURES),
-                "Photon Meteor"
+                relFolder
             )
             if (!dir.exists()) dir.mkdirs()
-            val dst = File(dir, fileName)
+            var dst = File(dir, fileName)
+            var seq = 1
+            while (dst.exists() && seq < 9999) {
+                dst = File(dir, "$stem ($seq)$extWithDot")
+                seq++
+            }
             FileInputStream(srcFile).use { input ->
                 FileOutputStream(dst).use { out ->
                     input.copyTo(out)
@@ -309,6 +928,36 @@ class MainActivity : FlutterActivity() {
         }
     }
 
+    private fun resolveUriRelativePath(uriStr: String): String? {
+        return try {
+            val uri = Uri.parse(uriStr)
+            val cols = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                arrayOf(MediaStore.MediaColumns.RELATIVE_PATH, MediaStore.MediaColumns.DATA)
+            } else {
+                arrayOf(MediaStore.MediaColumns.DATA)
+            }
+            contentResolver.query(uri, cols, null, null, null)?.use { cursor ->
+                if (cursor.moveToFirst()) {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                        val relIdx = cursor.getColumnIndex(MediaStore.MediaColumns.RELATIVE_PATH)
+                        if (relIdx >= 0) {
+                            val rel = cursor.getString(relIdx)
+                            if (!rel.isNullOrBlank()) return rel
+                        }
+                    }
+                    val dataIdx = cursor.getColumnIndex(MediaStore.MediaColumns.DATA)
+                    if (dataIdx >= 0) {
+                        val data = cursor.getString(dataIdx)
+                        if (!data.isNullOrBlank()) return data
+                    }
+                }
+            }
+            uri.path
+        } catch (_: Exception) {
+            null
+        }
+    }
+
     private fun isPhotoPickerAvailable(): Boolean {
         return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             true
@@ -343,8 +992,191 @@ class MainActivity : FlutterActivity() {
         startActivityForResult(intent, REQ_PICK_PHOTOS)
     }
 
+    private fun mediaUriExists(uri: Uri): Boolean {
+        return try {
+            contentResolver.query(
+                uri,
+                arrayOf(MediaStore.MediaColumns._ID),
+                null,
+                null,
+                null,
+            )?.use { c -> c.moveToFirst() } ?: false
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    private fun resolveMediaStoreUriForFilePath(path: String): Uri? {
+        val file = File(path)
+        val name = file.name
+        if (name.isBlank()) return null
+        val isPmCam = path.contains("PMCamera", ignoreCase = true)
+        val selection = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && isPmCam) {
+            "${MediaStore.MediaColumns.DISPLAY_NAME} = ? AND ${MediaStore.MediaColumns.RELATIVE_PATH} LIKE ?"
+        } else {
+            "${MediaStore.MediaColumns.DISPLAY_NAME} = ?"
+        }
+        val selectionArgs = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && isPmCam) {
+            arrayOf(name, "%PMCamera%")
+        } else {
+            arrayOf(name)
+        }
+        val collections = listOf(
+            MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
+            MediaStore.Files.getContentUri("external"),
+        )
+        for (col in collections) {
+            try {
+                contentResolver.query(
+                    col,
+                    arrayOf(MediaStore.MediaColumns._ID),
+                    selection,
+                    selectionArgs,
+                    "${MediaStore.MediaColumns.DATE_ADDED} DESC",
+                )?.use { c ->
+                    val idCol = c.getColumnIndex(MediaStore.MediaColumns._ID)
+                    if (idCol >= 0 && c.moveToFirst()) {
+                        return ContentUris.withAppendedId(col, c.getLong(idCol))
+                    }
+                }
+            } catch (_: Exception) {}
+        }
+        return null
+    }
+
+    private fun handleDeleteMediaUris(
+        rawTargets: List<String>,
+        listResult: MethodChannel.Result? = null,
+        singleBoolResult: MethodChannel.Result? = null,
+    ) {
+        Thread {
+            val deletedOriginals = mutableListOf<String>()
+            val needConsentPairs = mutableListOf<Pair<String, Uri>>()
+            for (raw in rawTargets) {
+                if (raw.startsWith("content://")) {
+                    val uri = try { Uri.parse(raw) } catch (_: Exception) { continue }
+                    if (!mediaUriExists(uri)) {
+                        deletedOriginals.add(raw)
+                        continue
+                    }
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                        // Always request explicit Android system delete confirmation via
+                        // MediaStore.createDeleteRequest even for app-owned PMCamera originals.
+                        needConsentPairs.add(raw to uri)
+                    } else {
+                        try {
+                            val rows = contentResolver.delete(uri, null, null)
+                            if (rows > 0 || !mediaUriExists(uri)) {
+                                deletedOriginals.add(raw)
+                            }
+                        } catch (_: Exception) {
+                            if (!mediaUriExists(uri)) {
+                                deletedOriginals.add(raw)
+                            }
+                        }
+                    }
+                } else {
+                    val f = File(raw)
+                    if (!f.exists()) {
+                        deletedOriginals.add(raw)
+                        continue
+                    }
+                    val resolvedUri = resolveMediaStoreUriForFilePath(raw)
+                    if (resolvedUri != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                        needConsentPairs.add(raw to resolvedUri)
+                        continue
+                    }
+                    val directDeleted = try {
+                        f.delete() || !f.exists()
+                    } catch (_: Exception) {
+                        false
+                    }
+                    if (directDeleted) {
+                        deletedOriginals.add(raw)
+                        continue
+                    }
+                    if (resolvedUri != null) {
+                        try {
+                            val rows = contentResolver.delete(resolvedUri, null, null)
+                            if (rows > 0 || !f.exists()) {
+                                deletedOriginals.add(raw)
+                            }
+                        } catch (_: Exception) {
+                            if (!f.exists()) deletedOriginals.add(raw)
+                        }
+                    }
+                }
+            }
+
+            runOnUiThread {
+                if (needConsentPairs.isEmpty() || Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
+                    if (singleBoolResult != null) {
+                        singleBoolResult.success(deletedOriginals.isNotEmpty())
+                    } else {
+                        listResult?.success(deletedOriginals)
+                    }
+                    return@runOnUiThread
+                }
+                try {
+                    val pendingIntent = MediaStore.createDeleteRequest(
+                        contentResolver,
+                        needConsentPairs.map { it.second },
+                    )
+                    pendingDeleteMediaResult?.success(ArrayList(pendingDeleteMediaAlreadyDeleted))
+                    pendingDeleteMediaAlreadyDeleted.clear()
+                    pendingDeleteMediaAlreadyDeleted.addAll(deletedOriginals)
+                    pendingDeleteMediaPromptedOriginals.clear()
+                    pendingDeleteMediaPromptedOriginals.addAll(needConsentPairs.map { it.first })
+                    pendingDeleteMediaResult = if (singleBoolResult != null) {
+                        object : MethodChannel.Result {
+                            override fun success(res: Any?) {
+                                val list = res as? List<*>
+                                singleBoolResult.success(!list.isNullOrEmpty())
+                            }
+                            override fun error(code: String, msg: String?, details: Any?) {
+                                singleBoolResult.success(false)
+                            }
+                            override fun notImplemented() {
+                                singleBoolResult.success(false)
+                            }
+                        }
+                    } else {
+                        listResult
+                    }
+                    @Suppress("DEPRECATION")
+                    startIntentSenderForResult(
+                        pendingIntent.intentSender,
+                        REQ_DELETE_MEDIA,
+                        null,
+                        0,
+                        0,
+                        0,
+                    )
+                } catch (_: Exception) {
+                    if (singleBoolResult != null) {
+                        singleBoolResult.success(deletedOriginals.isNotEmpty())
+                    } else {
+                        listResult?.success(deletedOriginals)
+                    }
+                }
+            }
+        }.start()
+    }
+
     @Suppress("DEPRECATION")
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        if (requestCode == REQ_DELETE_MEDIA) {
+            val cb = pendingDeleteMediaResult
+            pendingDeleteMediaResult = null
+            val finalDeleted = ArrayList<String>(pendingDeleteMediaAlreadyDeleted)
+            if (resultCode == Activity.RESULT_OK) {
+                finalDeleted.addAll(pendingDeleteMediaPromptedOriginals)
+            }
+            pendingDeleteMediaAlreadyDeleted.clear()
+            pendingDeleteMediaPromptedOriginals.clear()
+            cb?.success(finalDeleted)
+            return
+        }
         if (requestCode == REQ_PICK_PHOTOS) {
             val cb = pendingPickPhotosResult
             pendingPickPhotosResult = null
@@ -387,9 +1219,22 @@ class MainActivity : FlutterActivity() {
         }
     }
 
+    private fun isOpenCameraIntent(intent: Intent?): Boolean {
+        return intent?.action == ACTION_OPEN_CAMERA
+    }
+
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
+        if (isOpenCameraIntent(intent)) {
+            val channel = shareChannel
+            if (channel != null) {
+                channel.invokeMethod("onOpenCameraShortcut", null)
+            } else {
+                pendingOpenCamera = true
+            }
+            return
+        }
         val uris = extractSharedUris(intent) ?: return
         if (uris.isEmpty()) return
         val channel = shareChannel
@@ -451,6 +1296,195 @@ class MainActivity : FlutterActivity() {
             intent.getParcelableArrayListExtra(key, Uri::class.java)
         } else {
             intent.getParcelableArrayListExtra(key)
+        }
+    }
+
+    private fun scanPmCameraMediaStoreUris(): List<String> {
+        val hasPerm = hasMediaReadPermission()
+        val supportedExts = setOf(
+            "jpg", "jpeg", "jif", "jfif", "png", "tif", "tiff", "bmp", "webp",
+            "heic", "heif", "hif", "arw", "dng", "cr2", "cr3", "crw", "nef",
+            "nrw", "raf", "orf", "ori", "rw2", "pef", "srw", "3fr", "fff",
+            "iiq", "rwl", "erf", "mrw", "x3f", "mos", "kdc", "dcr", "sr2", "srf"
+        )
+        fun isSupportedMedia(name: String, mime: String?): Boolean {
+            val ext = name.substringAfterLast('.', "").lowercase()
+            if (ext in supportedExts) return true
+            val m = mime?.lowercase() ?: ""
+            return m.startsWith("image/") || m.contains("dng") || m.contains("raw")
+        }
+
+        val out = ArrayList<String>()
+        val seenIds = HashSet<Long>()
+        val seenNames = HashSet<String>()
+        // On Android Q+ (Scoped Storage), querying MediaStore without READ_MEDIA_IMAGES
+        // still returns media owned by this app; with READ_MEDIA_IMAGES it returns ALL PMCamera media.
+        if (hasPerm || Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val imgSelection = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                "(${MediaStore.MediaColumns.RELATIVE_PATH} LIKE ? OR ${MediaStore.Images.Media.BUCKET_DISPLAY_NAME} = ?) AND ${MediaStore.MediaColumns.IS_PENDING} = 0"
+            } else {
+                "${MediaStore.MediaColumns.DATA} LIKE ?"
+            }
+            val imgSelectionArgs = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                arrayOf("%PMCamera%", "PMCamera")
+            } else {
+                arrayOf("%PMCamera%")
+            }
+            val filesSelection = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                "${MediaStore.MediaColumns.RELATIVE_PATH} LIKE ? AND ${MediaStore.MediaColumns.IS_PENDING} = 0"
+            } else {
+                "${MediaStore.MediaColumns.DATA} LIKE ?"
+            }
+            val filesSelectionArgs = arrayOf("%PMCamera%")
+            val sortOrder = "${MediaStore.MediaColumns.DATE_ADDED} DESC"
+
+            // 1. Query Images collection (works reliably for app-owned DNG/JPEG even without READ_MEDIA_IMAGES)
+            try {
+                val imgCollection = MediaStore.Images.Media.EXTERNAL_CONTENT_URI
+                val imgProjection = arrayOf(
+                    MediaStore.Images.Media._ID,
+                    MediaStore.Images.Media.DISPLAY_NAME,
+                    MediaStore.Images.Media.MIME_TYPE,
+                )
+                contentResolver.query(
+                    imgCollection,
+                    imgProjection,
+                    imgSelection,
+                    imgSelectionArgs,
+                    sortOrder
+                )?.use { cursor ->
+                    val idCol = cursor.getColumnIndex(MediaStore.Images.Media._ID)
+                    val nameCol = cursor.getColumnIndex(MediaStore.Images.Media.DISPLAY_NAME)
+                    val mimeCol = cursor.getColumnIndex(MediaStore.Images.Media.MIME_TYPE)
+                    while (cursor.moveToNext()) {
+                        if (idCol < 0) continue
+                        val id = cursor.getLong(idCol)
+                        val name = if (nameCol >= 0) cursor.getString(nameCol) ?: "" else ""
+                        val mime = if (mimeCol >= 0) cursor.getString(mimeCol) else null
+                        if (!isSupportedMedia(name, mime)) continue
+                        if (!seenIds.add(id)) continue
+                        if (name.isNotBlank()) seenNames.add(name.trim().lowercase())
+                        val uri = ContentUris.withAppendedId(imgCollection, id)
+                        out.add(uri.toString())
+                    }
+                }
+            } catch (_: Exception) {}
+
+            // 2. Query Files collection for any non-image-indexed RAW formats in PMCamera
+            try {
+                val collection = MediaStore.Files.getContentUri("external")
+                val projection = mutableListOf(
+                    MediaStore.Files.FileColumns._ID,
+                    MediaStore.Files.FileColumns.DISPLAY_NAME,
+                    MediaStore.Files.FileColumns.MIME_TYPE,
+                    MediaStore.Files.FileColumns.MEDIA_TYPE,
+                )
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    projection.add(MediaStore.MediaColumns.RELATIVE_PATH)
+                } else {
+                    projection.add(MediaStore.MediaColumns.DATA)
+                }
+                contentResolver.query(
+                    collection,
+                    projection.toTypedArray(),
+                    filesSelection,
+                    filesSelectionArgs,
+                    sortOrder
+                )?.use { cursor ->
+                    val idCol = cursor.getColumnIndex(MediaStore.Files.FileColumns._ID)
+                    val nameCol = cursor.getColumnIndex(MediaStore.Files.FileColumns.DISPLAY_NAME)
+                    val mimeCol = cursor.getColumnIndex(MediaStore.Files.FileColumns.MIME_TYPE)
+                    val typeCol = cursor.getColumnIndex(MediaStore.Files.FileColumns.MEDIA_TYPE)
+                    while (cursor.moveToNext()) {
+                        if (idCol < 0) continue
+                        val id = cursor.getLong(idCol)
+                        val name = if (nameCol >= 0) cursor.getString(nameCol) ?: "" else ""
+                        val mime = if (mimeCol >= 0) cursor.getString(mimeCol) else null
+                        if (!isSupportedMedia(name, mime)) continue
+                        if (!seenIds.add(id)) continue
+                        if (name.isNotBlank()) seenNames.add(name.trim().lowercase())
+                        val mediaType = if (typeCol >= 0) cursor.getInt(typeCol) else MediaStore.Files.FileColumns.MEDIA_TYPE_NONE
+                        val uri = if (mediaType == MediaStore.Files.FileColumns.MEDIA_TYPE_IMAGE) {
+                            ContentUris.withAppendedId(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, id)
+                        } else {
+                            ContentUris.withAppendedId(collection, id)
+                        }
+                        out.add(uri.toString())
+                    }
+                }
+            } catch (_: Exception) {}
+
+            // 3. Direct filesystem fallback when media permission is granted (catches unindexed files)
+            if (hasPerm) {
+                try {
+                    @Suppress("DEPRECATION")
+                    val pmDir = File(
+                        Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_PICTURES),
+                        "Photon Meteor/PMCamera",
+                    )
+                    if (pmDir.isDirectory) {
+                        val unindexedPaths = ArrayList<String>()
+                        val files = pmDir.listFiles()?.sortedByDescending { it.lastModified() } ?: emptyList()
+                        for (f in files) {
+                            if (!f.isFile || f.length() <= 0L) continue
+                            val name = f.name
+                            if (name.startsWith(".")) continue
+                            val ext = name.substringAfterLast('.', "").lowercase()
+                            if (ext !in supportedExts) continue
+                            if (seenNames.add(name.trim().lowercase())) {
+                                unindexedPaths.add(f.absolutePath)
+                                out.add(f.absolutePath)
+                            }
+                        }
+                        if (unindexedPaths.isNotEmpty()) {
+                            MediaScannerConnection.scanFile(
+                                applicationContext,
+                                unindexedPaths.toTypedArray(),
+                                null,
+                                null,
+                            )
+                        }
+                    }
+                } catch (_: Exception) {}
+            }
+        }
+        return out
+    }
+
+    private fun decodeHeicFileToPng(srcPath: String, destPath: String) {
+        val srcFile = File(srcPath)
+        if (!srcFile.exists()) {
+            throw IllegalArgumentException("Source HEIC file does not exist: $srcPath")
+        }
+        val bitmap: Bitmap = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            val source = ImageDecoder.createSource(srcFile)
+            ImageDecoder.decodeBitmap(source) { decoder, _, _ ->
+                decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
+                decoder.isMutableRequired = false
+            }
+        } else {
+            BitmapFactory.decodeFile(srcPath)
+                ?: throw IllegalStateException("BitmapFactory failed to decode HEIC: $srcPath")
+        }
+        try {
+            val destFile = File(destPath)
+            destFile.parentFile?.mkdirs()
+            val tmpFile = File("$destPath.tmp")
+            FileOutputStream(tmpFile).use { fos ->
+                if (!bitmap.compress(Bitmap.CompressFormat.PNG, 100, fos)) {
+                    throw IllegalStateException("PNG compression failed for $destPath")
+                }
+                fos.flush()
+            }
+            if (destFile.exists()) {
+                destFile.delete()
+            }
+            if (!tmpFile.renameTo(destFile)) {
+                tmpFile.copyTo(destFile, overwrite = true)
+                tmpFile.delete()
+            }
+        } finally {
+            bitmap.recycle()
         }
     }
 }

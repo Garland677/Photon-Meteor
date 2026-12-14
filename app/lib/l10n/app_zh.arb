@@ -15,7 +15,6 @@
   "shareInboxTitle": "外部系统分享接入",
   "shareInboxEmpty": "暂未收到外部分享文件。在 Android 上可直接从其他软件分享照片或 RAW 到光子流星开始编辑。",
   "refreshProbe": "重新探测 GPU",
-
   "openFileBtn": "照片",
   "openSampleRiceBtn": "参考",
   "backHome": "主页",
@@ -28,7 +27,6 @@
   "sbsCompare": "并排对比",
   "sbsOriginalLabel": "原图",
   "sbsPreviewLabel": "预览",
-
   "tabInput": "还原",
   "tabLayers": "成像",
   "tabPrint": "投影",
@@ -36,7 +34,6 @@
   "resetSectionImaging": "重置成像",
   "resetSectionProjection": "重置投影",
   "resetConfirmHint": "再次点击确认重置",
-
   "inputMeteringMode": "光强测光",
   "modeInputManual": "原始光强",
   "exposureEv": "光强 (EV)",
@@ -44,8 +41,7 @@
   "wbTint": "色调",
   "highlights": "高光补偿",
   "shadows": "阴影补偿",
-  "lumaCurve": "明度曲线",
-
+  "lumaCurve": "能量曲线",
   "totalSourceCoverage": "总来源波长覆盖",
   "lightTopHint": "光线自上方进入，逐层穿透",
   "addChromogenicLayer": "+ 显色层",
@@ -60,7 +56,6 @@
   "layerMoveUp": "上移层",
   "layerMoveDown": "下移层",
   "originalPreviewBadge": "原图",
-
   "sourceWavelengths": "来源波长 (W)",
   "addWavelength": "+ 添加波长",
   "wavelengthNm": "中心波长 (nm)",
@@ -77,18 +72,19 @@
   "inhibitionAdjacent": "邻层抑制",
   "inhibitionCross": "跨层抑制",
   "vDirStrength": "显色抑制",
-  "vDirTolerance": "显色容差",
+  "vDirTolerance": "D显色容差",
+  "textureActivation": "纹理激活",
+  "textureControl": "纹理控制",
+  "sensitivityCurve": "感光曲线",
   "curveA": "曲线 A（光强输出）",
   "curveB": "曲线 B（输出颜色）",
   "curveAShort": "A",
   "curveBShort": "B",
   "outputSoftness": "输出波长柔性",
   "gain": "增益",
-
   "filterCurve": "滤色吸收曲线",
   "scattering": "散射",
   "reflection": "反射",
-
   "autoExposureMode": "自动曝光标定",
   "modeFollowRestore": "沿用还原",
   "modeVirtualGreyCard": "中灰感知",
@@ -113,13 +109,14 @@
   "distortionDetected": "已识别内嵌畸变数据",
   "distortionNone": "未检测到内嵌畸变",
   "outputColorSpace": "输出色彩空间",
-
   "curveConfirm": "确认",
   "curveCancel": "取消",
   "curveReset": "重置",
-
   "presetNaturalName": "自然",
   "presetHighContrastFilmName": "胶片",
+  "presetTomatoSoupName": "番茄汤",
+  "presetGlassRoomName": "玻璃房",
+  "presetIndikaName": "印蒂卡",
   "filmModalTitle": "封装光片",
   "presetNameHint": "输入预设名称",
   "saveCurrentAsPreset": "导出并保存 .pm",
@@ -130,14 +127,19 @@
   "deleteConfirmHint": "再次点击确认删除",
   "builtinPresetTag": "内置",
   "exportPendingTip": "导出完成",
-
-  "libraryEmptyTitle": "暂未导入照片",
+  "libraryEmptyTitle": "暂无照片",
   "libraryEmptySubtitle": "导入照片不会产生原图副本；在此删除仅删除编辑记录，绝不影响原图。",
   "selectMode": "多选",
   "cancelSelect": "返回",
   "invertSelection": "反选",
   "selectedCount": "已选 {count} 项",
-  "@selectedCount": { "placeholders": { "count": { "type": "int" } } },
+  "@selectedCount": {
+    "placeholders": {
+      "count": {
+        "type": "int"
+      }
+    }
+  },
   "copyEdits": "复制编辑",
   "pasteEdits": "粘贴编辑",
   "applyFilm": "应用光片",
@@ -148,9 +150,14 @@
   "pasteSectionsTitle": "选择要粘贴的分区",
   "originalMissingTitle": "原图文件丢失",
   "originalMissingBody": "找不到或无法读取原图文件，已拒绝打开：\n{path}",
-  "@originalMissingBody": { "placeholders": { "path": { "type": "String" } } },
+  "@originalMissingBody": {
+    "placeholders": {
+      "path": {
+        "type": "String"
+      }
+    }
+  },
   "okBtn": "确定",
-
   "exportDialogTitle": "导出照片",
   "exportFormatLabel": "导出格式",
   "exportQualityLabel": "图像质量",
@@ -160,18 +167,41 @@
   "exportChangeFolder": "自选目录",
   "exportStart": "开始导出",
   "exportingProgress": "正在导出 {done}/{total}...",
-  "@exportingProgress": { "placeholders": { "done": { "type": "int" }, "total": { "type": "int" } } },
+  "@exportingProgress": {
+    "placeholders": {
+      "done": {
+        "type": "int"
+      },
+      "total": {
+        "type": "int"
+      }
+    }
+  },
   "exportSuccessMsg": "已成功导出 {count} 张照片到 {dest}",
-  "@exportSuccessMsg": { "placeholders": { "count": { "type": "int" }, "dest": { "type": "String" } } },
+  "@exportSuccessMsg": {
+    "placeholders": {
+      "count": {
+        "type": "int"
+      },
+      "dest": {
+        "type": "String"
+      }
+    }
+  },
   "importedSharedPhotosMsg": "已导入 {count} 张照片，请选择一张开始编辑",
-  "@importedSharedPhotosMsg": { "placeholders": { "count": { "type": "int" } } },
+  "@importedSharedPhotosMsg": {
+    "placeholders": {
+      "count": {
+        "type": "int"
+      }
+    }
+  },
   "previewQualityLabel": "预览质量",
   "previewQualityPerformance": "极速 (540px)",
   "previewQualityBalanced": "均衡 (768px)",
   "previewQualityHigh": "高清 (1280px)",
   "previewQualityUltra": "超清 (1920px)",
   "previewQualityHint": "仅影响编辑预览分辨率与流畅度，不影响导出画质",
-
   "finishEditingTitle": "结束编辑",
   "finishEditingPrompt": "是否保存当前编辑？",
   "finishCancel": "取消",
@@ -186,18 +216,36 @@
   "presetNameEmptyError": "名称不能为空",
   "presetNameDuplicateError": "该封装光片名称已存在，请更换名称",
   "presetExportSuccessMsg": "已保存光片到 {dest}",
-  "@presetExportSuccessMsg": { "placeholders": { "dest": { "type": "String" } } },
+  "@presetExportSuccessMsg": {
+    "placeholders": {
+      "dest": {
+        "type": "String"
+      }
+    }
+  },
+  "presetExportFileFailedMsg": "已保存至软件内，但导出光片文件失败：{reason}",
+  "@presetExportFileFailedMsg": {
+    "placeholders": {
+      "reason": {
+        "type": "String"
+      }
+    }
+  },
   "pixelBinningLabel": "像素合并",
   "pixelBinningOriginal": "原始",
-  "pixelBinning2x2": "四合一",
-  "pixelBinning3x3": "九合一",
-  "pixelBinning4x4": "十六合一",
+  "pixelBinning2x2": "1/4",
+  "pixelBinning3x3": "1/9",
+  "pixelBinning4x4": "1/16",
   "defaultBinningLabel": "默认分辨率 (像素合并)",
-  "defaultBinningAuto12Mp": "自动 (≥1200 万像素默认四合一)",
+  "defaultBinningAuto12Mp": "自动 (>1250 万像素默认 1/4)",
   "defaultBinningHint": "设置新导入照片的初始还原像素合并倍率，编辑时可随时更改",
   "spectralInitTitle": "全光谱自适应初始化",
   "spectralInitStyleLabel": "风格",
   "generateLightplateBtn": "拼装",
+  "assembleLightplateTitle": "拼装光片",
+  "assembleLightplatePrompt": "进一步调整光片细节，除撤销外无法返回拼装前的状态。",
+  "clearTemporaryLightplates": "清空临时光片",
+  "clearTemporaryLightplatesConfirmHint": "再次点击确认清空",
   "spectralPointSense": "感色点",
   "spectralPointExclude": "排斥点",
   "spectralExcludeSectionTitle": "排斥波段",
@@ -208,6 +256,101 @@
   "presetOverwriteBtn": "覆盖",
   "presetNameOverwriteHint": "已存在同名封装光片，点击覆盖将替换应用内原光片",
   "presetNameBuiltinConflictError": "不能与内置光片重名",
-  "windowsLightplateDirLabel": "封装光片保存位置",
-  "windowsLightplateDirReset": "恢复默认"
+  "windowsLightplateDirLabel": "导出位置",
+  "windowsLightplateDirReset": "恢复默认",
+  "curveSnapLabel": "吸附",
+  "residualLightBadge": "余光 · {layerName}",
+  "@residualLightBadge": {
+    "placeholders": {
+      "layerName": {
+        "type": "String"
+      }
+    }
+  },
+  "residualBottomBadge": "穿透全部层余光",
+  "themeSystem": "系统",
+  "selectAll": "全选",
+  "importingTitle": "正在导入",
+  "importingProgress": "正在导入 {done} / {total}",
+  "@importingProgress": {
+    "placeholders": {
+      "done": {
+        "type": "int"
+      },
+      "total": {
+        "type": "int"
+      }
+    }
+  },
+  "presetPreviewSourceLabel": "封面预览图",
+  "presetPreviewReference": "参考图",
+  "presetPreviewCurrentPhoto": "当前图片",
+  "presetInvalidPngError": "该 PNG 图片不包含光片数据",
+  "exportQueueNotificationTitle": "光子流星正在导出",
+  "exportQueueNotificationBody": "剩余 {count} 张待导出",
+  "@exportQueueNotificationBody": {
+    "placeholders": {
+      "count": {
+        "type": "int"
+      }
+    }
+  },
+  "exportQueuedMsg": "已加入后台导出队列（{count} 张）",
+  "@exportQueuedMsg": {
+    "placeholders": {
+      "count": {
+        "type": "int"
+      }
+    }
+  },
+  "cameraPermissionDenied": "需要相机权限才能使用拍摄功能",
+  "cameraExportSettingsTitle": "相机导出设置",
+  "cameraButtonTooltip": "相机",
+  "versionSelectBtn": "选择版本",
+  "versionSelectTitle": "选择版本",
+  "versionStatusUpToDate": "已是最新版",
+  "versionStatusUpdateAvailable": "可以更新",
+  "versionStatusConnectionFailed": "无法连接至Github",
+  "versionDownloadBtn": "下载",
+  "versionCurrentTag": "当前",
+  "versionRetryBtn": "重试",
+  "versionEmptyList": "暂无可用版本",
+  "versionDownloadFailed": "下载或更新失败",
+  "cameraExportPixelsLabel": "导出像素",
+  "cameraExportPixelsNone": "无",
+  "cameraExportPixelsHalf": "半",
+  "cameraExportPixelsFull": "全",
+  "cameraSettingsResetLabel": "重置相机设置",
+  "cameraFlashNoHardware": "当前镜头不支持闪光灯",
+  "versionReleaseNotesEmpty": "暂无更新说明",
+  "versionCancelTooltip": "取消",
+  "versionUpdateSuccessTitle": "更新成功",
+  "versionUpdateSuccessBody": "已成功更新至版本 {version}",
+  "@versionUpdateSuccessBody": {
+    "placeholders": {
+      "version": {
+        "type": "String"
+      }
+    }
+  },
+  "versionUpdateFailedTitle": "更新失败",
+  "versionUpdateFailedBody": "更新至版本 {version} 失败：{reason}",
+  "@versionUpdateFailedBody": {
+    "placeholders": {
+      "version": {
+        "type": "String"
+      },
+      "reason": {
+        "type": "String"
+      }
+    }
+  },
+  "versionUpdateFailedBodyNoReason": "更新至版本 {version} 失败，请稍后重试。",
+  "@versionUpdateFailedBodyNoReason": {
+    "placeholders": {
+      "version": {
+        "type": "String"
+      }
+    }
+  }
 }

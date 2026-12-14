@@ -1,5 +1,5 @@
 param(
-    [string]$Version = "1.0.0",
+    [string]$Version = "",
     [ValidateSet("all", "android", "windows")]
     [string]$Target = "all",
     [switch]$SkipBuild,
@@ -10,6 +10,19 @@ param(
 $ErrorActionPreference = "Stop"
 $Root = Split-Path -Parent $PSScriptRoot
 Set-Location $Root
+
+if ([string]::IsNullOrWhiteSpace($Version)) {
+    $PubspecPath = Join-Path $Root "app\pubspec.yaml"
+    if (-not (Test-Path $PubspecPath)) {
+        throw "app/pubspec.yaml not found and -Version was not provided."
+    }
+    $pubspecRaw = Get-Content -Path $PubspecPath -Raw
+    if ($pubspecRaw -match '(?m)^version:\s*([0-9]+\.[0-9]+\.[0-9]+)') {
+        $Version = $matches[1]
+    } else {
+        throw "Could not parse 'version: x.y.z' from app/pubspec.yaml. Pass -Version explicitly."
+    }
+}
 
 # Process-scoped environment setup (does not touch Windows registry)
 $CargoBin = Join-Path $env:USERPROFILE ".cargo\bin"
