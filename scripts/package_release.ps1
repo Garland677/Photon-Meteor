@@ -113,8 +113,10 @@ if (-not $SkipBuild) {
 
     if (-not $SkipTests) {
         Write-Host "=== Running Rust workspace unit tests ==="
-        cargo test --manifest-path (Join-Path $Root "rust\Cargo.toml")
-        Assert-LastExit "cargo test"
+        cargo test --manifest-path (Join-Path $Root "rust\Cargo.toml") -p photon_core -p photon_ffi
+        Assert-LastExit "cargo test (core/ffi)"
+        cargo test --manifest-path (Join-Path $Root "rust\Cargo.toml") -p photon_gpu -- --test-threads=1
+        Assert-LastExit "cargo test (gpu)"
     }
 
     Push-Location (Join-Path $Root "rust")

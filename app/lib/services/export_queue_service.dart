@@ -156,15 +156,9 @@ class ExportQueueService {
     _unthrottleTimer = null;
     if (active) {
       PhotonBridge.instance.setBackgroundThrottle(true);
-    } else if (deferUnthrottle && (pendingCount.value > 0 || _running)) {
-      // Brief grace window when leaving camera so Camera2 HAL teardown and HomePage
-      // transition settle before Rust background HDR merges lift thread throttling.
-      _unthrottleTimer = Timer(const Duration(milliseconds: 600), () {
-        if (!_cameraActive) {
-          PhotonBridge.instance.setBackgroundThrottle(false);
-        }
-      });
     } else {
+      // Lift background throttling immediately once camera is no longer active so
+      // queued exports & merges run at full speed without artificial 600ms lag.
       PhotonBridge.instance.setBackgroundThrottle(false);
     }
   }
@@ -214,11 +208,11 @@ class ExportQueueService {
         while (_captureInProgress) {
           await Future<void>.delayed(const Duration(milliseconds: 120));
         }
-        // Keep queue running continuously (never suspend) with a brief breather between tasks while camera is active.
+        // Keep queue running continuously (never suspend) with a 1-frame breather while camera is active.
         if (_cameraActive) {
-          await Future<void>.delayed(const Duration(milliseconds: 120));
+          await Future<void>.delayed(const Duration(milliseconds: 16));
           while (_captureInProgress) {
-            await Future<void>.delayed(const Duration(milliseconds: 120));
+            await Future<void>.delayed(const Duration(milliseconds: 60));
           }
         }
         if (_queue.isEmpty) break;
@@ -247,9 +241,7 @@ class ExportQueueService {
             if (current.prepareItem != null) {
               try {
                 activeItem = await current.prepareItem!(activeItem);
-                final list = await LibraryStore.instance.loadAll();
-                final next = list.map((e) => e.id == activeItem.id ? activeItem : e).toList();
-                await LibraryStore.instance.saveAll(next);
+                await LibraryStore.instance.updateItem(activeItem.id, (_) => activeItem);
                 current.onItemUpdated?.call(activeItem);
               } finally {
                 final c = _prepareCompleters.remove(current.item.id);
@@ -257,6 +249,10 @@ class ExportQueueService {
                   c.complete();
                 }
               }
+            }
+            String? fusedThumbPath;
+            if (!current.skipExport && current.refreshThumbnailAfter) {
+              fusedThumbPath = await LibraryStore.instance.allocateThumbnailPath(activeItem.id);
             }
             if (!current.skipExport) {
               final exportItem = current.exportBinningOverride != null
@@ -272,20 +268,40 @@ class ExportQueueService {
                 item: exportItem,
                 settings: current.settings,
                 readableSourceOverride: current.readableSourceOverride,
+                thumbnailPath: fusedThumbPath,
+                thumbnailMaxEdge: fusedThumbPath != null ? 380 : null,
               );
             }
             if (current.refreshThumbnailAfter) {
               final oldThumb = activeItem.thumbnailPath;
-              final refreshed = await LibraryStore.instance.refreshThumbnail(
-                activeItem,
-                readableSourceOverride: current.readableSourceOverride,
-                deleteOldImmediately: false,
-              );
+              PhotoLibraryItem refreshed = activeItem;
+              if (fusedThumbPath != null) {
+                final fusedFile = File(fusedThumbPath);
+                if (await fusedFile.exists() && await fusedFile.length() > 0) {
+                  refreshed = activeItem.copyWith(thumbnailPath: fusedThumbPath);
+                } else {
+                  if (await fusedFile.exists()) {
+                    try { await fusedFile.delete(); } catch (_) {}
+                  }
+                  refreshed = await LibraryStore.instance.refreshThumbnail(
+                    activeItem,
+                    readableSourceOverride: current.readableSourceOverride,
+                    deleteOldImmediately: false,
+                  );
+                }
+              } else {
+                refreshed = await LibraryStore.instance.refreshThumbnail(
+                  activeItem,
+                  readableSourceOverride: current.readableSourceOverride,
+                  deleteOldImmediately: false,
+                );
+              }
               if (refreshed.thumbnailPath != null &&
                   refreshed.thumbnailPath != oldThumb) {
-                final list = await LibraryStore.instance.loadAll();
-                final next = list.map((e) => e.id == refreshed.id ? refreshed : e).toList();
-                await LibraryStore.instance.saveAll(next);
+                await LibraryStore.instance.updateItem(
+                  refreshed.id,
+                  (cur) => cur.copyWith(thumbnailPath: refreshed.thumbnailPath),
+                );
                 current.onItemUpdated?.call(refreshed);
                 // Defer deletion of the previous quick-preview PNG until after UI widgets
                 // have swapped to the newly rendered thumbnail, preventing blank flicker.
@@ -302,8 +318,8 @@ class ExportQueueService {
               }
             }
           }
-        } catch (e) {
-          debugPrint('[ExportQueueService] export failed for ${current.item.displayName}: $e');
+        } catch (e, st) {
+          debugPrint('[ExportQueueService] export failed for ${current.item.displayName}: $e\n$st');
         } finally {
           final c = _prepareCompleters.remove(current.item.id);
           if (c != null && !c.isCompleted) {

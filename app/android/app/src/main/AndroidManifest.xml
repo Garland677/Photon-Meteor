@@ -15,6 +15,7 @@
     <application
         android:label="@string/app_name"
         android:name="${applicationName}"
+        android:largeHeap="true"
         android:icon="@mipmap/ic_launcher">
         <provider
             android:name="androidx.core.content.FileProvider"

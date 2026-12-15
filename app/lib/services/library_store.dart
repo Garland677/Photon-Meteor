@@ -105,11 +105,26 @@ class LibraryStore {
   LibraryStore._();
   static final LibraryStore instance = LibraryStore._();
 
-  Future<void> _saveQueue = Future<void>.value();
+  Future<void> _ioQueue = Future<void>.value();
+  Directory? _overrideStorageDir;
+
+  /// Overrides the storage directory for unit tests. Pass null to restore default.
+  void setTestStorageDir(Directory? dir) {
+    _overrideStorageDir = dir;
+    _ioQueue = Future<void>.value();
+  }
+
+  Future<T> _enqueueIo<T>(Future<T> Function() action) {
+    final prev = _ioQueue;
+    final next = prev.catchError((_) {}).then((_) => action());
+    _ioQueue = next.then<void>((_) {}, onError: (_) {});
+    return next;
+  }
 
   Future<File> _indexFile() async {
-    final docDir = await getApplicationDocumentsDirectory();
-    final folder = Directory('${docDir.path}${Platform.pathSeparator}photon_meteor');
+    final override = _overrideStorageDir;
+    final folder = override ??
+        Directory('${(await getApplicationDocumentsDirectory()).path}${Platform.pathSeparator}photon_meteor');
     if (!await folder.exists()) {
       await folder.create(recursive: true);
     }
@@ -131,36 +146,149 @@ class LibraryStore {
     return sorted;
   }
 
-  Future<List<PhotoLibraryItem>> loadAll() async {
+  List<PhotoLibraryItem>? _tryParseLibraryJson(String raw) {
+    if (raw.trim().isEmpty) return null;
     try {
-      final file = await _indexFile();
-      if (!await file.exists()) return [];
-      final raw = await file.readAsString();
-      final decoded = jsonDecode(raw) as List<dynamic>;
+      final decoded = jsonDecode(raw);
+      if (decoded is! List<dynamic>) return null;
       final list = decoded
           .map((e) => PhotoLibraryItem.fromJson(e as Map<String, dynamic>))
           .toList();
       return sortByRecent(list);
     } catch (_) {
-      return [];
+      return null;
     }
+  }
+
+  Future<void> _atomicReplaceFile(File tmp, File target) async {
+    try {
+      await tmp.rename(target.path);
+      return;
+    } catch (_) {
+      // On Windows, File.rename may fail if target exists; .bak is already flushed.
+      if (await target.exists()) {
+        await target.delete();
+      }
+      await tmp.rename(target.path);
+    }
+  }
+
+  Future<void> _saveAllUnlocked(List<PhotoLibraryItem> items) async {
+    final file = await _indexFile();
+    final tmp = File('${file.path}.tmp');
+    final bak = File('${file.path}.bak');
+    final bakTmp = File('${file.path}.bak.tmp');
+
+    final payload = jsonEncode(items.map((e) => e.toJson()).toList());
+    await tmp.writeAsString(payload, flush: true);
+    if (!await tmp.exists() || await tmp.length() == 0) {
+      throw StateError('LibraryStore temporary file write produced empty file');
+    }
+
+    // Preserve previous valid library.json into library.json.bak before replacing.
+    if (await file.exists()) {
+      try {
+        final prevRaw = await file.readAsString();
+        if (_tryParseLibraryJson(prevRaw) != null) {
+          await bakTmp.writeAsString(prevRaw, flush: true);
+          await _atomicReplaceFile(bakTmp, bak);
+        }
+      } catch (_) {}
+    }
+
+    await _atomicReplaceFile(tmp, file);
+  }
+
+  Future<List<PhotoLibraryItem>> _loadAllUnlocked() async {
+    final file = await _indexFile();
+    final tmp = File('${file.path}.tmp');
+    final bak = File('${file.path}.bak');
+
+    Future<List<PhotoLibraryItem>?> readCandidate(File f) async {
+      try {
+        if (!await f.exists()) return null;
+        final raw = await f.readAsString();
+        return _tryParseLibraryJson(raw);
+      } catch (_) {
+        return null;
+      }
+    }
+
+    final primary = await readCandidate(file);
+    if (primary != null) {
+      return primary;
+    }
+
+    // 3-tier crash recovery: try .tmp (crash mid-rename) then .bak (last known good).
+    final fromTmp = await readCandidate(tmp);
+    if (fromTmp != null) {
+      try {
+        await _saveAllUnlocked(fromTmp);
+      } catch (_) {}
+      return fromTmp;
+    }
+
+    final fromBak = await readCandidate(bak);
+    if (fromBak != null) {
+      try {
+        await _saveAllUnlocked(fromBak);
+      } catch (_) {}
+      return fromBak;
+    }
+
+    // Preserve corrupt primary file for forensics instead of silently deleting it.
+    if (await file.exists()) {
+      try {
+        final corrupt = File('${file.path}.corrupt.${DateTime.now().millisecondsSinceEpoch}');
+        await file.copy(corrupt.path);
+      } catch (_) {}
+    }
+    return [];
+  }
+
+  Future<List<PhotoLibraryItem>> loadAll() {
+    return _enqueueIo(_loadAllUnlocked);
   }
 
   Future<void> saveAll(List<PhotoLibraryItem> items) {
     final snapshot = List<PhotoLibraryItem>.from(items);
-    _saveQueue = _saveQueue.then((_) async {
-      final file = await _indexFile();
-      final tmp = File('${file.path}.tmp');
-      await tmp.writeAsString(
-        jsonEncode(snapshot.map((e) => e.toJson()).toList()),
-        flush: true,
-      );
-      if (await file.exists()) {
-        await file.delete();
+    return _enqueueIo(() => _saveAllUnlocked(snapshot));
+  }
+
+  /// Atomically inserts or replaces [item] by id inside the serialized I/O queue,
+  /// preventing concurrent read-modify-write races from wiping existing library entries.
+  Future<List<PhotoLibraryItem>> upsertItem(PhotoLibraryItem item) {
+    return _enqueueIo(() async {
+      final existing = await _loadAllUnlocked();
+      final idx = existing.indexWhere((e) => e.id == item.id);
+      final next = List<PhotoLibraryItem>.from(existing);
+      if (idx >= 0) {
+        next[idx] = item;
+      } else {
+        next.insert(0, item);
       }
-      await tmp.rename(file.path);
+      final sorted = sortByRecent(next);
+      await _saveAllUnlocked(sorted);
+      return sorted;
     });
-    return _saveQueue;
+  }
+
+  /// Atomically updates the item matching [id] inside the serialized I/O queue.
+  /// Returns the updated item if found, or null if absent.
+  Future<PhotoLibraryItem?> updateItem(
+    String id,
+    PhotoLibraryItem Function(PhotoLibraryItem current) updater,
+  ) {
+    return _enqueueIo(() async {
+      final existing = await _loadAllUnlocked();
+      final idx = existing.indexWhere((e) => e.id == id);
+      if (idx < 0) return null;
+      final updated = updater(existing[idx]);
+      final next = List<PhotoLibraryItem>.from(existing);
+      next[idx] = updated;
+      await _saveAllUnlocked(sortByRecent(next));
+      return updated;
+    });
   }
 
   static const _rawExtensions = {
@@ -478,6 +606,11 @@ class LibraryStore {
     }
   }
 
+  Future<String> allocateThumbnailPath(String itemId) async {
+    final thumbDir = await _thumbDir();
+    return '${thumbDir.path}${Platform.pathSeparator}${itemId}_${DateTime.now().millisecondsSinceEpoch}.png';
+  }
+
   Future<PhotoLibraryItem> refreshThumbnail(
     PhotoLibraryItem item, {
     String? readableSourceOverride,
@@ -493,8 +626,7 @@ class LibraryStore {
         readable = await StorageService.instance.resolveReadablePath(item.sourcePath);
       }
       if (readable.isEmpty) return item;
-      final thumbDir = await _thumbDir();
-      final outPng = '${thumbDir.path}${Platform.pathSeparator}${item.id}_${DateTime.now().millisecondsSinceEpoch}.png';
+      final outPng = await allocateThumbnailPath(item.id);
       final docJson = item.document.toJsonString();
       final res = await PhotonWorker.instance.renderThumbnailPng(
         srcPath: readable,

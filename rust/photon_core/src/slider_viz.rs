@@ -531,8 +531,8 @@ fn compute_bypass_base_field_with_ew(
     let pwu = w as usize;
     let phu = h as usize;
     let rad: isize = if pwu * phu == 1 { 0 } else { 1 };
-    let inv_2sig_sp = 1.0 / (2.0 * 1.4 * 1.4);
-    let inv_2sig_rg = 1.0 / (2.0 * 0.65 * 0.65);
+    let inv_2sig_sp = 1.0 / (2.0 * 2.0 * 2.0);
+    let inv_2sig_rg = 1.0 / (2.0 * 0.90 * 0.90);
     let eps_floor = 0.002 * ref_e.max(1e-6);
 
     // Precompute spatial 3x3 Gaussian LUT and per-pixel log energy
@@ -574,8 +574,8 @@ fn compute_bypass_base_field_with_ew(
             let avg_s = acc_s / w_sum.max(1e-6);
             if avg_s > 1e-7 {
                 let r = avg_s / (avg_s + avg_w + eps_floor);
-                let u_k = (2.0 * r).clamp(0.0, 1.0);
-                let g = (u_k * u_k) / (u_k * u_k + (1.0 - u_k) * (1.0 - u_k) * 0.55 + 1e-6);
+                let u_k = (1.35 * r).clamp(0.0, 1.0);
+                let g = (u_k * u_k) / (u_k * u_k + (1.0 - u_k) * (1.0 - u_k) * 1.15 + 1e-6);
                 out[c_idx] = g.clamp(0.0, 1.0);
             }
         }

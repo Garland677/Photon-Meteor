@@ -535,7 +535,7 @@ pub fn evaluate_stray_light_weights(
     // One-sided C1 smooth hermite ramp over a fixed normalized bandwidth width (0.18) so that
     // advancing stray_tolerance from 0 -> 0.001 grows continuously from 0 as O(tol^2) with zero jump.
     let tau = (1.0 - tol).clamp(0.0, 1.0);
-    const STRAY_RAMP_WIDTH: f32 = 0.18;
+    const STRAY_RAMP_WIDTH: f32 = 0.32;
     let full_t = ((tol - 0.92) / 0.08).clamp(0.0, 1.0);
     let full_blend = full_t * full_t * (3.0 - 2.0 * full_t);
     for b in 0..NUM_BANDS {

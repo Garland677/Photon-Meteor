@@ -1,7 +1,5 @@
 use std::collections::BinaryHeap;
 use std::cmp::Reverse;
-use std::f32::consts::PI;
-use std::sync::OnceLock;
 
 use rayon::prelude::*;
 
@@ -44,22 +42,51 @@ const ZIGZAG: [usize; 64] = [
     53, 60, 61, 54, 47, 55, 62, 63,
 ];
 
-fn dct_cos_table() -> &'static [[f32; 8]; 8] {
-    static TABLE: OnceLock<[[f32; 8]; 8]> = OnceLock::new();
-    TABLE.get_or_init(|| {
-        let mut t = [[0.0_f32; 8]; 8];
-        for u in 0..8 {
-            let alpha = if u == 0 {
-                (1.0_f32 / 8.0).sqrt()
-            } else {
-                (2.0_f32 / 8.0).sqrt()
-            };
-            for x in 0..8 {
-                t[u][x] = alpha * (((2 * x + 1) as f32) * (u as f32) * PI / 16.0).cos();
-            }
-        }
-        t
-    })
+#[inline(always)]
+fn dct1d_8_cols_fwd(v: &mut [[f32; 8]; 8]) {
+    const INV_SQRT8: f32 = std::f32::consts::FRAC_1_SQRT_2 * 0.5;
+    const C1: f32 = 0.9807852804;
+    const S1: f32 = 0.1950903220;
+    const C2: f32 = 0.9238795325;
+    const S2: f32 = 0.3826834324;
+    const C3: f32 = 0.8314696123;
+    const S3: f32 = 0.5555702330;
+
+    for col in 0..8 {
+        let x0 = v[0][col];
+        let x1 = v[1][col];
+        let x2 = v[2][col];
+        let x3 = v[3][col];
+        let x4 = v[4][col];
+        let x5 = v[5][col];
+        let x6 = v[6][col];
+        let x7 = v[7][col];
+
+        let e0 = x0 + x7;
+        let e1 = x1 + x6;
+        let e2 = x2 + x5;
+        let e3 = x3 + x4;
+
+        let o0 = x0 - x7;
+        let o1 = x1 - x6;
+        let o2 = x2 - x5;
+        let o3 = x3 - x4;
+
+        let p0 = e0 + e3;
+        let p1 = e1 + e2;
+        let p2 = e1 - e2;
+        let p3 = e0 - e3;
+
+        v[0][col] = (p0 + p1) * INV_SQRT8;
+        v[4][col] = (p0 - p1) * INV_SQRT8;
+        v[2][col] = (p3 * C2 + p2 * S2) * 0.5;
+        v[6][col] = (p3 * S2 - p2 * C2) * 0.5;
+
+        v[1][col] = (o0 * C1 + o1 * C3 + o2 * S3 + o3 * S1) * 0.5;
+        v[3][col] = (o0 * C3 - o1 * S1 - o2 * C1 - o3 * S3) * 0.5;
+        v[5][col] = (o0 * S3 - o1 * C1 + o2 * S1 + o3 * C3) * 0.5;
+        v[7][col] = (o0 * S1 - o1 * S3 + o2 * C3 - o3 * C1) * 0.5;
+    }
 }
 
 fn scale_qtable(base: &[u8; 64], quality: u8) -> [u8; 64] {
@@ -74,35 +101,31 @@ fn scale_qtable(base: &[u8; 64], quality: u8) -> [u8; 64] {
 }
 
 #[inline]
-fn fdct_quant_zigzag(block: &[f32; 64], inv_q: &[f32; 64], cos_t: &[[f32; 8]; 8]) -> [i16; 64] {
-    let mut tmp = [0.0_f32; 64];
+fn fdct_quant_zigzag(block: &[f32; 64], inv_q: &[f32; 64]) -> [i16; 64] {
+    let mut m = [[0.0_f32; 8]; 8];
     for r in 0..8 {
-        let row = &block[r * 8..r * 8 + 8];
-        for v in 0..8 {
-            let cv = &cos_t[v];
-            tmp[r * 8 + v] = row[0] * cv[0]
-                + row[1] * cv[1]
-                + row[2] * cv[2]
-                + row[3] * cv[3]
-                + row[4] * cv[4]
-                + row[5] * cv[5]
-                + row[6] * cv[6]
-                + row[7] * cv[7];
+        let off = r * 8;
+        m[0][r] = block[off];
+        m[1][r] = block[off + 1];
+        m[2][r] = block[off + 2];
+        m[3][r] = block[off + 3];
+        m[4][r] = block[off + 4];
+        m[5][r] = block[off + 5];
+        m[6][r] = block[off + 6];
+        m[7][r] = block[off + 7];
+    }
+    dct1d_8_cols_fwd(&mut m);
+    let mut t = [[0.0_f32; 8]; 8];
+    for u in 0..8 {
+        for r in 0..8 {
+            t[r][u] = m[u][r];
         }
     }
+    dct1d_8_cols_fwd(&mut t);
+
     let mut coeff = [0.0_f32; 64];
     for u in 0..8 {
-        let cu = &cos_t[u];
-        for v in 0..8 {
-            coeff[u * 8 + v] = tmp[v] * cu[0]
-                + tmp[8 + v] * cu[1]
-                + tmp[16 + v] * cu[2]
-                + tmp[24 + v] * cu[3]
-                + tmp[32 + v] * cu[4]
-                + tmp[40 + v] * cu[5]
-                + tmp[48 + v] * cu[6]
-                + tmp[56 + v] * cu[7];
-        }
+        coeff[u * 8..u * 8 + 8].copy_from_slice(&t[u]);
     }
     let mut zz = [0_i16; 64];
     for k in 0..64 {
@@ -400,8 +423,106 @@ impl JpegBitWriter {
     }
 }
 
-/// Encodes an RGBA8 image into a compact baseline JPEG using standard 4:2:0 chroma subsampling
-/// and two-pass optimal Huffman tables.
+#[inline]
+fn encode_one_mcu_blocks(
+    rgba8: &[u8],
+    wu: usize,
+    hu: usize,
+    y_base: usize,
+    x_base: usize,
+    interior: bool,
+    inv_qy: &[f32; 64],
+    inv_qc: &[f32; 64],
+) -> [[i16; 64]; 6] {
+    let mut y_blocks = [[0.0_f32; 64]; 4];
+    let mut cb_full = [0.0_f32; 256];
+    let mut cr_full = [0.0_f32; 256];
+
+    if interior {
+        for dy in 0..16 {
+            let py = y_base + dy;
+            let row_slice = &rgba8[(py * wu + x_base) * 4..(py * wu + x_base + 16) * 4];
+            let by = dy >> 3;
+            let ry = (dy & 7) << 3;
+            let cb_row = &mut cb_full[dy * 16..dy * 16 + 16];
+            let cr_row = &mut cr_full[dy * 16..dy * 16 + 16];
+            for dx in 0..16 {
+                let p = dx * 4;
+                let r = row_slice[p] as f32;
+                let g = row_slice[p + 1] as f32;
+                let b = row_slice[p + 2] as f32;
+                let b_idx = by * 2 + (dx >> 3);
+                y_blocks[b_idx][ry + (dx & 7)] = 0.299 * r + 0.587 * g + 0.114 * b - 128.0;
+                cb_row[dx] = -0.168736 * r - 0.331264 * g + 0.5 * b;
+                cr_row[dx] = 0.5 * r - 0.418688 * g - 0.081312 * b;
+            }
+        }
+    } else {
+        for dy in 0..16 {
+            let py = (y_base + dy).min(hu - 1);
+            let row_off = py * wu;
+            let by = dy >> 3;
+            let ry = (dy & 7) << 3;
+            for dx in 0..16 {
+                let px = (x_base + dx).min(wu - 1);
+                let p = (row_off + px) * 4;
+                let r = rgba8[p] as f32;
+                let g = rgba8[p + 1] as f32;
+                let b = rgba8[p + 2] as f32;
+                let b_idx = by * 2 + (dx >> 3);
+                y_blocks[b_idx][ry + (dx & 7)] = 0.299 * r + 0.587 * g + 0.114 * b - 128.0;
+                let idx = dy * 16 + dx;
+                cb_full[idx] = -0.168736 * r - 0.331264 * g + 0.5 * b;
+                cr_full[idx] = 0.5 * r - 0.418688 * g - 0.081312 * b;
+            }
+        }
+    }
+
+    let mut cb_blk = [0.0_f32; 64];
+    let mut cr_blk = [0.0_f32; 64];
+    for r in 0..8 {
+        let sy = r * 2;
+        let r0 = sy * 16;
+        let r1 = (sy + 1) * 16;
+        for c in 0..8 {
+            let sx = c * 2;
+            cb_blk[r * 8 + c] = 0.25
+                * (cb_full[r0 + sx] + cb_full[r0 + sx + 1] + cb_full[r1 + sx] + cb_full[r1 + sx + 1]);
+            cr_blk[r * 8 + c] = 0.25
+                * (cr_full[r0 + sx] + cr_full[r0 + sx + 1] + cr_full[r1 + sx] + cr_full[r1 + sx + 1]);
+        }
+    }
+
+    [
+        fdct_quant_zigzag(&y_blocks[0], inv_qy),
+        fdct_quant_zigzag(&y_blocks[1], inv_qy),
+        fdct_quant_zigzag(&y_blocks[2], inv_qy),
+        fdct_quant_zigzag(&y_blocks[3], inv_qy),
+        fdct_quant_zigzag(&cb_blk, inv_qc),
+        fdct_quant_zigzag(&cr_blk, inv_qc),
+    ]
+}
+
+fn seed_complete_huffman_freqs(dc_freq: &mut [u64; 257], ac_freq: &mut [u64; 257]) {
+    // Guarantee every valid JPEG Baseline DC (0..=15) & AC (EOB, ZRL, run 0..=15 x size 1..=11)
+    // symbol has a non-zero code length when building tables from a sampled subset of MCU rows.
+    for s in 0..=15 {
+        dc_freq[s] = dc_freq[s].max(1);
+    }
+    ac_freq[0x00] = ac_freq[0x00].max(1);
+    ac_freq[0xF0] = ac_freq[0xF0].max(1);
+    for run in 0..=15_usize {
+        for s in 1..=11_usize {
+            let sym = (run << 4) | s;
+            ac_freq[sym] = ac_freq[sym].max(1);
+        }
+    }
+}
+
+/// Encodes an RGBA8 image into a compact baseline JPEG using standard 4:2:0 chroma subsampling.
+/// For images >= 128px tall, uses fast sampled optimal Huffman tables + standard JPEG DRI
+/// (`0xFF 0xDD` / `RST0..RST7`) multi-threaded single-pass stripe encoding, eliminating the
+/// 144–600 MB `row_blocks` intermediate buffer and parallelizing bitstream generation across cores.
 pub fn encode_rgb8_420_optimized(
     w: u32,
     h: u32,
@@ -426,85 +547,189 @@ pub fn encode_rgb8_420_optimized(
         inv_qc[i] = 1.0 / (q_c[i] as f32);
     }
 
-    let cos_t = dct_cos_table();
     let mcu_cols = wu.div_ceil(16);
     let mcu_rows = hu.div_ceil(16);
 
-    // Pass 1 (Rayon parallel per MCU row): RGB -> YCbCr + 4:2:0 box downsample + FDCT + Quant + ZigZag
+    // Choose multi-threaded DRI single-pass path whenever the image has enough MCU rows and
+    // a row-aligned restart interval fits cleanly in 16-bit DRI (`<= 65535` MCUs).
+    let max_strip_rows = (65535 / mcu_cols.max(1)).max(1);
+    let strip_rows = (mcu_rows / 12).clamp(4, 16).min(max_strip_rows);
+    let use_dri_parallel = mcu_rows >= 8 && strip_rows * mcu_cols <= 65535;
+
+    if use_dri_parallel {
+        // Step 1: Sample ~1/12 of MCU rows in parallel to build near-optimal Huffman tables (< 5 ms).
+        let sample_step = (mcu_rows / 12).max(1);
+        let sample_rows: Vec<usize> = (0..mcu_rows).step_by(sample_step).collect();
+        let sampled_freqs: Vec<([u64; 257], [u64; 257], [u64; 257], [u64; 257])> = sample_rows
+            .par_iter()
+            .map(|&mr| {
+                let mut y_dc = [0_u64; 257];
+                let mut y_ac = [0_u64; 257];
+                let mut c_dc = [0_u64; 257];
+                let mut c_ac = [0_u64; 257];
+                let mut y_prev = 0_i32;
+                let mut cb_prev = 0_i32;
+                let mut cr_prev = 0_i32;
+                let y_base = mr * 16;
+                let interior_y = y_base + 16 <= hu;
+                for mc in 0..mcu_cols {
+                    let x_base = mc * 16;
+                    let mcu = encode_one_mcu_blocks(
+                        rgba8,
+                        wu,
+                        hu,
+                        y_base,
+                        x_base,
+                        interior_y && (x_base + 16 <= wu),
+                        &inv_qy,
+                        &inv_qc,
+                    );
+                    y_prev = count_block_symbols(&mcu[0], y_prev, &mut y_dc, &mut y_ac);
+                    y_prev = count_block_symbols(&mcu[1], y_prev, &mut y_dc, &mut y_ac);
+                    y_prev = count_block_symbols(&mcu[2], y_prev, &mut y_dc, &mut y_ac);
+                    y_prev = count_block_symbols(&mcu[3], y_prev, &mut y_dc, &mut y_ac);
+                    cb_prev = count_block_symbols(&mcu[4], cb_prev, &mut c_dc, &mut c_ac);
+                    cr_prev = count_block_symbols(&mcu[5], cr_prev, &mut c_dc, &mut c_ac);
+                }
+                (y_dc, y_ac, c_dc, c_ac)
+            })
+            .collect();
+
+        let mut y_dc_freq = [0_u64; 257];
+        let mut y_ac_freq = [0_u64; 257];
+        let mut c_dc_freq = [0_u64; 257];
+        let mut c_ac_freq = [0_u64; 257];
+        for (yd, ya, cd, ca) in sampled_freqs {
+            for i in 0..257 {
+                y_dc_freq[i] += yd[i] * 16;
+                y_ac_freq[i] += ya[i] * 16;
+                c_dc_freq[i] += cd[i] * 16;
+                c_ac_freq[i] += ca[i] * 16;
+            }
+        }
+        seed_complete_huffman_freqs(&mut y_dc_freq, &mut y_ac_freq);
+        seed_complete_huffman_freqs(&mut c_dc_freq, &mut c_ac_freq);
+
+        let y_dc_h = build_optimal_huffman(&y_dc_freq);
+        let y_ac_h = build_optimal_huffman(&y_ac_freq);
+        let c_dc_h = build_optimal_huffman(&c_dc_freq);
+        let c_ac_h = build_optimal_huffman(&c_ac_freq);
+
+        // Step 2: Encode each DRI stripe completely in parallel (zero `row_blocks` heap buffer!).
+        let restart_interval = (strip_rows * mcu_cols) as u16;
+        let num_stripes = mcu_rows.div_ceil(strip_rows);
+        let stripe_bytes: Vec<Vec<u8>> = (0..num_stripes)
+            .into_par_iter()
+            .map(|s_idx| {
+                let mr0 = s_idx * strip_rows;
+                let mr1 = (mr0 + strip_rows).min(mcu_rows);
+                let est_cap = ((mr1 - mr0) * mcu_cols * 96).max(4096);
+                let mut sw = JpegBitWriter::with_capacity(est_cap);
+                let mut y_dc = 0_i32;
+                let mut cb_dc = 0_i32;
+                let mut cr_dc = 0_i32;
+                for mr in mr0..mr1 {
+                    let y_base = mr * 16;
+                    let interior_y = y_base + 16 <= hu;
+                    for mc in 0..mcu_cols {
+                        let x_base = mc * 16;
+                        let mcu = encode_one_mcu_blocks(
+                            rgba8,
+                            wu,
+                            hu,
+                            y_base,
+                            x_base,
+                            interior_y && (x_base + 16 <= wu),
+                            &inv_qy,
+                            &inv_qc,
+                        );
+                        y_dc = sw.write_block(&mcu[0], y_dc, &y_dc_h, &y_ac_h);
+                        y_dc = sw.write_block(&mcu[1], y_dc, &y_dc_h, &y_ac_h);
+                        y_dc = sw.write_block(&mcu[2], y_dc, &y_dc_h, &y_ac_h);
+                        y_dc = sw.write_block(&mcu[3], y_dc, &y_dc_h, &y_ac_h);
+                        cb_dc = sw.write_block(&mcu[4], cb_dc, &c_dc_h, &c_ac_h);
+                        cr_dc = sw.write_block(&mcu[5], cr_dc, &c_dc_h, &c_ac_h);
+                    }
+                }
+                sw.flush_pad();
+                sw.out
+            })
+            .collect();
+
+        let total_scan: usize = stripe_bytes.iter().map(|v| v.len()).sum();
+        let mut jw = JpegBitWriter::with_capacity(total_scan + num_stripes * 2 + 2048);
+        jw.out.extend_from_slice(&[0xFF, 0xD8]); // SOI
+        jw.push_segment(0xE0, b"JFIF\0\x01\x01\x00\x00\x01\x00\x01\x00\x00");
+
+        let mut dqt_y = Vec::with_capacity(65);
+        dqt_y.push(0x00);
+        for &idx in &ZIGZAG {
+            dqt_y.push(q_y[idx]);
+        }
+        jw.push_segment(0xDB, &dqt_y);
+
+        let mut dqt_c = Vec::with_capacity(65);
+        dqt_c.push(0x01);
+        for &idx in &ZIGZAG {
+            dqt_c.push(q_c[idx]);
+        }
+        jw.push_segment(0xDB, &dqt_c);
+
+        let mut sof0 = Vec::with_capacity(15);
+        sof0.push(8);
+        sof0.extend_from_slice(&(h as u16).to_be_bytes());
+        sof0.extend_from_slice(&(w as u16).to_be_bytes());
+        sof0.push(3);
+        sof0.extend_from_slice(&[1, 0x22, 0]);
+        sof0.extend_from_slice(&[2, 0x11, 1]);
+        sof0.extend_from_slice(&[3, 0x11, 1]);
+        jw.push_segment(0xC0, &sof0);
+
+        // DRI (Define Restart Interval): 0xFF 0xDD
+        jw.push_segment(0xDD, &restart_interval.to_be_bytes());
+
+        jw.push_dht(0x00, &y_dc_h);
+        jw.push_dht(0x10, &y_ac_h);
+        jw.push_dht(0x01, &c_dc_h);
+        jw.push_dht(0x11, &c_ac_h);
+
+        jw.push_segment(0xDA, &[3, 1, 0x00, 2, 0x11, 3, 0x11, 0, 63, 0]);
+
+        for (idx, seg) in stripe_bytes.iter().enumerate() {
+            jw.out.extend_from_slice(seg);
+            if idx + 1 < num_stripes {
+                jw.out.push(0xFF);
+                jw.out.push(0xD0 + ((idx & 7) as u8));
+            }
+        }
+        jw.out.extend_from_slice(&[0xFF, 0xD9]);
+        return Ok(jw.out);
+    }
+
+    // Small-image fallback: exact two-pass optimal Huffman without DRI overhead.
     let row_blocks: Vec<Vec<[[i16; 64]; 6]>> = (0..mcu_rows)
         .into_par_iter()
         .map(|mr| {
             let mut mcus = Vec::with_capacity(mcu_cols);
             let y_base = mr * 16;
+            let interior_y = y_base + 16 <= hu;
             for mc in 0..mcu_cols {
                 let x_base = mc * 16;
-                let mut y_full = [0.0_f32; 256];
-                let mut cb_full = [0.0_f32; 256];
-                let mut cr_full = [0.0_f32; 256];
-
-                for dy in 0..16 {
-                    let py = (y_base + dy).min(hu - 1);
-                    let row_off = py * wu;
-                    for dx in 0..16 {
-                        let px = (x_base + dx).min(wu - 1);
-                        let p = (row_off + px) * 4;
-                        let r = rgba8[p] as f32;
-                        let g = rgba8[p + 1] as f32;
-                        let b = rgba8[p + 2] as f32;
-                        let idx = dy * 16 + dx;
-                        y_full[idx] = 0.299 * r + 0.587 * g + 0.114 * b - 128.0;
-                        cb_full[idx] = -0.168736 * r - 0.331264 * g + 0.5 * b;
-                        cr_full[idx] = 0.5 * r - 0.418688 * g - 0.081312 * b;
-                    }
-                }
-
-                let mut y_blocks = [[0.0_f32; 64]; 4];
-                for by in 0..2 {
-                    for bx in 0..2 {
-                        let b_idx = by * 2 + bx;
-                        let mut blk = [0.0_f32; 64];
-                        for r in 0..8 {
-                            let sy = by * 8 + r;
-                            for c in 0..8 {
-                                let sx = bx * 8 + c;
-                                blk[r * 8 + c] = y_full[sy * 16 + sx];
-                            }
-                        }
-                        y_blocks[b_idx] = blk;
-                    }
-                }
-
-                let mut cb_blk = [0.0_f32; 64];
-                let mut cr_blk = [0.0_f32; 64];
-                for r in 0..8 {
-                    let sy = r * 2;
-                    for c in 0..8 {
-                        let sx = c * 2;
-                        let i00 = sy * 16 + sx;
-                        let i01 = i00 + 1;
-                        let i10 = (sy + 1) * 16 + sx;
-                        let i11 = i10 + 1;
-                        cb_blk[r * 8 + c] =
-                            0.25 * (cb_full[i00] + cb_full[i01] + cb_full[i10] + cb_full[i11]);
-                        cr_blk[r * 8 + c] =
-                            0.25 * (cr_full[i00] + cr_full[i01] + cr_full[i10] + cr_full[i11]);
-                    }
-                }
-
-                mcus.push([
-                    fdct_quant_zigzag(&y_blocks[0], &inv_qy, cos_t),
-                    fdct_quant_zigzag(&y_blocks[1], &inv_qy, cos_t),
-                    fdct_quant_zigzag(&y_blocks[2], &inv_qy, cos_t),
-                    fdct_quant_zigzag(&y_blocks[3], &inv_qy, cos_t),
-                    fdct_quant_zigzag(&cb_blk, &inv_qc, cos_t),
-                    fdct_quant_zigzag(&cr_blk, &inv_qc, cos_t),
-                ]);
+                mcus.push(encode_one_mcu_blocks(
+                    rgba8,
+                    wu,
+                    hu,
+                    y_base,
+                    x_base,
+                    interior_y && (x_base + 16 <= wu),
+                    &inv_qy,
+                    &inv_qc,
+                ));
             }
             mcus
         })
         .collect();
 
-    // Count optimal Huffman frequencies
     let mut y_dc_freq = [0_u64; 257];
     let mut y_ac_freq = [0_u64; 257];
     let mut c_dc_freq = [0_u64; 257];
@@ -529,7 +754,6 @@ pub fn encode_rgb8_420_optimized(
     let c_dc_h = build_optimal_huffman(&c_dc_freq);
     let c_ac_h = build_optimal_huffman(&c_ac_freq);
 
-    // Pass 2: assemble compact JPEG stream
     let mut jw = JpegBitWriter::with_capacity((wu * hu) / 2 + 4096);
     jw.out.extend_from_slice(&[0xFF, 0xD8]); // SOI
     jw.push_segment(0xE0, b"JFIF\0\x01\x01\x00\x00\x01\x00\x01\x00\x00");
@@ -553,9 +777,9 @@ pub fn encode_rgb8_420_optimized(
     sof0.extend_from_slice(&(h as u16).to_be_bytes());
     sof0.extend_from_slice(&(w as u16).to_be_bytes());
     sof0.push(3);
-    sof0.extend_from_slice(&[1, 0x22, 0]); // Y: 2x2, q=0
-    sof0.extend_from_slice(&[2, 0x11, 1]); // Cb: 1x1, q=1
-    sof0.extend_from_slice(&[3, 0x11, 1]); // Cr: 1x1, q=1
+    sof0.extend_from_slice(&[1, 0x22, 0]);
+    sof0.extend_from_slice(&[2, 0x11, 1]);
+    sof0.extend_from_slice(&[3, 0x11, 1]);
     jw.push_segment(0xC0, &sof0);
 
     jw.push_dht(0x00, &y_dc_h);
@@ -601,7 +825,6 @@ pub fn encode_luma8_optimized(w: u32, h: u32, gray: &[u8], quality: u8) -> Resul
         inv_qy[i] = 1.0 / (q_y[i] as f32);
     }
 
-    let cos_t = dct_cos_table();
     let cols = wu.div_ceil(8);
     let rows = hu.div_ceil(8);
 
@@ -620,7 +843,7 @@ pub fn encode_luma8_optimized(w: u32, h: u32, gray: &[u8], quality: u8) -> Resul
                         blk[r * 8 + c] = gray[py * wu + px] as f32 - 128.0;
                     }
                 }
-                blks.push(fdct_quant_zigzag(&blk, &inv_qy, cos_t));
+                blks.push(fdct_quant_zigzag(&blk, &inv_qy));
             }
             blks
         })
@@ -789,4 +1012,92 @@ pub fn build_icc_profile(cs: OutputColorSpace) -> Vec<u8> {
     }
     icc.extend_from_slice(&body);
     icc
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn round81_fast_butterfly_jpeg_encodes_valid_high_psnr_420_and_luma() {
+        let w = 128_u32;
+        let h = 96_u32;
+        let mut rgba = Vec::with_capacity((w * h * 4) as usize);
+        let mut gray = Vec::with_capacity((w * h) as usize);
+        for y in 0..h {
+            for x in 0..w {
+                let r = ((x * 2).min(255)) as u8;
+                let g = ((y * 2 + 20).min(255)) as u8;
+                let b = (((x + y) / 2 + 40).min(255)) as u8;
+                rgba.extend_from_slice(&[r, g, b, 255]);
+                let lum = (0.299 * r as f32 + 0.587 * g as f32 + 0.114 * b as f32).round() as u8;
+                gray.push(lum);
+            }
+        }
+
+        let jpg = encode_rgb8_420_optimized(w, h, &rgba, 95).unwrap();
+        let dec = image::load_from_memory(&jpg).expect("valid 4:2:0 JPEG").to_rgb8();
+        assert_eq!((dec.width(), dec.height()), (w, h));
+        let mut mse = 0.0_f64;
+        for (px, orig) in dec.pixels().zip(rgba.chunks_exact(4)) {
+            for c in 0..3 {
+                let d = px.0[c] as f64 - orig[c] as f64;
+                mse += d * d;
+            }
+        }
+        mse /= (w * h * 3) as f64;
+        let psnr = 10.0 * (255.0_f64 * 255.0 / mse.max(1e-6)).log10();
+        assert!(psnr > 34.0, "RGB420 JPEG PSNR degraded unexpectedly: {psnr:.2} dB");
+
+        let ljpg = encode_luma8_optimized(w, h, &gray, 90).unwrap();
+        let ldec = image::load_from_memory(&ljpg).expect("valid L8 JPEG").to_luma8();
+        assert_eq!((ldec.width(), ldec.height()), (w, h));
+        let mut lmse = 0.0_f64;
+        for (px, &orig) in ldec.pixels().zip(gray.iter()) {
+            let d = px.0[0] as f64 - orig as f64;
+            lmse += d * d;
+        }
+        lmse /= (w * h) as f64;
+        let lpsnr = 10.0 * (255.0_f64 * 255.0 / lmse.max(1e-6)).log10();
+        assert!(lpsnr > 38.0, "L8 JPEG PSNR degraded unexpectedly: {lpsnr:.2} dB");
+    }
+
+    #[test]
+    fn round85_dri_parallel_jpeg_decodes_cleanly_with_high_psnr() {
+        // Height 320 -> 20 MCU rows (>= 16), exercising the sampled-Huffman + DRI/RST multi-threaded encoder.
+        let w = 384_u32;
+        let h = 320_u32;
+        let mut rgba = Vec::with_capacity((w * h * 4) as usize);
+        for y in 0..h {
+            for x in 0..w {
+                let r = (((x * 255) / w) as i32 + (((x / 8 + y / 8) % 2) as i32) * 18).clamp(0, 255) as u8;
+                let g = (((y * 255) / h) as i32 + ((x * 3 + y * 5) % 19) as i32).clamp(0, 255) as u8;
+                let b = (220_i32 - (((x + y) * 180) / (w + h)) as i32).clamp(0, 255) as u8;
+                rgba.extend_from_slice(&[r, g, b, 255]);
+            }
+        }
+        let jpg = encode_rgb8_420_optimized(w, h, &rgba, 95).unwrap();
+        assert!(
+            jpg.windows(2).any(|m| m == [0xFF, 0xDD]),
+            "parallel DRI JPEG must emit 0xFF 0xDD DRI marker"
+        );
+        assert!(
+            jpg.windows(2).any(|m| m == [0xFF, 0xD0]),
+            "parallel DRI JPEG must emit RST0 (0xFF 0xD0) restart markers"
+        );
+        let dec = image::load_from_memory(&jpg)
+            .expect("standard JPEG decoder must decode DRI/RST parallel JPEG cleanly")
+            .to_rgb8();
+        assert_eq!((dec.width(), dec.height()), (w, h));
+        let mut mse = 0.0_f64;
+        for (px, orig) in dec.pixels().zip(rgba.chunks_exact(4)) {
+            for c in 0..3 {
+                let d = px.0[c] as f64 - orig[c] as f64;
+                mse += d * d;
+            }
+        }
+        mse /= (w * h * 3) as f64;
+        let psnr = 10.0 * (255.0_f64 * 255.0 / mse.max(1e-6)).log10();
+        assert!(psnr > 34.0, "DRI parallel JPEG PSNR degraded: {psnr:.2} dB");
+    }
 }

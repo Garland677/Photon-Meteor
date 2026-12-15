@@ -617,12 +617,6 @@ abstract class AppLocalizations {
   /// **'Follow Restore'**
   String get modeFollowRestore;
 
-  /// No description provided for @modeVirtualGreyCard.
-  ///
-  /// In en, this message translates to:
-  /// **'Mid-Grey Perceptual'**
-  String get modeVirtualGreyCard;
-
   /// No description provided for @modeSceneAverage.
   ///
   /// In en, this message translates to:
@@ -1190,7 +1184,7 @@ abstract class AppLocalizations {
   /// No description provided for @defaultBinningAuto12Mp.
   ///
   /// In en, this message translates to:
-  /// **'Auto (1/4 for >12.5MP)'**
+  /// **'Auto (1/4 for >21MP)'**
   String get defaultBinningAuto12Mp;
 
   /// No description provided for @defaultBinningHint.

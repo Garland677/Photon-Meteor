@@ -74,15 +74,24 @@ fn background_pool() -> &'static rayon::ThreadPool {
         let cores = std::thread::available_parallelism()
             .map(|n| n.get())
             .unwrap_or(4);
-        let threads = if cores >= 6 { 2 } else { 1 };
+        // Adaptive across diverse mobile SoCs (4/6/8/10/12-core) and desktop CPUs:
+        // reserve headroom for foreground UI, Camera2 HAL, and live preview while
+        // keeping enough workers to engage mid/performance cores cleanly.
+        let threads = match cores {
+            0..=2 => 1,
+            3..=4 => 2,
+            5..=6 => 3,
+            _ => cores.saturating_sub(3).clamp(4, 8),
+        };
         rayon::ThreadPoolBuilder::new()
             .num_threads(threads)
             .thread_name(|idx| format!("photon-bg-{idx}"))
             .start_handler(|_| {
                 #[cfg(unix)]
                 unsafe {
-                    // PRIO_PROCESS = 0, nice +10 (background priority)
-                    let _ = setpriority(0, 0, 10);
+                    // PRIO_PROCESS = 0, nice +2 (strictly below foreground UI/Camera2 HAL
+                    // while avoiding small-core-only pinning on heterogeneous mobile EAS/WALT schedulers)
+                    let _ = setpriority(0, 0, 2);
                 }
             })
             .build()
@@ -90,7 +99,7 @@ fn background_pool() -> &'static rayon::ThreadPool {
     })
 }
 
-/// Executes `f` inside a low-concurrency, background-priority rayon pool when throttling is enabled;
+/// Executes `f` inside a concurrency-bounded, background-priority rayon pool when throttling is enabled;
 /// otherwise executes `f` directly at full speed.
 pub fn run_throttled_if_enabled<F, R>(f: F) -> R
 where
@@ -102,6 +111,15 @@ where
     } else {
         f()
     }
+}
+
+/// Returns true when camera sub-preview is currently waiting on the GPU turnstile.
+#[inline]
+pub fn has_subpreview_waiter() -> bool {
+    let (lock, _) = gpu_turnstile();
+    lock.try_lock()
+        .map(|st| st.subpreview_waiters > 0)
+        .unwrap_or(false)
 }
 
 /// Priority GPU dispatch turnstile coordinating camera sub-preview (`SUBPREVIEW_ENGINE`)
@@ -768,6 +786,7 @@ mod tests {
             keep_metadata: false,
             keep_gps: false,
             color_space: Some(schema::OutputColorSpace::DisplayP3),
+            ..Default::default()
         };
         export::export_rendered_image(None, &jif_path, w, h, &rgba, None, None, &opts_p3)
             .expect("export jif");
@@ -792,6 +811,7 @@ mod tests {
             keep_metadata: false,
             keep_gps: false,
             color_space: Some(schema::OutputColorSpace::Rec2020),
+            ..Default::default()
         };
         export::export_rendered_image(None, &png_path, w, h, &rgba, None, None, &opts_2020)
             .expect("export png");

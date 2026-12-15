@@ -3,7 +3,7 @@
   <h1>Photon Meteor (光子流星)</h1>
   <p><strong>Forward Physical-Spectral Photo Grading Pipeline &amp; RAW Camera for Android &amp; Windows</strong></p>
   <p>
-    <img alt="Version" src="https://img.shields.io/badge/version-1.2.2-blue.svg" />
+    <img alt="Version" src="https://img.shields.io/badge/version-1.2.3-blue.svg" />
     <img alt="License" src="https://img.shields.io/badge/License-CC%20BY--NC--SA%204.0-lightgrey.svg" />
     <img alt="Platforms" src="https://img.shields.io/badge/Platforms-Android%20(arm64)%20%7C%20Windows%20(x64)-success.svg" />
   </p>
@@ -13,7 +13,6 @@
 </div>
 
 ---
-<img width="3428" height="2742" alt="ResizedImage_2026-12-12_01-04-14_0187" src="https://github.com/user-attachments/assets/45bac0f2-8b1e-4351-bd2c-9bbbd4cef6a3" />
 <img width="3840" height="2112" alt="2026-12-07_00-20-41" src="https://github.com/user-attachments/assets/723b9f36-af3e-4667-81fa-bbc685bb4765" />
 
 ## 1. Design Philosophy, Lightplate Pipeline & Acknowledgments
@@ -46,7 +45,7 @@ flowchart TD
     F --> G["Background Export Queue (JPG / PNG / 8 & 16-bit TIFF / Ultra HDR GainMap JPG)"]
 ```
 
-### Built-in Lightplate Presets (v1.2.2)
+### Built-in Lightplate Presets (v1.2.3)
 Photon Meteor ships with 5 built-in Style-type lightplates ready for grading and live Camera2 preview:
 - **Natural (`自然`)**: Neutral, color-accurate spectral baseline.
 - **Film (`胶片`)**: Classic balanced contrast and restrained inter-layer chromatic inhibition.
@@ -86,13 +85,13 @@ Prepares the raw physical light field before it enters the Lightplate stack.
 
 | Term | Meaning |
 | :--- | :--- |
-| **Exposure Metering (`光强测光`)** | Controls initial linear light calibration: **Average Metering (`平均测光`)** auto-normalizes scene luminance; **Original (`原始光强`)** preserves raw decoded exposure. |
+| **Exposure Metering (`光强测光`)** | Controls initial linear light calibration: **Original (`原始光强`)** (default, `0 EV`) preserves raw decoded exposure and true scene dynamic range; **Average Metering (`平均测光`)** auto-normalizes scene luminance. |
 | **Light Intensity (EV) (`光强 (EV)`)** | Linear exposure compensation (`-8.0` to `+8.0 EV`) applied to the incident light field. |
 | **Temperature (`色温`)** | Warm/cool white balance shift along the Planckian/Bradford axis (`-100` to `+100`). |
 | **Tint (`色调`)** | Green/magenta white balance shift perpendicular to Temperature (`-100` to `+100`). |
 | **Highlights (`高光补偿`)** | Halo-free, edge-preserving highlight recovery/compression using 2D guided base-detail separation. |
 | **Shadows (`阴影补偿`)** | Edge-preserving shadow lift/compression in the linear domain. |
-| **Pixel Binning (`像素合并`)** | Anti-aliased Mitchell–Netravali Bayer binning during RAW decode (`Orig`, `1/4`, `1/9`, `1/16`), with optional automatic `1/4` binning for `>12.5 MP` photos, trading spatial resolution for cleaner deep-shadow chroma noise. |
+| **Pixel Binning (`像素合并`)** | Anti-aliased Mitchell–Netravali Bayer binning during RAW decode (`Orig`, `1/4`, `1/9`, `1/16`), with optional automatic `1/4` binning for `>21 MP` photos, trading spatial resolution for cleaner deep-shadow chroma noise. |
 
 ### 2.2 Imaging (`成像`)
 Defines how incident spectra interact with the Lightplate stack, global lightplate curves, Style tools, and virtual laser emission. *(Since v1.2.0, **Energy Curve** and **Dynamic Range** reside in Imaging and are packaged directly inside lightplates.)*
@@ -136,7 +135,7 @@ Models the **Virtual Ideal Sensor** geometry, exposure trim, color encoding, and
 
 | Term | Meaning |
 | :--- | :--- |
-| **Auto Exposure Calibration (`自动曝光标定`)** | **Follow Restore (`沿用还原`)**, **Mid-Grey Perceptual (`中灰感知`)** (virtual 18% grey card solver), or **Average Metering (`平均测光`)**. |
+| **Auto Exposure Calibration (`自动曝光标定`)** | **Average Metering (`平均测光`)** (default) or **Follow Restore (`沿用还原`)**. |
 | **Projection Exposure (EV) (`投影曝光 (EV)`)** | Virtual sensor exposure trim (`-5.0` to `+5.0 EV`). |
 | **Crop & Orientation (`裁切与方向旋转`)** | Interactive free/aspect-locked **Crop (`裁切`)**, arbitrary **Rotation (`旋转角度`)**, and quick **Rotate Left/Right 90° (`左旋/右旋 90°`)**. |
 | **Distortion Correction (`畸变矫正强度`)** | Radial/tangential lens distortion correction (`0.0–1.0`) from embedded camera profiles (Sony ARW `0x7037` & Adobe DNG `WarpRectilinear`). |
@@ -153,7 +152,7 @@ Models the **Virtual Ideal Sensor** geometry, exposure trim, color encoding, and
 - **Multi-Frame Burst HDR Merging**: Powered by an independent Rust implementation of **Hasinoff et al. (SIGGRAPH Asia 2016)** pyramid alignment + 8×8 DCT fusion for extended dynamic range and clean shadows.
 - **Export Pixels & Camera Reset**: Choose **None / Half / Full** automatic post-capture export resolution (disable auto-export for maximum burst speed), or reset camera settings to defaults while preserving lens calibration profiles.
 - **Auto Lens Calibration & Diagnostics**: Built-in **Lens Calibration** tool (`LensCalibrationPage`) probes and calibrates per-lens white balance, tone parity, capture latency, and distortion opcodes, plus unified Debug diagnostic export.
-  > **Device Compatibility Note**: The camera pipeline has been tested primarily on select Samsung and vivo devices; behavior on all Android models (especially some non-Qualcomm SoCs) cannot be guaranteed due to OEM Camera2 HAL differences. Please attach the calibrated Debug diagnostic report when reporting camera issues.
+  > **Device Compatibility Note**: The camera pipeline has been tested primarily on select Samsung, Xiaomi, and vivo devices; behavior on all Android models (especially some non-Qualcomm SoCs) cannot be guaranteed due to OEM Camera2 HAL differences. Please attach the calibrated Debug diagnostic report when reporting camera issues.
 
 ### Non-Destructive Library, File Workflow & In-App Updater
 - **Non-Destructive Library & `PMCamera` Auto-Import**: Imports `RAW/DNG`, `HEIC/HEIF`, `JPG/PNG/TIFF`, and Android system share intents without copying originals. Photos placed in `PMCamera/` are auto-imported on Home launch/resume: **green indicator dot** = RAW file, **red indicator dot** = `PMCamera` source *(deleting a red-dot item deletes the `PMCamera` file; for other photos, deleting only removes edit records and preserves originals)*.
@@ -191,9 +190,9 @@ copy app\android\key.properties.example app\android\key.properties
 .\scripts\package_release.ps1 -Target android -AllowDebugReleaseSigning
 ```
 
-Packaged outputs are placed in `dist/v1.2.2/`:
-- `Photon-Meteor-v1.2.2-android-arm64.apk`
-- `Photon-Meteor-v1.2.2-windows-x64.zip` (extract and run `photon_meteor.exe`)
+Packaged outputs are placed in `dist/v1.2.3/`:
+- `Photon-Meteor-v1.2.3-android-arm64.apk`
+- `Photon-Meteor-v1.2.3-windows-x64.zip` (extract and run `photon_meteor.exe`)
 - `SHA256SUMS.txt`
 
 ---

@@ -96,22 +96,20 @@ class CameraPage extends StatefulWidget {
   /// `InputMeteringMode.sceneAverage` (which normalizes linear mean luminance to 0.184),
   /// the resulting input energy average tracks the live preview's geometric mean luminance
   /// without over-pushing RAW files into shadow noise or highlight clipping.
-  static double computePreviewMatchedExposureEv(
-    double? previewAvgLinY, {
-    double userCameraEv = 0.0,
-    bool isSubpreview = false,
+  /// Resolves the fluorescent groove LED color around the shutter/flash group.
+  /// While [capturing] is true, the groove always glows red (matching flash-preparing)
+  /// so the user clearly sees the shutter cannot be triggered again yet.
+  @visibleForTesting
+  static Color? resolveShutterGrooveGlowColor({
+    required bool capturing,
+    required CameraFlashState flashState,
   }) {
-    if (previewAvgLinY == null || !previewAvgLinY.isFinite || previewAvgLinY <= 1e-4) {
-      return 0.0;
-    }
-    final ev = math.log(previewAvgLinY / 0.184) / math.ln2;
-    if (isSubpreview) {
-      return ev.clamp(-3.0, 3.0).toDouble();
-    }
-    final bias = userCameraEv.isFinite ? userCameraEv.clamp(-1.0, 1.0) : 0.0;
-    final minEv = (bias.abs() < 1e-3 ? -0.75 : (-1.5 + bias)).clamp(-2.0, -0.5);
-    final maxEv = (1.5 + bias).clamp(0.5, 2.0);
-    return ev.clamp(minEv, maxEv).toDouble();
+    if (capturing) return const Color(0xFFFF2A3B);
+    return switch (flashState) {
+      CameraFlashState.preparing => const Color(0xFFFF2A3B),
+      CameraFlashState.ready => const Color(0xFF00E676),
+      CameraFlashState.off => null,
+    };
   }
 
   /// Close the hardware camera ONLY when the app actually leaves the foreground
@@ -148,7 +146,6 @@ class _CameraPageState extends State<CameraPage> with WidgetsBindingObserver, Si
   int _liveIso = 200; // default until first frame telemetry
   double? _manualLinkProduct; // liveExposureNs * liveIso snapshot at manual entry
   CustomLensSlot? _activeCalibSlot;
-  double? _lastPreviewAvgLinY;
   DefaultBinningPreference _defaultBinning = DefaultBinningPreference.auto12Mp;
   int _evSteps = 0;
   ExportSettings _exportSettings = ExportService.defaultCameraSettings;
@@ -631,19 +628,11 @@ class _CameraPageState extends State<CameraPage> with WidgetsBindingObserver, Si
           .timeout(const Duration(seconds: 2), onTimeout: () => null);
       if (raw == null || !mounted || _capturing) return;
       if (raw.previewAvgLinY != null) {
-        _lastPreviewAvgLinY = raw.previewAvgLinY;
       }
       if (raw.exposureNs != null && raw.exposureNs! > 0 && raw.exposureNs != _liveExposureNs) {
         setState(() => _liveExposureNs = raw.exposureNs!);
       }
-      final userCameraEv = _evSteps * (_session?.evStep ?? (1.0 / 3.0));
-      var doc = _buildDocumentForCurrentSelection(
-        previewMatchedExposureEv: CameraPage.computePreviewMatchedExposureEv(
-          raw.previewAvgLinY ?? _lastPreviewAvgLinY,
-          userCameraEv: userCameraEv,
-          isSubpreview: true,
-        ),
-      );
+      var doc = _buildDocumentForCurrentSelection();
       final calibSlot = _activeCalibSlot;
       if (calibSlot != null && calibSlot.hasCalibrationOverrides) {
         doc = doc.copyWith(
@@ -823,7 +812,6 @@ class _CameraPageState extends State<CameraPage> with WidgetsBindingObserver, Si
   EditDocument _buildDocumentForCurrentSelection({
     int? deviceOrientationDeg,
     PixelBinningMode? pixelBinning,
-    double? previewMatchedExposureEv,
     OutputColorSpace? outputColorSpace,
   }) {
     var doc = EditDocument.defaults(
@@ -845,11 +833,6 @@ class _CameraPageState extends State<CameraPage> with WidgetsBindingObserver, Si
         print: preset.dynamicRangeStops != null
             ? doc.print.copyWith(dynamicRangeStops: preset.dynamicRangeStops)
             : doc.print,
-      );
-    }
-    if (previewMatchedExposureEv != null && previewMatchedExposureEv.isFinite) {
-      doc = doc.copyWith(
-        input: doc.input.copyWith(exposureEv: previewMatchedExposureEv),
       );
     }
     // Apply aspect ratio crop relative to sensor orientation + physical device orientation
@@ -978,13 +961,24 @@ class _CameraPageState extends State<CameraPage> with WidgetsBindingObserver, Si
       final af = _afNorm;
       final ae = _aeNorm ?? af;
       unawaited(
-        CameraBridge.instance.startFlashPrepare(
-          afNx: af != null ? (_isFrontCamera ? (1.0 - af.dx) : af.dx) : null,
-          afNy: af?.dy,
-          aeNx: ae != null ? (_isFrontCamera ? (1.0 - ae.dx) : ae.dx) : null,
-          aeNy: ae?.dy,
-          triggerAf: true,
-        ),
+        CameraBridge.instance
+            .startFlashPrepare(
+              afNx: af != null ? (_isFrontCamera ? (1.0 - af.dx) : af.dx) : null,
+              afNy: af?.dy,
+              aeNx: ae != null ? (_isFrontCamera ? (1.0 - ae.dx) : ae.dx) : null,
+              aeNy: ae?.dy,
+              triggerAf: true,
+            )
+            .then((started) {
+          if (!mounted || started) return;
+          setState(() => _flashState = CameraFlashState.off);
+          final l10n = AppLocalizations.of(context);
+          if (l10n != null) {
+            ScaffoldMessenger.of(context).showSnackBar(
+              SnackBar(content: Text(l10n.cameraFlashNoHardware)),
+            );
+          }
+        }),
       );
     }
   }
@@ -1150,8 +1144,6 @@ class _CameraPageState extends State<CameraPage> with WidgetsBindingObserver, Si
         );
       }
       final snapBinning = _defaultBinning;
-      final snapUserCameraEv = _evSteps * (_session?.evStep ?? (1.0 / 3.0));
-      final snapAvgLinY = _lastPreviewAvgLinY;
       final snapLensId = _session?.activeLensId;
       final snapExportSettings = _exportSettings;
       final snapExportPixels = _cameraExportPixels;
@@ -1169,23 +1161,9 @@ class _CameraPageState extends State<CameraPage> with WidgetsBindingObserver, Si
       ExportQueueService.instance.setCaptureInProgress(false);
       if (mounted) setState(() => _capturing = false);
 
-      var snapBaseDoc = _buildDocumentForCurrentSelection(
+      final snapBaseDoc = _buildDocumentForCurrentSelection(
         deviceOrientationDeg: cap.deviceOrientation,
-        previewMatchedExposureEv: snapCapturedWithFlash
-            ? 0.0
-            : CameraPage.computePreviewMatchedExposureEv(
-                cap.previewAvgLinY ?? snapAvgLinY,
-                userCameraEv: snapUserCameraEv,
-              ),
       );
-      if (snapCapturedWithFlash) {
-        snapBaseDoc = snapBaseDoc.copyWith(
-          input: snapBaseDoc.input.copyWith(
-            autoExposureMode: InputMeteringMode.sceneAverage,
-            exposureEv: 0.0,
-          ),
-        );
-      }
 
       // Finalize RAW inspection, preview-matching calibration, library save, and export asynchronously
       // so the shutter unlocks immediately after capturePhoto returns.
@@ -1230,9 +1208,13 @@ class _CameraPageState extends State<CameraPage> with WidgetsBindingObserver, Si
       final nowMs = (cap.capturedAtMs != null && cap.capturedAtMs! > 0)
           ? cap.capturedAtMs!
           : DateTime.now().millisecondsSinceEpoch;
+      final hasPendingMultiFrame =
+          cap.isRaw && cap.hdrFramePaths.length > 1 && cap.readablePath.isNotEmpty;
       var item = PhotoLibraryItem(
         id: 'cam_${nowMs}_${cap.displayName.hashCode.abs()}',
-        sourcePath: cap.uri.isNotEmpty ? cap.uri : cap.readablePath,
+        // While multi-frame merge is pending, point sourcePath to the local base DNG so
+        // immediately opening the photo in the editor never reads a 0-byte IS_PENDING URI.
+        sourcePath: (hasPendingMultiFrame || cap.uri.isEmpty) ? cap.readablePath : cap.uri,
         displayName: cap.displayName,
         importedAtMs: nowMs,
         lastEditedAtMs: nowMs,
@@ -1255,16 +1237,13 @@ class _CameraPageState extends State<CameraPage> with WidgetsBindingObserver, Si
         );
       }
 
-      final existing = await LibraryStore.instance.loadAll();
-      final merged = LibraryStore.sortByRecent([item, ...existing]);
-      await LibraryStore.instance.saveAll(merged);
+      await LibraryStore.instance.upsertItem(item);
 
       if (mounted) {
         setState(() => _latestItem = item);
       }
       widget.onPhotoCaptured(item);
 
-      Uint8List? pendingPreviewRgba = cap.previewRgba;
       Future<PhotoLibraryItem> prepareItemInQueue(PhotoLibraryItem queuedItem) async {
         if (cap.isRaw && cap.hdrFramePaths.length > 1 && cap.readablePath.isNotEmpty) {
           try {
@@ -1278,11 +1257,15 @@ class _CameraPageState extends State<CameraPage> with WidgetsBindingObserver, Si
             );
             debugPrint(
               '[PhotonHDR] merge ok=${mergeRes['ok']} merged=${mergeRes['merged_frames']}/${mergeRes['input_frames']} '
-              'dropped=${mergeRes['dropped_frames']} headroom=${mergeRes['headroom_stops']} err=${mergeRes['error']}',
+              'dropped=${mergeRes['dropped_frames']} headroom=${mergeRes['headroom_stops']} '
+              'timing=${mergeRes['elapsed_ms']}ms(dec=${mergeRes['decode_ms']},aln=${mergeRes['align_ms']},fus=${mergeRes['fusion_ms']},enc=${mergeRes['encode_ms']}) '
+              'err=${mergeRes['error']}',
             );
-            if (mergeRes['ok'] == true &&
-                cap.uri.isNotEmpty &&
-                cap.uri != cap.readablePath) {
+          } catch (_) {
+          } finally {
+            // Always commit final DNG (merged or base fallback) to the reserved IS_PENDING URI
+            // so MediaStore never retains a 0-byte pending entry across any Android ROM.
+            if (cap.uri.isNotEmpty && cap.uri != cap.readablePath) {
               final synced = await CameraBridge.instance.syncMergedDngToMediaStore(
                 uri: cap.uri,
                 srcPath: cap.readablePath,
@@ -1290,10 +1273,11 @@ class _CameraPageState extends State<CameraPage> with WidgetsBindingObserver, Si
               );
               if (synced) {
                 await StorageService.instance.invalidateCachedUri(cap.uri);
+                queuedItem = queuedItem.copyWith(sourcePath: cap.uri);
+              } else {
+                debugPrint('[PhotonHDR] mediaSync=false; keeping local readablePath for ${cap.displayName}');
               }
             }
-          } catch (_) {
-          } finally {
             for (final p in cap.hdrFramePaths) {
               if (p.isNotEmpty && p != cap.readablePath) {
                 StorageService.deleteCameraCaptureCacheFile(p);
@@ -1338,57 +1322,9 @@ class _CameraPageState extends State<CameraPage> with WidgetsBindingObserver, Si
           }
         } catch (_) {}
 
-        final previewBytes = pendingPreviewRgba;
-        pendingPreviewRgba = null;
-        if (capturedWithFlash) {
-          // Flash captures always use default sceneAverage metering and 0.0 EV without preview matching.
-          doc = doc.copyWith(
-            input: doc.input.copyWith(
-              autoExposureMode: InputMeteringMode.sceneAverage,
-              exposureEv: 0.0,
-            ),
-          );
-        } else if (cap.readablePath.isNotEmpty &&
-            previewBytes != null &&
-            cap.previewFrameWidth > 0 &&
-            cap.previewFrameHeight > 0) {
-          try {
-            final baseDoc = doc.copyWith(
-              input: doc.input.copyWith(
-                exposureEv: 0.0,
-                highlights: 0.0,
-                shadows: 0.0,
-                temperature: 0.0,
-                tint: 0.0,
-              ),
-            );
-            final calib = await PhotonWorker.instance.matchRawToPreview(
-              rawPath: cap.readablePath,
-              previewRgba: previewBytes,
-              previewWidth: cap.previewFrameWidth,
-              previewHeight: cap.previewFrameHeight,
-              docJson: baseDoc.toJsonString(),
-            );
-            if (calib['ok'] == true) {
-              final solvedEv = (calib['exposure_ev'] as num?)?.toDouble();
-              final solvedHi = (calib['highlights'] as num?)?.toDouble();
-              final solvedSh = (calib['shadows'] as num?)?.toDouble();
-              final biasEv = activeCalibSlot?.exposureBiasEv ?? 0.0;
-              final biasHi = activeCalibSlot?.highlightsBias ?? 0.0;
-              final biasSh = activeCalibSlot?.shadowsBias ?? 0.0;
-              doc = doc.copyWith(
-                input: doc.input.copyWith(
-                  exposureEv: (((solvedEv != null && solvedEv.isFinite) ? solvedEv : doc.input.exposureEv) + biasEv)
-                      .clamp(-3.0, 3.0),
-                  highlights: (((solvedHi != null && solvedHi.isFinite) ? solvedHi : doc.input.highlights) + biasHi)
-                      .clamp(-1.0, 1.0),
-                  shadows: (((solvedSh != null && solvedSh.isFinite) ? solvedSh : doc.input.shadows) + biasSh)
-                      .clamp(-1.0, 1.0),
-                ),
-              );
-            }
-          } catch (_) {}
-        } else if (activeCalibSlot != null && activeCalibSlot.hasCalibrationOverrides) {
+        if (!capturedWithFlash &&
+            activeCalibSlot != null &&
+            activeCalibSlot.hasCalibrationOverrides) {
           doc = doc.copyWith(
             input: doc.input.copyWith(
               exposureEv: (doc.input.exposureEv + activeCalibSlot.exposureBiasEv).clamp(-3.0, 3.0),
@@ -3105,12 +3041,11 @@ class _TactileShutterPainter extends CustomPainter {
     );
     canvas.restore();
 
-    // Fluorescent groove glow when flash mode is preparing (red) or ready (green)
-    final Color? grooveGlowColor = switch (flashState) {
-      CameraFlashState.preparing => const Color(0xFFFF2A3B),
-      CameraFlashState.ready => const Color(0xFF00E676),
-      CameraFlashState.off => null,
-    };
+    // Fluorescent groove glow: red while capturing (blocks re-trigger) or flash preparing, green when flash ready
+    final Color? grooveGlowColor = CameraPage.resolveShutterGrooveGlowColor(
+      capturing: capturing,
+      flashState: flashState,
+    );
     if (grooveGlowColor != null) {
       canvas.drawRRect(
         outerRRect.deflate(1.2),

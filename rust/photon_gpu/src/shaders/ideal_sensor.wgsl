@@ -143,14 +143,48 @@ fn neutral_drt_channel(x_in: f32, dr_stops: f32) -> f32 {
     return mid + head * shoulder;
 }
 
-// Subtle AgX-style inset/outset around neutral C1 DRT so extreme HDR highlights desaturate
-// gracefully without dulling midtones or introducing color casts on neutral grey.
-fn agx_drt_rec2020_to_srgb(rec2020_in: vec3<f32>, dr_stops: f32) -> vec3<f32> {
-    // Rec.2020 -> Linear sRGB
+// Smooth C1 ACES-style hyperbolic achromatic distance compression (AMPAS S-2021-001 family).
+// Identity for in-gamut distances d <= 0.80 (preserving neutral grey, skin tones, and normal
+// reflectances bit-for-bit); smoothly compresses wide-gamut Rec.2020 colors (including negative
+// linear sRGB components) into (0, ach) with strictly positive derivative and zero hard-clip cliff.
+fn compress_gamut_dist_c1(d: f32, t: f32) -> f32 {
+    let span = 1.0 - t;
+    let u = max(d - t, 0.0);
+    return select(d, t + (span * u) / (span + u), d > t);
+}
+
+// Per-channel C1 thresholds scaled proportionally to each channel's Rec.2020->sRGB negative
+// gamut overhang (R/cyan: 0.6605 -> span 0.12; G/magenta: 0.1329 -> span 0.020; B/yellow: 0.1187 -> span 0.010).
+// Preserves pure spectral primaries (692nm red, violet) vividly while eliminating cyan->white highlight cliffs.
+fn rec2020_to_srgb_gamut_compressed(rec2020_in: vec3<f32>) -> vec3<f32> {
     let r =  1.6604910 * rec2020_in.r - 0.5876411 * rec2020_in.g - 0.0728499 * rec2020_in.b;
     let g = -0.1245505 * rec2020_in.r + 1.1328999 * rec2020_in.g - 0.0083494 * rec2020_in.b;
     let b = -0.0181508 * rec2020_in.r - 0.1005789 * rec2020_in.g + 1.1187297 * rec2020_in.b;
-    let srgb_lin = max(vec3<f32>(r, g, b), vec3<f32>(0.0));
+    let ach = max(r, max(g, b));
+    if (ach <= 1e-7) {
+        return vec3<f32>(0.0);
+    }
+    // Smooth C-inf luminance-coupled gamut knee (ACES 2.0 / perceptual highlight desaturation):
+    // keeps pure spectral primaries vivid in midtones/shadows while widening the C1 compression
+    // knee smoothly in HDR highlights so wide-gamut Rec.2020 lightplates never hit a hard cliff.
+    let y20 = max(0.2627 * rec2020_in.r + 0.6780 * rec2020_in.g + 0.0593 * rec2020_in.b, 0.0);
+    let y2 = y20 * y20;
+    let hl = y2 / (y2 + 0.06);
+    let t_r = 1.0 - (0.20 * hl);
+    let t_g = 0.98;
+    let t_b = 0.99;
+    let inv_ach = 1.0 / ach;
+    let dr = compress_gamut_dist_c1((ach - r) * inv_ach, t_r);
+    let dg = compress_gamut_dist_c1((ach - g) * inv_ach, t_g);
+    let db = compress_gamut_dist_c1((ach - b) * inv_ach, t_b);
+    return max(vec3<f32>(ach * (1.0 - dr), ach * (1.0 - dg), ach * (1.0 - db)), vec3<f32>(0.0));
+}
+
+// Subtle AgX-style inset/outset around neutral C1 DRT so extreme HDR highlights desaturate
+// gracefully without dulling midtones or introducing color casts on neutral grey.
+fn agx_drt_rec2020_to_srgb(rec2020_in: vec3<f32>, dr_stops: f32) -> vec3<f32> {
+    // Rec.2020 -> Linear sRGB with C1 wide-gamut compression (prevents negative-channel hard-clip cliffs)
+    let srgb_lin = rec2020_to_srgb_gamut_compressed(rec2020_in);
 
     // Exact row-normalized subtle Inset matrix (column-major in WGSL)
     // Rows: [0.92, 0.05, 0.03], [0.04, 0.92, 0.04], [0.02, 0.05, 0.93]
@@ -259,17 +293,28 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             }
         }
         rec2020 = acc / 9.0;
-    } else if (abs(u.geom_cs.x) > 1e-6 || abs(rot_rad) > 1e-6) {
+    } else if (abs(u.geom_cs.x) > 1e-6 || abs(rot_rad) > 1e-6 || u.roi_xform.z < 0.999 || u.roi_xform.w < 0.999) {
         rec2020 = sample_emitted_catmull_rom(sampled_uv, sw, sh);
     } else {
         rec2020 = sample_emitted_bilinear(sampled_uv, sw, sh);
     }
 
-    let total_gain = max(u.exposure_dr.x, 1e-6);
+    var total_gain = max(u.exposure_dr.x, 1e-6);
+    if (u.full_dims.w > 0.5) {
+        var sum_y = 0.0;
+        let total_px = max(out_hdr_rec2020[0].y, 1.0);
+        for (var k = 0u; k < 64u; k = k + 1u) {
+            sum_y = sum_y + out_hdr_rec2020[k].x;
+        }
+        let mean_y = sum_y / total_px;
+        let auto_g = select(1.0, clamp(0.184 / mean_y, 1e-3, 1e3), mean_y > 1e-5);
+        total_gain = max(total_gain * auto_g, 1e-6);
+    }
     let hdr_rec2020 = rec2020 * total_gain;
     let high_bit_flags = u32(max(u.geom_cs.w, 0.0) + 0.5);
     let write_rgba16 = (high_bit_flags & 1u) != 0u;
     let write_hdr = (high_bit_flags & 2u) != 0u;
+    let write_gm_luma = (high_bit_flags & 4u) != 0u;
     if (write_hdr) {
         out_hdr_rec2020[out_idx] = vec4<f32>(hdr_rec2020, 1.0);
     }
@@ -278,24 +323,84 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let disp_srgb_lin = agx_drt_rec2020_to_srgb(hdr_rec2020, dr_stops);
 
     let cs = u32(u.geom_cs.y);
-    var out_encoded = vec3<f32>(0.0);
+    var out_lin = disp_srgb_lin;
     if (cs == 1u) {
-        out_encoded = srgb_oetf(linear_srgb_to_p3(disp_srgb_lin));
+        out_lin = linear_srgb_to_p3(disp_srgb_lin);
     } else if (cs == 2u) {
-        out_encoded = srgb_oetf(linear_srgb_to_rec2020(disp_srgb_lin));
-    } else {
-        out_encoded = srgb_oetf(disp_srgb_lin);
+        out_lin = linear_srgb_to_rec2020(disp_srgb_lin);
     }
+    let out_encoded = srgb_oetf(out_lin);
 
     // Anti-banding TPDF dither for 8-bit quantization
     let dither = ign_tpdf(vec2<f32>(gid.xy)) * (1.0 / 255.0);
     let q8 = vec3<u32>(round(clamp(out_encoded + dither, vec3<f32>(0.0), vec3<f32>(1.0)) * 255.0));
     out_rgba8[out_idx] = q8.r | (q8.g << 8u) | (q8.b << 16u) | (0xFFu << 24u);
 
+    if (write_gm_luma && !write_hdr) {
+        let y_hdr = max(0.26270021 * hdr_rec2020.r + 0.67799807 * hdr_rec2020.g + 0.05930172 * hdr_rec2020.b, 0.0);
+        var ly = vec3<f32>(0.2126, 0.7152, 0.0722);
+        if (cs == 1u) {
+            ly = vec3<f32>(0.22897, 0.69174, 0.07929);
+        } else if (cs == 2u) {
+            ly = vec3<f32>(0.26270, 0.67800, 0.05930);
+        }
+        let y_sdr = max(dot(out_lin, ly), 0.0);
+        out_hdr_rec2020[out_idx] = vec4<f32>(y_hdr, y_sdr, 0.0, 0.0);
+    }
+
     if (write_rgba16) {
         let q16 = vec3<u32>(round(clamp(out_encoded, vec3<f32>(0.0), vec3<f32>(1.0)) * 65535.0));
         out_rgba16[out_idx] = vec2<u32>(q16.r | (q16.g << 16u), q16.b | (0xFFFFu << 16u));
     }
+}
+
+// Reduces per-pixel (y_hdr, y_sdr) stored in `out_hdr_rec2020` for the current output tile
+// into the tile's disjoint GainMapGrid cells stored in `out_rgba16` as bitcast<u32>(f32) pairs.
+// Uniform packing for this pass:
+//   u.dims      = [tile_w, tile_h, sub_gw, sub_gh]
+//   u.crop_rect = [full_ow, full_oh, full_gw, full_gh]
+//   u.roi_xform = [tile_ox0, tile_oy0, gx0, gy0]
+@compute @workgroup_size(8, 8, 1)
+fn gain_map_reduce(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let tile_w = u32(u.dims.x);
+    let tile_h = u32(u.dims.y);
+    let sub_gw = u32(u.dims.z);
+    let sub_gh = u32(u.dims.w);
+    if (gid.x >= sub_gw || gid.y >= sub_gh) { return; }
+
+    let full_ow = max(u32(u.crop_rect.x), 1u);
+    let full_oh = max(u32(u.crop_rect.y), 1u);
+    let full_gw = max(u32(u.crop_rect.z), 1u);
+    let full_gh = max(u32(u.crop_rect.w), 1u);
+    let tile_ox0 = u32(u.roi_xform.x);
+    let tile_oy0 = u32(u.roi_xform.y);
+    let gx = u32(u.roi_xform.z) + gid.x;
+    let gy = u32(u.roi_xform.w) + gid.y;
+
+    let x0_g = (gx * full_ow) / full_gw;
+    let x1_g = min(max(((gx + 1u) * full_ow) / full_gw, x0_g + 1u), full_ow);
+    let y0_g = (gy * full_oh) / full_gh;
+    let y1_g = min(max(((gy + 1u) * full_oh) / full_gh, y0_g + 1u), full_oh);
+
+    let lx0 = select(0u, x0_g - tile_ox0, x0_g >= tile_ox0);
+    let lx1 = min(select(0u, x1_g - tile_ox0, x1_g >= tile_ox0), tile_w);
+    let ly0 = select(0u, y0_g - tile_oy0, y0_g >= tile_oy0);
+    let ly1 = min(select(0u, y1_g - tile_oy0, y1_g >= tile_oy0), tile_h);
+
+    var sum_h = 0.0;
+    var sum_s = 0.0;
+    var cnt = 0u;
+    for (var y = ly0; y < ly1; y = y + 1u) {
+        let row_off = y * tile_w;
+        for (var x = lx0; x < lx1; x = x + 1u) {
+            let v = out_hdr_rec2020[row_off + x];
+            sum_h = sum_h + v.x;
+            sum_s = sum_s + v.y;
+            cnt = cnt + 1u;
+        }
+    }
+    let inv = 1.0 / f32(max(cnt, 1u));
+    out_rgba16[gid.y * sub_gw + gid.x] = vec2<u32>(bitcast<u32>(sum_h * inv), bitcast<u32>(sum_s * inv));
 }
 
 var<workgroup> wg_luma_acc: array<f32, 256>;

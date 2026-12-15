@@ -294,7 +294,14 @@ class CameraLensCalibrationStore {
         return;
       }
       if (!f.parent.existsSync()) f.parent.createSync(recursive: true);
-      f.writeAsStringSync(jsonEncode(slots.map((e) => e.toMap()).toList()), flush: true);
+      final tmp = File('${f.path}.tmp');
+      tmp.writeAsStringSync(jsonEncode(slots.map((e) => e.toMap()).toList()), flush: true);
+      try {
+        tmp.renameSync(f.path);
+      } catch (_) {
+        if (f.existsSync()) f.deleteSync();
+        tmp.renameSync(f.path);
+      }
     } catch (_) {}
   }
 

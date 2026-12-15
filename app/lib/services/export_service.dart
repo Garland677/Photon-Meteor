@@ -1,6 +1,7 @@
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:flutter/foundation.dart';
 import 'package:path_provider/path_provider.dart';
 
 import '../models/edit_document.dart';
@@ -78,12 +79,20 @@ class ExportSettings {
         windowsOutputDir: json['windows_output_dir'] as String?,
       );
 
-  String toOptionsJson({OutputColorSpace? colorSpaceOverride}) => jsonEncode({
+  String toOptionsJson({
+    OutputColorSpace? colorSpaceOverride,
+    String? thumbnailPath,
+    int? thumbnailMaxEdge,
+  }) => jsonEncode({
         'format': format.wire,
         'quality': quality.clamp(10, 100),
         'keep_metadata': keepMetadata,
         'keep_gps': keepMetadata ? keepGps : false,
         'color_space': (colorSpaceOverride ?? colorSpace).wire,
+        if (thumbnailPath != null && thumbnailPath.isNotEmpty)
+          'thumbnail_path': thumbnailPath,
+        if (thumbnailMaxEdge != null && thumbnailMaxEdge > 0)
+          'thumbnail_max_edge': thumbnailMaxEdge,
       });
 }
 
@@ -200,6 +209,8 @@ class ExportService {
     required PhotoLibraryItem item,
     required ExportSettings settings,
     String? readableSourceOverride,
+    String? thumbnailPath,
+    int? thumbnailMaxEdge,
   }) async {
     final readableSrc = (readableSourceOverride != null && File(readableSourceOverride).existsSync())
         ? readableSourceOverride
@@ -210,6 +221,8 @@ class ExportService {
     final docJson = item.document.toJsonString();
     final optsJson = settings.toOptionsJson(
       colorSpaceOverride: item.document.print.outputColorSpace,
+      thumbnailPath: thumbnailPath,
+      thumbnailMaxEdge: thumbnailMaxEdge,
     );
 
     if (Platform.isAndroid) {
@@ -226,6 +239,11 @@ class ExportService {
       if (res['ok'] != true) {
         throw StateError(res['error']?.toString() ?? 'Export failed');
       }
+      debugPrint(
+        '[PhotonExport] fmt=${settings.format.wire} ${res['width']}x${res['height']} '
+        'bytes=${res['bytes']} total=${res['total_ms']}ms'
+        '(dec=${res['decode_ms']},gpu=${res['gpu_spectral_ms']},sen=${res['sensor_finalize_ms']},enc=${res['encode_ms']})',
+      );
       return StorageService.instance.saveExportedToPictures(
         tempPath: tmpPath,
         fileName: outFileName,
@@ -248,6 +266,11 @@ class ExportService {
       if (res['ok'] != true) {
         throw StateError(res['error']?.toString() ?? 'Export failed');
       }
+      debugPrint(
+        '[PhotonExport] fmt=${settings.format.wire} ${res['width']}x${res['height']} '
+        'bytes=${res['bytes']} total=${res['total_ms']}ms'
+        '(dec=${res['decode_ms']},gpu=${res['gpu_spectral_ms']},sen=${res['sensor_finalize_ms']},enc=${res['encode_ms']})',
+      );
       return outPath;
     }
   }

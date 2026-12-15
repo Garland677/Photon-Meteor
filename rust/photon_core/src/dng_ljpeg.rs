@@ -1221,7 +1221,7 @@ pub fn try_decode_dng_with_dri(
                         let b_idx = ((y % bl_h) * bl_w + (x % bl_w)) * cpp + ch;
                         let b = black_vals.get(b_idx).or_else(|| black_vals.get(ch)).copied().unwrap_or(0.0);
                         let w = white_vals.get(ch).or_else(|| white_vals.first()).copied().unwrap_or(4095.0);
-                        let mut v = ((raw_slice[base + ch] as f32 - b) / (w - b).max(1.0)).max(0.0);
+                        let mut v = (raw_slice[base + ch] as f32 - b) / (w - b).max(1.0);
                         for gm in active_gain_maps {
                             if y >= gm.top
                                 && y < gm.bottom
@@ -1238,7 +1238,7 @@ pub fn try_decode_dng_with_dri(
                         rgb[ch] = v * wb[ch] * exp_scale;
                     }
                     let rec = mul_mat3(&cam_to_rec2020, rgb);
-                    [rec[0].max(0.0), rec[1].max(0.0), rec[2].max(0.0)]
+                    crate::decode::clamp_rec2020_preserve_neutral(rec)
                 })
             })
             .collect()
@@ -1264,7 +1264,7 @@ pub fn try_decode_dng_with_dri(
             let b_idx = (cy % bl_h) * bl_w + (cx % bl_w);
             let b = black_vals.get(b_idx).or_else(|| black_vals.first()).copied().unwrap_or(0.0);
             let w = white_vals.get(c).or_else(|| white_vals.first()).copied().unwrap_or(4095.0);
-            let mut v = ((raw_samples[cy * width + cx] as f32 - b) / (w - b).max(1.0)).max(0.0);
+            let mut v = (raw_samples[cy * width + cx] as f32 - b) / (w - b).max(1.0);
             for gm in &active_gain_maps {
                 if cy >= gm.top
                     && cy < gm.bottom
@@ -1309,7 +1309,7 @@ pub fn try_decode_dng_with_dri(
                         sum[2] / cnt[2].max(1.0),
                     ];
                     let rec = mul_mat3(&cam_to_rec2020, rgb);
-                    [rec[0].max(0.0), rec[1].max(0.0), rec[2].max(0.0)]
+                    crate::decode::clamp_rec2020_preserve_neutral(rec)
                 })
             })
             .collect()

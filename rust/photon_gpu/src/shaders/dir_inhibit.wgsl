@@ -66,19 +66,15 @@ fn compute_inhibitor(@builtin(global_invocation_id) gid: vec3<u32>) {
     let h = u32(u.dims_params.y);
     if (gid.x >= w || gid.y >= h) { return; }
     let idx = gid.y * w + gid.x;
-    let base = idx * 16u;
-
-    var spec_sum = 0.0;
-    for (var p = 0u; p < 16u; p = p + 1u) {
-        let s = unpack2x16float(latent_spec[base + p]);
-        spec_sum = spec_sum + s.x + s.y;
-    }
+    let spec_sum = bitcast<f32>(latent_spec[idx]);
     let ref_e = max(u.curve_info.w, 1e-6);
     let rel_gain = max(u.extra.w, 0.0);
     let e_norm = (spec_sum / ref_e) * rel_gain;
     scalar_a[idx] = e_norm / (e_norm + 0.184);
 }
 
+// Precomputed-weight separable 1D Gaussian blur (weights stored in curve_a_or_self_d[0..=radius],
+// eliminating per-tap exp() across all resolutions).
 @compute @workgroup_size(8, 8, 1)
 fn scalar_blur_h(@builtin(global_invocation_id) gid: vec3<u32>) {
     let w = u32(u.dims_params.x);
@@ -90,14 +86,18 @@ fn scalar_blur_h(@builtin(global_invocation_id) gid: vec3<u32>) {
         scalar_b[idx] = scalar_a[idx];
         return;
     }
-    let inv_2sig = 1.0 / max(2.0 * u.dims_params.w * u.dims_params.w, 1e-4);
-    var sum = 0.0;
-    var wsum = 0.0;
-    for (var dx = -radius; dx <= radius; dx = dx + 1) {
-        let sx = u32(clamp(i32(gid.x) + dx, 0, i32(w) - 1));
-        let wt = exp(-f32(dx * dx) * inv_2sig);
-        sum = sum + scalar_a[gid.y * w + sx] * wt;
-        wsum = wsum + wt;
+    let row_off = gid.y * w;
+    let w0 = curve_a_or_self_d[0u];
+    var sum = scalar_a[idx] * w0;
+    var wsum = w0;
+    let max_x = i32(w) - 1;
+    let gx = i32(gid.x);
+    for (var d = 1; d <= radius; d = d + 1) {
+        let wt = curve_a_or_self_d[u32(d)];
+        let xl = u32(max(gx - d, 0));
+        let xr = u32(min(gx + d, max_x));
+        sum = sum + (scalar_a[row_off + xl] + scalar_a[row_off + xr]) * wt;
+        wsum = wsum + 2.0 * wt;
     }
     scalar_b[idx] = sum / max(wsum, 1e-5);
 }
@@ -113,16 +113,73 @@ fn scalar_blur_v(@builtin(global_invocation_id) gid: vec3<u32>) {
         scalar_a[idx] = scalar_b[idx];
         return;
     }
-    let inv_2sig = 1.0 / max(2.0 * u.dims_params.w * u.dims_params.w, 1e-4);
-    var sum = 0.0;
-    var wsum = 0.0;
-    for (var dy = -radius; dy <= radius; dy = dy + 1) {
-        let sy = u32(clamp(i32(gid.y) + dy, 0, i32(h) - 1));
-        let wt = exp(-f32(dy * dy) * inv_2sig);
-        sum = sum + scalar_b[sy * w + gid.x] * wt;
-        wsum = wsum + wt;
+    let w0 = curve_a_or_self_d[0u];
+    var sum = scalar_b[idx] * w0;
+    var wsum = w0;
+    let max_y = i32(h) - 1;
+    let gy = i32(gid.y);
+    for (var d = 1; d <= radius; d = d + 1) {
+        let wt = curve_a_or_self_d[u32(d)];
+        let yu = u32(max(gy - d, 0));
+        let yd = u32(min(gy + d, max_y));
+        sum = sum + (scalar_b[yu * w + gid.x] + scalar_b[yd * w + gid.x]) * wt;
+        wsum = wsum + 2.0 * wt;
     }
     scalar_a[idx] = sum / max(wsum, 1e-5);
+}
+
+// Exact-coverage 4x box downsample: scalar_a (sw x sh) -> scalar_b (dw x dh).
+// dims_params = [sw, sh, dw, dh].
+@compute @workgroup_size(8, 8, 1)
+fn scalar_downsample_4x(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let sw = u32(u.dims_params.x);
+    let sh = u32(u.dims_params.y);
+    let dw = u32(u.dims_params.z);
+    let dh = u32(u.dims_params.w);
+    if (gid.x >= dw || gid.y >= dh) { return; }
+    let x0 = gid.x * 4u;
+    let y0 = gid.y * 4u;
+    let x1 = min(x0 + 4u, sw);
+    let y1 = min(y0 + 4u, sh);
+    var acc = 0.0;
+    var cnt = 0.0;
+    for (var y = y0; y < y1; y = y + 1u) {
+        let row = y * sw;
+        for (var x = x0; x < x1; x = x + 1u) {
+            acc = acc + scalar_a[row + x];
+            cnt = cnt + 1.0;
+        }
+    }
+    scalar_b[gid.y * dw + gid.x] = acc / max(cnt, 1.0);
+}
+
+// Fixed-scale 4x center-aligned bilinear upsample: scalar_b (sw x sh) -> scalar_a (dw x dh).
+// Uses exact 0.25 scale step so non-multiple-of-4 tile borders stay strictly aligned across seams.
+// dims_params = [sw, sh, dw, dh].
+@compute @workgroup_size(8, 8, 1)
+fn scalar_upsample_4x(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let sw = u32(u.dims_params.x);
+    let sh = u32(u.dims_params.y);
+    let dw = u32(u.dims_params.z);
+    let dh = u32(u.dims_params.w);
+    if (gid.x >= dw || gid.y >= dh) { return; }
+    let fx = clamp((f32(gid.x) + 0.5) * 0.25 - 0.5, 0.0, f32(sw - 1u));
+    let fy = clamp((f32(gid.y) + 0.5) * 0.25 - 0.5, 0.0, f32(sh - 1u));
+    let x0 = u32(floor(fx));
+    let y0 = u32(floor(fy));
+    let x1 = min(x0 + 1u, sw - 1u);
+    let y1 = min(y0 + 1u, sh - 1u);
+    let tx = fx - f32(x0);
+    let ty = fy - f32(y0);
+    let r0 = y0 * sw;
+    let r1 = y1 * sw;
+    let v00 = scalar_b[r0 + x0];
+    let v10 = scalar_b[r0 + x1];
+    let v01 = scalar_b[r1 + x0];
+    let v11 = scalar_b[r1 + x1];
+    let top = v00 + (v10 - v00) * tx;
+    let bot = v01 + (v11 - v01) * tx;
+    scalar_a[gid.y * dw + gid.x] = top + (bot - top) * ty;
 }
 
 // Accumulates threshold-gated, single-sided C1-softened DIR suppression from releaser i onto receiver j.
@@ -186,13 +243,7 @@ fn chromogenic_emit_accumulate(@builtin(global_invocation_id) gid: vec3<u32>) {
     let h = u32(u.dims_params.y);
     if (gid.x >= w || gid.y >= h) { return; }
     let idx = gid.y * w + gid.x;
-    let base = idx * 16u;
-
-    var spec_sum = 0.0;
-    for (var p = 0u; p < 16u; p = p + 1u) {
-        let s = unpack2x16float(latent_spec[base + p]);
-        spec_sum = spec_sum + s.x + s.y;
-    }
+    let spec_sum = bitcast<f32>(latent_spec[idx]);
 
     let ref_e = max(u.curve_info.w, 1e-6);
     let e_norm = spec_sum / ref_e;

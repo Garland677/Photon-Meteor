@@ -142,7 +142,31 @@ fn apply_input_tone(@builtin(global_invocation_id) gid: vec3<u32>) {
 
     var recovered_log = log_y;
     if (abs(hi) > 1e-4 || abs(sh) > 1e-4) {
-        let ab = guide_a[idx];
+        var ab = vec2<f32>(0.0, log_y);
+        let sub_w = u32(u.blur.z);
+        let sub_h = u32(u.blur.w);
+        if (sub_w > 0u && sub_h > 0u) {
+            // Fast Guided Filter (ECCV 2015): fixed-scale 4x center-aligned bilinear sample of (a, b)
+            let fx = clamp((f32(gid.x) + 0.5) * 0.25 - 0.5, 0.0, f32(sub_w - 1u));
+            let fy = clamp((f32(gid.y) + 0.5) * 0.25 - 0.5, 0.0, f32(sub_h - 1u));
+            let x0 = u32(floor(fx));
+            let y0 = u32(floor(fy));
+            let x1 = min(x0 + 1u, sub_w - 1u);
+            let y1 = min(y0 + 1u, sub_h - 1u);
+            let tx = fx - f32(x0);
+            let ty = fy - f32(y0);
+            let r0 = y0 * sub_w;
+            let r1 = y1 * sub_w;
+            let v00 = guide_a[r0 + x0];
+            let v10 = guide_a[r0 + x1];
+            let v01 = guide_a[r1 + x0];
+            let v11 = guide_a[r1 + x1];
+            let top = v00 + (v10 - v00) * tx;
+            let bot = v01 + (v11 - v01) * tx;
+            ab = top + (bot - top) * ty;
+        } else {
+            ab = guide_a[idx];
+        }
         let l_guide = ab.x * log_y + ab.y;
 
         // Strictly monotone C1 soft-knee highlight / shadow offset computed on
@@ -167,4 +191,29 @@ fn apply_input_tone(@builtin(global_invocation_id) gid: vec3<u32>) {
     let scale = target_y / y_in;
 
     work_rgb[idx] = vec4<f32>(max(rgb * scale, vec3<f32>(0.0)), 1.0);
+}
+
+// Exact-coverage 4x box downsample for Fast Guided Filter: guide_a (w x h) -> guide_b (sub_w x sub_h).
+// u.dims_exp_hi.xy = (w, h), u.blur.zw = (sub_w, sub_h).
+@compute @workgroup_size(8, 8, 1)
+fn guide_downsample_4x(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let sw = u32(u.dims_exp_hi.x);
+    let sh = u32(u.dims_exp_hi.y);
+    let dw = u32(u.blur.z);
+    let dh = u32(u.blur.w);
+    if (gid.x >= dw || gid.y >= dh) { return; }
+    let x0 = gid.x * 4u;
+    let y0 = gid.y * 4u;
+    let x1 = min(x0 + 4u, sw);
+    let y1 = min(y0 + 4u, sh);
+    var acc = vec2<f32>(0.0, 0.0);
+    var cnt = 0.0;
+    for (var y = y0; y < y1; y = y + 1u) {
+        let row = y * sw;
+        for (var x = x0; x < x1; x = x + 1u) {
+            acc = acc + guide_a[row + x];
+            cnt = cnt + 1.0;
+        }
+    }
+    guide_b[gid.y * dw + gid.x] = acc / max(cnt, 1.0);
 }

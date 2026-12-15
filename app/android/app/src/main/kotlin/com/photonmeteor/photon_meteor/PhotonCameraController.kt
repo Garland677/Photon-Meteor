@@ -10,6 +10,10 @@ import android.graphics.Bitmap
 import android.graphics.ImageFormat
 import android.graphics.Rect
 import android.graphics.SurfaceTexture
+import android.hardware.Sensor
+import android.hardware.SensorEvent
+import android.hardware.SensorEventListener
+import android.hardware.SensorManager
 import android.hardware.camera2.CameraCaptureSession
 import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CameraDevice
@@ -38,7 +42,6 @@ import android.os.HandlerThread
 import android.os.Process
 import android.provider.MediaStore
 import android.util.Size
-import android.view.OrientationEventListener
 import android.view.Surface
 import androidx.core.content.ContextCompat
 import io.flutter.plugin.common.MethodChannel
@@ -56,6 +59,7 @@ import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.math.abs
+import kotlin.math.atan2
 import kotlin.math.exp
 import kotlin.math.hypot
 import kotlin.math.ln
@@ -213,7 +217,17 @@ class PhotonCameraController(
     private var sensorOrientation: Int = 90
     @Volatile private var activeLensFacing: Int = CameraCharacteristics.LENS_FACING_BACK
     @Volatile private var deviceRotationDeg: Int = 0
-    private var orientationListener: OrientationEventListener? = null
+    private val sensorManager: SensorManager? =
+        activity.getSystemService(Context.SENSOR_SERVICE) as? SensorManager
+    private var orientationSensorListener: SensorEventListener? = null
+    @Volatile private var orientationSensorTypeName: String = "NONE"
+    @Volatile private var orientationInitialized: Boolean = false
+    @Volatile private var lastGravityX: Float = 0f
+    @Volatile private var lastGravityY: Float = 0f
+    @Volatile private var lastGravityZ: Float = 0f
+    @Volatile private var lastRawOrientationDeg: Int = -1
+    private val accelLowPass = FloatArray(3)
+    private var accelLowPassReady: Boolean = false
     private var previewSize: Size = Size(1440, 1080)
     private var availableLenses: List<LensInfo> = emptyList()
 
@@ -235,8 +249,11 @@ class PhotonCameraController(
     @Volatile private var autoDarkLastDirMs: Long = 0L
     @Volatile private var autoDarkHoldUntilMs: Long = 0L
     @Volatile private var autoDarkHoldRefY: Double = 0.0
+    @Volatile private var autoDarkExitMs: Long = 0L
+    @Volatile private var autoDarkOverbrightCount: Int = 0
+    @Volatile private var autoDarkUse100msCap: Boolean = false
 
-    private fun clearAutoDarkSlowShutter() {
+    private fun clearAutoDarkSlowShutter(recordExitCooldown: Boolean = false) {
         autoDarkSlowShutterActive = false
         autoDarkShutterNs = 0L
         autoDarkIso = 0
@@ -247,6 +264,11 @@ class PhotonCameraController(
         autoDarkLastDirMs = 0L
         autoDarkHoldUntilMs = 0L
         autoDarkHoldRefY = 0.0
+        autoDarkOverbrightCount = 0
+        autoDarkUse100msCap = false
+        if (recordExitCooldown) {
+            autoDarkExitMs = System.currentTimeMillis()
+        }
     }
     @Volatile private var lastAutoMeterAdjustMs: Long = 0L
     private var manualShutterNs: Long? = null // null => Auto shutter
@@ -306,20 +328,158 @@ class PhotonCameraController(
         READY("ready"),
     }
 
+    private enum class FlashSource(val wire: String) {
+        NONE("none"),
+        NATIVE("native"),
+        AUX_TORCH("aux_torch"),
+    }
+
+    @Volatile private var auxFlashCameraId: String? = null
+    @Volatile private var auxTorchActive: Boolean = false
+    @Volatile private var auxTorchReportedOn: Boolean = false
+    @Volatile private var auxTorchUnavailable: Boolean = false
+    private val auxFlashBlockedLensIds = java.util.Collections.synchronizedSet(mutableSetOf<String>())
+    private var torchCallbackRegistered: Boolean = false
+    private val torchCallback = object : CameraManager.TorchCallback() {
+        override fun onTorchModeUnavailable(cameraId: String) {
+            if (cameraId == auxFlashCameraId) {
+                auxTorchUnavailable = true
+                auxTorchReportedOn = false
+            }
+        }
+
+        override fun onTorchModeChanged(cameraId: String, enabled: Boolean) {
+            if (cameraId == auxFlashCameraId) {
+                auxTorchUnavailable = false
+                auxTorchReportedOn = enabled
+                if (enabled &&
+                    !flashTorchActive &&
+                    !flashCaptureActive &&
+                    !auxTorchActive &&
+                    flashPrepState != FlashPrepState.PREPARING &&
+                    flashTorchForceOffRetries < 3
+                ) {
+                    flashTorchForceOffRetries += 1
+                    cameraHandler?.post {
+                        if (!flashTorchActive && !flashCaptureActive && flashPrepState != FlashPrepState.PREPARING) {
+                            setAuxTorchLocked(false, force = true)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private fun ensureAuxFlashDiscoveryAndCallbackLocked() {
+        if (auxFlashCameraId == null) {
+            var found: String? = null
+            try {
+                val ids = cameraManager.cameraIdList
+                // Prefer rear main camera "0" when it owns the physical flash unit
+                if (ids.contains("0")) {
+                    val c0 = cameraManager.getCameraCharacteristics("0")
+                    if (c0.get(CameraCharacteristics.LENS_FACING) == CameraCharacteristics.LENS_FACING_BACK &&
+                        c0.get(CameraCharacteristics.FLASH_INFO_AVAILABLE) == true
+                    ) {
+                        found = "0"
+                    }
+                }
+                if (found == null) {
+                    for (id in ids) {
+                        val c = try { cameraManager.getCameraCharacteristics(id) } catch (_: Exception) { continue }
+                        if (c.get(CameraCharacteristics.LENS_FACING) == CameraCharacteristics.LENS_FACING_BACK &&
+                            c.get(CameraCharacteristics.FLASH_INFO_AVAILABLE) == true
+                        ) {
+                            found = id
+                            break
+                        }
+                    }
+                }
+            } catch (_: Exception) {}
+            auxFlashCameraId = found
+        }
+        val handler = cameraHandler
+        if (!torchCallbackRegistered && handler != null && auxFlashCameraId != null) {
+            try {
+                cameraManager.registerTorchCallback(torchCallback, handler)
+                torchCallbackRegistered = true
+            } catch (_: Exception) {}
+        }
+    }
+
+    private fun resolveFlashSource(
+        chars: CameraCharacteristics? = activeChars,
+        openCamId: String? = activeOpenCameraId,
+        lensId: String? = activeLensId,
+        facing: Int = activeLensFacing,
+    ): FlashSource {
+        if (facing == CameraCharacteristics.LENS_FACING_FRONT) return FlashSource.NONE
+        if (chars?.get(CameraCharacteristics.FLASH_INFO_AVAILABLE) == true) {
+            return FlashSource.NATIVE
+        }
+        val auxId = auxFlashCameraId
+        if (auxId != null &&
+            auxId != openCamId &&
+            !auxTorchUnavailable &&
+            (lensId == null || !auxFlashBlockedLensIds.contains(lensId))
+        ) {
+            return FlashSource.AUX_TORCH
+        }
+        return FlashSource.NONE
+    }
+
+    private fun setAuxTorchLocked(enabled: Boolean, force: Boolean = false): Boolean {
+        val auxId = auxFlashCameraId ?: return false
+        if (!enabled && !force && !auxTorchActive && !auxTorchReportedOn) {
+            return true
+        }
+        return try {
+            cameraManager.setTorchMode(auxId, enabled)
+            auxTorchActive = enabled
+            if (!enabled) {
+                auxTorchReportedOn = false
+            }
+            true
+        } catch (e: Exception) {
+            android.util.Log.w("PhotonFlash", "setTorchMode($auxId, $enabled) failed: ${e.message}")
+            if (enabled) {
+                auxTorchActive = false
+                activeLensId?.let { auxFlashBlockedLensIds.add(it) }
+            } else {
+                auxTorchActive = false
+                auxTorchReportedOn = false
+            }
+            false
+        }
+    }
+
     @Volatile private var flashPrepState: FlashPrepState = FlashPrepState.OFF
     @Volatile private var flashTorchActive: Boolean = false
     @Volatile private var flashCaptureActive: Boolean = false
     @Volatile private var flashMeasuredExposureNs: Long = 0L
     @Volatile private var flashMeasuredIso: Int = 0
     @Volatile private var flashMeasuredPostRawBoost: Int = 100
+    @Volatile private var flashMeasuredNeutral: DoubleArray? = null
+    @Volatile private var flashMeasuredAwbGains: DoubleArray? = null
+    @Volatile private var flashMeasuredNeutralIsPhysical: Boolean = false
+    @Volatile private var flashCaptureNeutral: DoubleArray? = null
+    @Volatile private var flashCaptureAwbGains: DoubleArray? = null
+    @Volatile private var flashCaptureNeutralIsPhysical: Boolean = false
+    @Volatile private var flashCapturePrevNeutral: DoubleArray? = null
+    @Volatile private var flashCaptureAwbStableFrames: Int = 0
+    @Volatile private var flashWarmupAwbExtraFrames: Int = 0
     @Volatile private var flashPrepStartedMs: Long = 0L
     @Volatile private var flashPrepStableFrames: Int = 0
     @Volatile private var flashPrepPrevExpNs: Long = 0L
     @Volatile private var flashPrepPrevIso: Int = 0
+    @Volatile private var flashPrepPrevNeutral: DoubleArray? = null
+    @Volatile private var flashPrepAwbStableFrames: Int = 0
     @Volatile private var flashPrepWaitAf: Boolean = true
     @Volatile private var flashPrepAfTriggered: Boolean = false
     @Volatile private var flashPrepAfTriggerMs: Long = 0L
     @Volatile private var flashPrepSawActiveScan: Boolean = false
+    @Volatile private var flashPrepLitFrames: Int = 0
+    @Volatile private var flashPrepAfRetries: Int = 0
     private var flashPrepAfStartRunnable: Runnable? = null
     private var flashPrepTimeoutRunnable: Runnable? = null
     @Volatile private var flashWarmupSkipLitFrames: Int = 0
@@ -330,29 +490,69 @@ class PhotonCameraController(
     @Volatile private var flashCaptureStartedMs: Long = 0L
     private var flashWarmupCallback: (() -> Unit)? = null
     private var flashWarmupTimeoutRunnable: Runnable? = null
+    @Volatile private var flashResidualTorchFrames: Int = 0
+    @Volatile private var flashTorchForceOffRetries: Int = 0
 
     private fun isFlashLitResult(request: CaptureRequest, result: TotalCaptureResult): Boolean {
         val expectedTag = activeFlashCaptureTag
         if (expectedTag != null) {
             return request.tag == expectedTag
         }
+        if (auxTorchActive) return true
         val reqFlash = request.get(CaptureRequest.FLASH_MODE)
         val resFlash = result.get(CaptureResult.FLASH_MODE)
         return reqFlash == CameraMetadata.FLASH_MODE_TORCH ||
             resFlash == CameraMetadata.FLASH_MODE_TORCH
     }
 
-    private fun restorePreviewAfterCapture() {
+    private fun submitExplicitFlashOffFrame(stopRepeatingFirst: Boolean = false) {
+        val device = cameraDevice ?: return
+        val session = captureSession ?: return
+        val pSurf = previewSurface ?: return
+        val hasFlashHw = activeChars?.get(CameraCharacteristics.FLASH_INFO_AVAILABLE) == true
+        if (!hasFlashHw) return
+        try {
+            if (stopRepeatingFirst) {
+                try { session.stopRepeating() } catch (_: Exception) {}
+            }
+            val offReq = device.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW)
+            offReq.addTarget(pSurf)
+            applyExposureAndAfToBuilder(offReq)
+            offReq.set(CaptureRequest.FLASH_MODE, CameraMetadata.FLASH_MODE_OFF)
+            session.capture(offReq.build(), previewCaptureCallback, cameraHandler)
+        } catch (_: Exception) {}
+    }
+
+    private fun forceTurnOffFlashTorchLocked(stopRepeatingFirst: Boolean = false) {
+        val wasNativeActive = flashCaptureActive || flashTorchActive
+        val wasAuxActive = auxTorchActive || auxTorchReportedOn
+        flashWarmupTimeoutRunnable?.let { cameraHandler?.removeCallbacks(it) }
+        flashWarmupTimeoutRunnable = null
+        flashWarmupCallback = null
         flashCaptureActive = false
         flashTorchActive = false
+        if (wasAuxActive || stopRepeatingFirst) {
+            setAuxTorchLocked(false, force = wasAuxActive || stopRepeatingFirst)
+        }
         flashWarmupSkipLitFrames = 0
         flashWarmupWaitFrames = 0
         flashCaptureMinSensorTs = 0L
         activeFlashCaptureTag = null
+        flashResidualTorchFrames = 0
         if (flashPrepState == FlashPrepState.READY) {
             clearLockedAeSnapshot()
         }
+        if (wasNativeActive || stopRepeatingFirst) {
+            submitExplicitFlashOffFrame(stopRepeatingFirst = stopRepeatingFirst)
+        }
         updateRepeatingPreview(triggerAf = false)
+    }
+
+    private fun restorePreviewAfterCapture() {
+        val wasFlash = flashCaptureActive || flashTorchActive || auxTorchActive || auxTorchReportedOn ||
+            flashPrepState != FlashPrepState.OFF
+        flashTorchForceOffRetries = 0
+        forceTurnOffFlashTorchLocked(stopRepeatingFirst = wasFlash)
     }
 
     private fun notifyFlashState(state: FlashPrepState) {
@@ -371,6 +571,8 @@ class PhotonCameraController(
         flashPrepAfTriggered = false
         flashPrepAfTriggerMs = 0L
         flashPrepSawActiveScan = false
+        flashPrepLitFrames = 0
+        flashPrepAfRetries = 0
         flashWarmupTimeoutRunnable?.let { cameraHandler?.removeCallbacks(it) }
         flashWarmupTimeoutRunnable = null
         flashWarmupSkipLitFrames = 0
@@ -382,33 +584,81 @@ class PhotonCameraController(
         flashPrepState = FlashPrepState.OFF
         flashTorchActive = false
         flashCaptureActive = false
+        if (auxTorchActive || auxTorchReportedOn) {
+            setAuxTorchLocked(false)
+        }
         flashMeasuredExposureNs = 0L
         flashMeasuredIso = 0
         flashMeasuredPostRawBoost = 100
+        flashMeasuredNeutral = null
+        flashMeasuredAwbGains = null
+        flashMeasuredNeutralIsPhysical = false
+        flashCaptureNeutral = null
+        flashCaptureAwbGains = null
+        flashCaptureNeutralIsPhysical = false
+        flashCapturePrevNeutral = null
+        flashCaptureAwbStableFrames = 0
+        flashWarmupAwbExtraFrames = 0
         flashPrepStableFrames = 0
         flashPrepPrevExpNs = 0L
         flashPrepPrevIso = 0
+        flashPrepPrevNeutral = null
+        flashPrepAwbStableFrames = 0
         if (notify && changed) {
             notifyFlashState(FlashPrepState.OFF)
         }
     }
 
-    private fun completeFlashPrepareLocked(expNs: Long?, iso: Int?, postRawBoost: Int?) {
+    private fun completeFlashPrepareLocked(
+        expNs: Long?,
+        iso: Int?,
+        postRawBoost: Int?,
+        measuredNeutral: DoubleArray? = null,
+        measuredAwbGains: DoubleArray? = null,
+    ) {
         if (flashPrepState != FlashPrepState.PREPARING) return
         flashPrepAfStartRunnable?.let { cameraHandler?.removeCallbacks(it) }
         flashPrepAfStartRunnable = null
         flashPrepTimeoutRunnable?.let { cameraHandler?.removeCallbacks(it) }
         flashPrepTimeoutRunnable = null
+        val hadSawActiveScan = flashPrepSawActiveScan
+        val afRetriesUsed = flashPrepAfRetries
+        val afElapsedMs = if (flashPrepAfTriggered && flashPrepAfTriggerMs > 0L) {
+            (System.currentTimeMillis() - flashPrepAfTriggerMs).coerceAtLeast(0L)
+        } else 0L
+        val lastAfState = lastPreviewCaptureResult?.get(CaptureResult.CONTROL_AF_STATE)
         flashPrepAfTriggered = false
         flashPrepAfTriggerMs = 0L
         flashPrepSawActiveScan = false
+        flashPrepLitFrames = 0
+        flashPrepAfRetries = 0
         val effExp = (expNs?.takeIf { it > 0L } ?: lastAeExposureNs).coerceAtLeast(1_000_000L)
         val effIso = (iso?.takeIf { it > 0 } ?: lastAeIso).coerceAtLeast(50)
         val effBoost = (postRawBoost ?: lastAePostRawBoost).coerceIn(100, 1600)
         flashMeasuredExposureNs = effExp
         flashMeasuredIso = effIso
         flashMeasuredPostRawBoost = effBoost
+        val resolvedNeutral = measuredNeutral?.takeIf { !isDegenerateUnitRgb(it) }
+            ?: lastPreviewNeutral?.takeIf { !isDegenerateUnitRgb(it) }
+        val resolvedGains = measuredAwbGains?.takeIf { !isDegenerateUnitRgb(it) }
+            ?: lastPreviewAwbGains?.takeIf { !isDegenerateUnitRgb(it) }
+        flashMeasuredNeutral = resolvedNeutral?.clone()
+        flashMeasuredAwbGains = resolvedGains?.clone()
+        flashMeasuredNeutralIsPhysical = lastPreviewNeutralIsPhysical
+        android.util.Log.i(
+            "PhotonFlash",
+            "Flash prepare complete: exp=${effExp / 1_000_000.0}ms iso=$effIso boost=$effBoost " +
+                "afState=$lastAfState sawActiveScan=$hadSawActiveScan afRetries=$afRetriesUsed afElapsedMs=$afElapsedMs " +
+                "neutral=${flashMeasuredNeutral?.joinToString(",") { String.format(Locale.US, "%.4f", it) } ?: "null"}",
+        )
         flashTorchActive = false
+        val hadAux = auxTorchActive || auxTorchReportedOn
+        if (hadAux) {
+            setAuxTorchLocked(false, force = true)
+        }
+        flashResidualTorchFrames = 0
+        flashTorchForceOffRetries = 0
+        submitExplicitFlashOffFrame(stopRepeatingFirst = true)
         flashPrepState = FlashPrepState.READY
         // Hold AF locked at flash-measured focus position while torch is off in standby.
         lockMode = AfAeLockMode.PERMANENT
@@ -426,6 +676,12 @@ class PhotonCameraController(
     @Volatile private var lockedAePostRawBoost: Int = 100
     @Volatile private var lockedAeEvSteps: Int = 0
     private var splitAeRelockRunnable: Runnable? = null
+    @Volatile private var remeterPending: Boolean = false
+    @Volatile private var remeterPermanent: Boolean = false
+    @Volatile private var remeterStartMs: Long = 0L
+    @Volatile private var remeterStableFrames: Int = 0
+    @Volatile private var remeterLastExpNs: Long = 0L
+    @Volatile private var remeterLastIso: Int = 0
 
     // Sub-preview 2fps state
     private val latestSubFrame = AtomicReference<SubPreviewFrame?>(null)
@@ -460,6 +716,7 @@ class PhotonCameraController(
         expNs: Long = lastAeExposureNs,
         iso: Int = lastAeIso,
         postRawBoost: Int = lastAePostRawBoost,
+        useManualHold: Boolean = false,
     ) {
         if (manualShutterNs != null || manualIso != null) {
             clearLockedAeSnapshot()
@@ -484,7 +741,7 @@ class PhotonCameraController(
         lockedAeIso = iso
         lockedAePostRawBoost = safeBoost
         lockedAeEvSteps = evSteps
-        lockedAeUseManualHold = !isoClampedUnrecoverable
+        lockedAeUseManualHold = useManualHold && !isoClampedUnrecoverable
         lockedAeHoldActive = true
     }
 
@@ -564,8 +821,12 @@ class PhotonCameraController(
         val timestamp: Long,
         val width: Int,
         val height: Int,
-        val bytes: ByteArray,
-    )
+        var bytes: ByteArray,
+    ) {
+        fun release() {
+            bytes = ByteArray(0)
+        }
+    }
 
     // Scheme B: Application-level Zero-Shutter-Lag (ZSL) 4-frame RAW ring buffer
     // Copies compact 16-bit RAW_SENSOR bytes immediately and releases the HAL Image slot
@@ -807,10 +1068,11 @@ class PhotonCameraController(
         }
         if (isZslRingActive()) {
             val rawFrame = copyCompactRaw16AndClose(img) ?: return
+            val maxZslFrames = if (rawFrame.width.toLong() * rawFrame.height.toLong() > 24_000_000L) 4 else 6
             synchronized(zslLock) {
                 zslImages.addLast(Pair(rawFrame.timestamp, rawFrame))
-                while (zslImages.size > 6) {
-                    zslImages.removeFirst()
+                while (zslImages.size > maxZslFrames) {
+                    zslImages.removeFirst().second.release()
                 }
             }
         } else {
@@ -1762,36 +2024,98 @@ class PhotonCameraController(
     }
 
     private fun startOrientationListenerOnUi() {
-        if (orientationListener == null) {
-            orientationListener = object : OrientationEventListener(activity) {
-                override fun onOrientationChanged(orientation: Int) {
-                    if (orientation == ORIENTATION_UNKNOWN) return
-                    val next = when {
-                        orientation >= 335 || orientation <= 25 -> 0
-                        orientation in 65..115 -> 90
-                        orientation in 155..205 -> 180
-                        orientation in 245..295 -> 270
+        val mgr = sensorManager ?: return
+        val gravitySensor = mgr.getDefaultSensor(Sensor.TYPE_GRAVITY)
+        val sensor = gravitySensor ?: mgr.getDefaultSensor(Sensor.TYPE_ACCELEROMETER)
+        if (sensor == null) {
+            orientationSensorTypeName = "NONE"
+            return
+        }
+        orientationSensorTypeName = if (gravitySensor != null) "GRAVITY" else "ACCELEROMETER"
+        val useLowPass = (gravitySensor == null)
+        orientationInitialized = false
+        accelLowPassReady = false
+
+        orientationSensorListener?.let {
+            try { mgr.unregisterListener(it) } catch (_: Exception) {}
+        }
+        val listener = object : SensorEventListener {
+            override fun onSensorChanged(event: SensorEvent) {
+                val vals = event.values
+                if (vals.size < 3) return
+                val gx: Float
+                val gy: Float
+                val gz: Float
+                if (useLowPass) {
+                    if (!accelLowPassReady) {
+                        accelLowPass[0] = vals[0]
+                        accelLowPass[1] = vals[1]
+                        accelLowPass[2] = vals[2]
+                        accelLowPassReady = true
+                    } else {
+                        val alpha = 0.25f
+                        accelLowPass[0] += alpha * (vals[0] - accelLowPass[0])
+                        accelLowPass[1] += alpha * (vals[1] - accelLowPass[1])
+                        accelLowPass[2] += alpha * (vals[2] - accelLowPass[2])
+                    }
+                    gx = accelLowPass[0]
+                    gy = accelLowPass[1]
+                    gz = accelLowPass[2]
+                } else {
+                    gx = vals[0]
+                    gy = vals[1]
+                    gz = vals[2]
+                }
+                lastGravityX = gx
+                lastGravityY = gy
+                lastGravityZ = gz
+
+                // Ignore only when device is nearly flat on a horizontal surface (~within 12 deg)
+                val xyMag = hypot(gx.toDouble(), gy.toDouble())
+                if (xyMag < 2.0) return
+
+                // Exact Android clockwise physical orientation convention:
+                // 0 = upright portrait, 90 = right edge down, 180 = reverse portrait, 270 = left edge down
+                val x = -gx.toDouble()
+                val y = -gy.toDouble()
+                var deg = 90 - Math.toDegrees(atan2(-y, x)).roundToInt()
+                while (deg >= 360) deg -= 360
+                while (deg < 0) deg += 360
+                lastRawOrientationDeg = deg
+
+                val next = if (!orientationInitialized) {
+                    orientationInitialized = true
+                    ((deg + 45) / 90 * 90) % 360
+                } else {
+                    when {
+                        deg >= 325 || deg <= 35 -> 0
+                        deg in 55..125 -> 90
+                        deg in 145..215 -> 180
+                        deg in 235..305 -> 270
                         else -> deviceRotationDeg
                     }
-                    if (next != deviceRotationDeg) {
-                        deviceRotationDeg = next
-                        activity.runOnUiThread {
-                            try {
-                                channel.invokeMethod("onOrientationChanged", mapOf("degrees" to next))
-                            } catch (_: Exception) {}
-                        }
+                }
+                if (next != deviceRotationDeg) {
+                    deviceRotationDeg = next
+                    activity.runOnUiThread {
+                        try {
+                            channel.invokeMethod("onOrientationChanged", mapOf("degrees" to next))
+                        } catch (_: Exception) {}
                     }
                 }
             }
+
+            override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) {}
         }
-        if (orientationListener?.canDetectOrientation() == true) {
-            orientationListener?.enable()
-        }
+        orientationSensorListener = listener
+        try {
+            mgr.registerListener(listener, sensor, SensorManager.SENSOR_DELAY_UI)
+        } catch (_: Exception) {}
     }
 
     private fun stopOrientationListenerOnUi() {
         try {
-            orientationListener?.disable()
+            orientationSensorListener?.let { sensorManager?.unregisterListener(it) }
         } catch (_: Exception) {}
     }
 
@@ -1916,6 +2240,7 @@ class PhotonCameraController(
                         activeWbGainB = cand.wbGainB
                         sensorOrientation = chars.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 90
                         activeLensFacing = chars.get(CameraCharacteristics.LENS_FACING) ?: CameraCharacteristics.LENS_FACING_BACK
+                        ensureAuxFlashDiscoveryAndCallbackLocked()
                         lastAeHasTelemetry = false
                         lastAePostRawBoost = 100
                         warmUpLocationAsync()
@@ -2175,7 +2500,18 @@ class PhotonCameraController(
             "activeLensId" to active.id,
             "activeLensFacing" to active.facing,
             "supportsRaw" to active.supportsRaw,
-            "hasFlash" to ((chars.get(CameraCharacteristics.FLASH_INFO_AVAILABLE) == true) && active.facing != "front"),
+            "hasFlash" to (resolveFlashSource(
+                chars = chars,
+                openCamId = activeOpenCameraId,
+                lensId = active.id,
+                facing = if (active.facing == "front") CameraCharacteristics.LENS_FACING_FRONT else CameraCharacteristics.LENS_FACING_BACK,
+            ) != FlashSource.NONE),
+            "flashSource" to resolveFlashSource(
+                chars = chars,
+                openCamId = activeOpenCameraId,
+                lensId = active.id,
+                facing = if (active.facing == "front") CameraCharacteristics.LENS_FACING_FRONT else CameraCharacteristics.LENS_FACING_BACK,
+            ).wire,
             "minEvSteps" to (evRange?.lower ?: -12),
             "maxEvSteps" to (evRange?.upper ?: 12),
             "evStep" to (evStep?.toDouble() ?: (1.0 / 3.0)),
@@ -2402,7 +2738,12 @@ class PhotonCameraController(
     ) {
         builder.set(CaptureRequest.CONTROL_MODE, CameraMetadata.CONTROL_MODE_AUTO)
         builder.set(CaptureRequest.CONTROL_AWB_MODE, CameraMetadata.CONTROL_AWB_MODE_AUTO)
-        builder.set(CaptureRequest.CONTROL_AWB_LOCK, lockForStillCapture || (lockMode != AfAeLockMode.AUTO))
+        // Never lock AWB while torch is illuminating for flash prepare or flash capture warm-up:
+        // standby flash READY sets lockMode=PERMANENT for AF hold, which would otherwise latch
+        // warm ambient AWB (~3000K) onto the ~5500K LED flash scene and cause a severe blue cast.
+        val allowAwbLock = lockForStillCapture ||
+            (lockMode != AfAeLockMode.AUTO && flashPrepState != FlashPrepState.PREPARING && !flashCaptureActive)
+        builder.set(CaptureRequest.CONTROL_AWB_LOCK, allowAwbLock)
         builder.set(CaptureRequest.CONTROL_EFFECT_MODE, CameraMetadata.CONTROL_EFFECT_MODE_OFF)
         builder.set(CaptureRequest.CONTROL_SCENE_MODE, CameraMetadata.CONTROL_SCENE_MODE_DISABLED)
         try {
@@ -2672,8 +3013,7 @@ class PhotonCameraController(
         // Control torch/flash illumination for flash-ready metering and flash capture
         val hasFlashHw = activeChars?.get(CameraCharacteristics.FLASH_INFO_AVAILABLE) == true
         if (hasFlashHw) {
-            val wantTorch = flashTorchActive || flashCaptureActive ||
-                (lockForStillCapture && flashPrepState != FlashPrepState.OFF)
+            val wantTorch = flashTorchActive || flashCaptureActive
             try {
                 builder.set(
                     CaptureRequest.FLASH_MODE,
@@ -2789,7 +3129,7 @@ class PhotonCameraController(
                 }
             }
             previewFrameCount += 1L
-            val flashLitNow = if (flashCaptureActive) isFlashLitResult(request, result) else false
+            val flashLitNow = if (flashCaptureActive || flashTorchActive) isFlashLitResult(request, result) else false
             val allowZslForFlash = !flashCaptureActive || (flashLitNow && flashWarmupSkipLitFrames <= 0)
             if (isZslRingActive() && allowZslForFlash) {
                 val sensorTs = result.get(CaptureResult.SENSOR_TIMESTAMP)
@@ -2850,6 +3190,19 @@ class PhotonCameraController(
 
                 val needAf = flashPrepWaitAf && isAfSupported(activeChars)
                 val afState = result.get(CaptureResult.CONTROL_AF_STATE)
+                if (flashLitNow) {
+                    flashPrepLitFrames += 1
+                }
+                // Trigger active single-shot AF once the torch has visibly illuminated >= 2 frames
+                // (with 400ms fallback runnable in startFlashPrepare for HALs that omit FLASH_MODE_TORCH).
+                if (needAf && !flashPrepAfTriggered && flashPrepLitFrames >= 2 && elapsedMs >= 160L) {
+                    flashPrepAfStartRunnable?.let { cameraHandler?.removeCallbacks(it) }
+                    flashPrepAfStartRunnable = null
+                    flashPrepAfTriggered = true
+                    flashPrepAfTriggerMs = nowMs
+                    flashPrepSawActiveScan = false
+                    updateRepeatingPreview(triggerAf = true)
+                }
                 if (needAf && flashPrepAfTriggered && afState == CaptureResult.CONTROL_AF_STATE_ACTIVE_SCAN) {
                     flashPrepSawActiveScan = true
                 }
@@ -2861,12 +3214,28 @@ class PhotonCameraController(
                         aeState == CaptureResult.CONTROL_AE_STATE_FLASH_REQUIRED ||
                         aeState == null)
                     val afElapsedMs = if (flashPrepAfTriggered) (nowMs - flashPrepAfTriggerMs) else 0L
-                    val afLockedResult = afState == CaptureResult.CONTROL_AF_STATE_FOCUSED_LOCKED ||
-                        afState == CaptureResult.CONTROL_AF_STATE_NOT_FOCUSED_LOCKED
+                    val afFocusedLocked = afState == CaptureResult.CONTROL_AF_STATE_FOCUSED_LOCKED
+                    val afNotFocusedLocked = afState == CaptureResult.CONTROL_AF_STATE_NOT_FOCUSED_LOCKED
+                    val needAfRetry = needAf && flashPrepAfTriggered && flashPrepAfRetries < 1 && (
+                        (afNotFocusedLocked && (flashPrepSawActiveScan || afElapsedMs >= 350L)) ||
+                            (!flashPrepSawActiveScan && !afFocusedLocked && afElapsedMs >= 700L)
+                        )
+                    if (needAfRetry) {
+                        flashPrepAfRetries += 1
+                        flashPrepAfTriggerMs = nowMs
+                        flashPrepSawActiveScan = false
+                        android.util.Log.i(
+                            "PhotonFlash",
+                            "Retrying flash prepare AF (afState=$afState, elapsedMs=$elapsedMs)",
+                        )
+                        updateRepeatingPreview(triggerAf = true, cancelAf = true)
+                    }
                     val afSettled = !needAf ||
-                        (flashPrepAfTriggered &&
-                            ((afLockedResult && (flashPrepSawActiveScan || afElapsedMs >= 260L)) ||
-                                afElapsedMs >= 2600L))
+                        (!needAfRetry && flashPrepAfTriggered && (
+                            (afFocusedLocked && (flashPrepSawActiveScan || afElapsedMs >= 750L)) ||
+                                (afNotFocusedLocked && flashPrepAfRetries >= 1 && (flashPrepSawActiveScan || afElapsedMs >= 500L)) ||
+                                afElapsedMs >= 2200L
+                            ))
                     val expStable = flashPrepPrevExpNs > 0L &&
                         abs(expNs - flashPrepPrevExpNs).toDouble() / max(flashPrepPrevExpNs, 1L) <= 0.08
                     val isoStable = flashPrepPrevIso > 0 &&
@@ -2878,15 +3247,74 @@ class PhotonCameraController(
                     } else {
                         flashPrepStableFrames = 0
                     }
-                    if ((aeSettled && afSettled && flashPrepStableFrames >= 2) ||
-                        (aeSettled && afSettled && elapsedMs >= 1200L)
+                    val awbState = result.get(CaptureResult.CONTROL_AWB_STATE)
+                    val awbConverged = (awbState == CaptureResult.CONTROL_AWB_STATE_CONVERGED ||
+                        awbState == CaptureResult.CONTROL_AWB_STATE_LOCKED ||
+                        awbState == null)
+                    // Wait until torch is visibly lit AND AE has settled before counting AWB stability,
+                    // preventing overexposed early torch frames or stale pre-torch ambient CONVERGED
+                    // reports on Samsung HALs from latching warm indoor WB onto LED flash scenes.
+                    if (flashLitNow && aeSettled && flashPrepStableFrames >= 2) {
+                        if (prevNeutral != null && !isDegenerateUnitRgb(prevNeutral)) {
+                            val prevN = flashPrepPrevNeutral
+                            val wbStable = prevN != null &&
+                                abs(prevNeutral[0] - prevN[0]) / max(prevN[0], 1e-4) <= 0.018 &&
+                                abs(prevNeutral[2] - prevN[2]) / max(prevN[2], 1e-4) <= 0.018
+                            flashPrepPrevNeutral = prevNeutral.clone()
+                            if (wbStable && awbConverged) {
+                                flashPrepAwbStableFrames += 1
+                            } else {
+                                flashPrepAwbStableFrames = 0
+                            }
+                        }
+                    } else {
+                        flashPrepPrevNeutral = null
+                        flashPrepAwbStableFrames = 0
+                    }
+                    val awbSettled = (awbConverged && flashPrepAwbStableFrames >= 3) ||
+                        (elapsedMs >= 1800L)
+                    if ((aeSettled && afSettled && flashPrepStableFrames >= 2 && awbSettled) ||
+                        (aeSettled && afSettled && elapsedMs >= 1800L)
                     ) {
-                        completeFlashPrepareLocked(expNs, iso, postRawBoost)
+                        completeFlashPrepareLocked(expNs, iso, postRawBoost, prevNeutral, prevGains)
                     }
                 }
-            } else if (flashCaptureActive && (flashWarmupSkipLitFrames > 0 || flashWarmupWaitFrames > 0)) {
+            } else if (!flashCaptureActive && !flashTorchActive && flashPrepState != FlashPrepState.PREPARING) {
+                val resFlashMode = result.get(CaptureResult.FLASH_MODE)
+                val resFlashState = result.get(CaptureResult.FLASH_STATE)
+                val nativeStillLit = (activeChars?.get(CameraCharacteristics.FLASH_INFO_AVAILABLE) == true) &&
+                    (resFlashMode == CameraMetadata.FLASH_MODE_TORCH ||
+                        resFlashState == CameraMetadata.FLASH_STATE_FIRED)
+                val auxStillLit = auxTorchActive || auxTorchReportedOn
+                if (nativeStillLit || auxStillLit) {
+                    flashResidualTorchFrames += 1
+                    if (flashResidualTorchFrames >= 2 && flashTorchForceOffRetries < 3) {
+                        flashResidualTorchFrames = 0
+                        flashTorchForceOffRetries += 1
+                        cameraHandler?.post {
+                            if (!flashCaptureActive && !flashTorchActive && flashPrepState != FlashPrepState.PREPARING) {
+                                if (auxTorchActive || auxTorchReportedOn) {
+                                    setAuxTorchLocked(false, force = true)
+                                }
+                                submitExplicitFlashOffFrame(stopRepeatingFirst = true)
+                                updateRepeatingPreview(triggerAf = false)
+                            }
+                        }
+                    }
+                } else {
+                    flashResidualTorchFrames = 0
+                }
+            } else if (flashCaptureActive) {
                 if (flashLitNow) {
+                    val litAwbState = result.get(CaptureResult.CONTROL_AWB_STATE)
+                    val litAwbConverged = (litAwbState == CaptureResult.CONTROL_AWB_STATE_CONVERGED ||
+                        litAwbState == CaptureResult.CONTROL_AWB_STATE_LOCKED ||
+                        litAwbState == null)
                     if (flashWarmupSkipLitFrames > 0) {
+                        // Do NOT sample AWB neutral on the first skipped transition frames:
+                        // Samsung HALs often still report the stale pre-flash ambient CONVERGED neutral here.
+                        flashCapturePrevNeutral = null
+                        flashCaptureAwbStableFrames = 0
                         flashWarmupSkipLitFrames -= 1
                         if (flashWarmupSkipLitFrames <= 0) {
                             clearZslRing()
@@ -2895,14 +3323,44 @@ class PhotonCameraController(
                                 flashCaptureMinSensorTs = curTs + 1L
                             }
                         }
-                    } else if (flashWarmupWaitFrames > 0) {
-                        flashWarmupWaitFrames -= 1
-                        if (flashWarmupWaitFrames <= 0) {
-                            flashWarmupTimeoutRunnable?.let { cameraHandler?.removeCallbacks(it) }
-                            flashWarmupTimeoutRunnable = null
-                            val cb = flashWarmupCallback
-                            flashWarmupCallback = null
-                            cb?.invoke()
+                    } else {
+                        if (prevNeutral != null && !isDegenerateUnitRgb(prevNeutral)) {
+                            val prevN = flashCapturePrevNeutral
+                            val wbStable = prevN != null &&
+                                abs(prevNeutral[0] - prevN[0]) / max(prevN[0], 1e-4) <= 0.025 &&
+                                abs(prevNeutral[2] - prevN[2]) / max(prevN[2], 1e-4) <= 0.025
+                            flashCapturePrevNeutral = prevNeutral.clone()
+                            if (wbStable && litAwbConverged) {
+                                flashCaptureAwbStableFrames += 1
+                            } else {
+                                flashCaptureAwbStableFrames = 0
+                            }
+                            if ((litAwbConverged && flashCaptureAwbStableFrames >= 2) ||
+                                (flashMeasuredNeutral == null && litAwbConverged)
+                            ) {
+                                flashCaptureNeutral = prevNeutral.clone()
+                                flashCaptureNeutralIsPhysical = lastPreviewNeutralIsPhysical
+                                if (prevGains != null && !isDegenerateUnitRgb(prevGains)) {
+                                    flashCaptureAwbGains = prevGains.clone()
+                                }
+                            }
+                        }
+                        if (flashWarmupWaitFrames > 0) {
+                            flashWarmupWaitFrames -= 1
+                            if (flashWarmupWaitFrames <= 0) {
+                                // If HAL AWB is still actively converging to LED flash color temperature,
+                                // extend warmup by up to 4 frames (bounded by 950ms timeout).
+                                if (!litAwbConverged && flashWarmupAwbExtraFrames > 0) {
+                                    flashWarmupAwbExtraFrames -= 1
+                                    flashWarmupWaitFrames = 1
+                                } else {
+                                    flashWarmupTimeoutRunnable?.let { cameraHandler?.removeCallbacks(it) }
+                                    flashWarmupTimeoutRunnable = null
+                                    val cb = flashWarmupCallback
+                                    flashWarmupCallback = null
+                                    cb?.invoke()
+                                }
+                            }
                         }
                     }
                 }
@@ -2913,6 +3371,26 @@ class PhotonCameraController(
                 lastAePostRawBoost = postRawBoost.coerceIn(100, 1600)
                 if (expNs != null && expNs > 0L && iso != null && iso > 0) {
                     lastAeHasTelemetry = true
+                }
+                if (remeterPending) {
+                    val elapsedRemeterMs = System.currentTimeMillis() - remeterStartMs
+                    if (elapsedRemeterMs >= 120L && expNs != null && expNs > 0L && iso != null && iso > 0) {
+                        val aeState = result.get(CaptureResult.CONTROL_AE_STATE)
+                        val expStable = remeterLastExpNs > 0L &&
+                            abs(expNs - remeterLastExpNs).toDouble() / remeterLastExpNs.toDouble() <= 0.05
+                        val isoStable = remeterLastIso > 0 &&
+                            abs(iso - remeterLastIso).toDouble() / remeterLastIso.toDouble() <= 0.05
+                        remeterLastExpNs = expNs
+                        remeterLastIso = iso
+                        if (expStable && isoStable) {
+                            remeterStableFrames += 1
+                        } else {
+                            remeterStableFrames = 0
+                        }
+                        if (aeState == CameraMetadata.CONTROL_AE_STATE_CONVERGED || remeterStableFrames >= 2) {
+                            completeRemeterAndLock()
+                        }
+                    }
                 }
             }
             val effectiveExp = if (expNs != null && expNs > 0L) expNs else lastAeExposureNs
@@ -3038,6 +3516,7 @@ class PhotonCameraController(
         cameraHandler?.post {
             cancelSplitAeRelock()
             clearLockedAeSnapshot()
+            clearAutoDarkSlowShutter()
             tapLockChangeStreak = 0
             val rect = normalizedToSensorRect(nx, ny)
             afRegion = rect
@@ -3062,6 +3541,7 @@ class PhotonCameraController(
         cameraHandler?.post {
             cancelSplitAeRelock()
             clearLockedAeSnapshot()
+            clearAutoDarkSlowShutter()
             tapLockChangeStreak = 0
             val rect = normalizedToSensorRect(nx, ny)
             afRegion = rect
@@ -3082,6 +3562,7 @@ class PhotonCameraController(
             if (manualShutterNs != null || manualIso != null) return@post
             cancelSplitAeRelock()
             clearLockedAeSnapshot()
+            clearAutoDarkSlowShutter()
             tapLockChangeStreak = 0
             val rect = normalizedToSensorRect(nx, ny)
             aeRegion = rect
@@ -3093,6 +3574,27 @@ class PhotonCameraController(
     private fun cancelSplitAeRelock() {
         splitAeRelockRunnable?.let { cameraHandler?.removeCallbacks(it) }
         splitAeRelockRunnable = null
+        remeterPending = false
+        remeterStableFrames = 0
+        remeterLastExpNs = 0L
+        remeterLastIso = 0
+    }
+
+    private fun completeRemeterAndLock() {
+        if (!remeterPending) return
+        val permanent = remeterPermanent
+        cancelSplitAeRelock()
+        if ((permanent && lockMode == AfAeLockMode.PERMANENT) ||
+            (!permanent && lockMode == AfAeLockMode.TAP_TEMPORARY)
+        ) {
+            if (manualShutterNs == null && manualIso == null && lastAeHasTelemetry) {
+                // Record converged snapshot for HDR burst recovery, but keep native
+                // CONTROL_AE_MODE_ON + CONTROL_AE_LOCK=true in preview (useManualHold=false)
+                // so HAL does not flash/bounce back to average metering on AE_MODE_OFF switch.
+                latchLockedAeSnapshot(useManualHold = false)
+            }
+            updateRepeatingPreview(triggerAf = false)
+        }
     }
 
     private fun remeterAndLock(permanent: Boolean, triggerAf: Boolean = true) {
@@ -3101,6 +3603,7 @@ class PhotonCameraController(
         val pSurf = previewSurface ?: return
         val subSurf = subPreviewReader?.surface
         clearLockedAeSnapshot()
+        clearAutoDarkSlowShutter()
         try {
             // Step 1: unlock AE briefly so Camera2 meters the new AE region
             val req = device.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW)
@@ -3121,6 +3624,7 @@ class PhotonCameraController(
             }
             applyExposureAndAfToBuilder(req)
             if (manualShutterNs == null && manualIso == null) {
+                req.set(CaptureRequest.CONTROL_AE_MODE, CameraMetadata.CONTROL_AE_MODE_ON)
                 req.set(CaptureRequest.CONTROL_AE_LOCK, false)
             }
             if (triggerAf) {
@@ -3130,19 +3634,17 @@ class PhotonCameraController(
             }
             session.setRepeatingRequest(req.build(), previewCaptureCallback, cameraHandler)
 
-            // Step 2: after 380ms metering settle, snapshot converged AE exposure and lock
-            val relock = Runnable {
-                if ((permanent && lockMode == AfAeLockMode.PERMANENT) ||
-                    (!permanent && lockMode == AfAeLockMode.TAP_TEMPORARY)
-                ) {
-                    if (manualShutterNs == null && manualIso == null && lastAeHasTelemetry) {
-                        latchLockedAeSnapshot()
-                    }
-                    updateRepeatingPreview(triggerAf = false)
-                }
-            }
+            // Step 2: event-driven AE convergence in previewCaptureCallback (>=120ms),
+            // with 650ms fallback timer if HAL never reports CONVERGED.
+            remeterPermanent = permanent
+            remeterStartMs = System.currentTimeMillis()
+            remeterStableFrames = 0
+            remeterLastExpNs = 0L
+            remeterLastIso = 0
+            remeterPending = true
+            val relock = Runnable { completeRemeterAndLock() }
             splitAeRelockRunnable = relock
-            cameraHandler?.postDelayed(relock, 380L)
+            cameraHandler?.postDelayed(relock, 650L)
         } catch (_: Exception) {
         }
     }
@@ -3156,12 +3658,20 @@ class PhotonCameraController(
         result: MethodChannel.Result? = null,
     ) {
         cameraHandler?.post {
-            val hasFlashHw = activeChars?.get(CameraCharacteristics.FLASH_INFO_AVAILABLE) == true
+            ensureAuxFlashDiscoveryAndCallbackLocked()
+            val flashSrc = resolveFlashSource(activeChars, activeOpenCameraId, activeLensId, activeLensFacing)
             val isFront = availableLenses.firstOrNull { it.id == activeLensId }?.facing == "front"
-            if (!hasFlashHw || isFront || cameraDevice == null || captureSession == null) {
+            if (flashSrc == FlashSource.NONE || isFront || cameraDevice == null || captureSession == null) {
                 resetFlashStateLocked(notify = true)
                 activity.runOnUiThread { result?.success(false) }
                 return@post
+            }
+            if (flashSrc == FlashSource.AUX_TORCH) {
+                if (!setAuxTorchLocked(true)) {
+                    resetFlashStateLocked(notify = true)
+                    activity.runOnUiThread { result?.success(false) }
+                    return@post
+                }
             }
             cancelSplitAeRelock()
             clearLockedAeSnapshot()
@@ -3170,8 +3680,13 @@ class PhotonCameraController(
             flashPrepTimeoutRunnable?.let { cameraHandler?.removeCallbacks(it) }
             flashPrepTimeoutRunnable = null
             tapLockChangeStreak = 0
+            val needAf = triggerAf && isAfSupported(activeChars)
             if (afNx != null && afNy != null) {
                 afRegion = normalizedToSensorRect(afNx, afNy)
+            } else if (needAf && afRegion == null) {
+                // Ensure CONTROL_AF_REGIONS is explicitly populated for CONTROL_AF_MODE_AUTO on
+                // Samsung/OEM HALs that otherwise skip or stall active single-shot AF without a region.
+                afRegion = normalizedToSensorRect(0.5, 0.5)
             }
             if (aeNx != null && aeNy != null) {
                 aeRegion = normalizedToSensorRect(aeNx, aeNy)
@@ -3184,16 +3699,20 @@ class PhotonCameraController(
             flashPrepStableFrames = 0
             flashPrepPrevExpNs = 0L
             flashPrepPrevIso = 0
+            flashPrepPrevNeutral = null
+            flashPrepAwbStableFrames = 0
             flashPrepWaitAf = triggerAf
             flashPrepAfTriggered = false
             flashPrepAfTriggerMs = 0L
             flashPrepSawActiveScan = false
+            flashPrepLitFrames = 0
+            flashPrepAfRetries = 0
             notifyFlashState(FlashPrepState.PREPARING)
 
-            val needAf = triggerAf && isAfSupported(activeChars)
             if (needAf) {
                 // Stage 1: Turn on torch in CONTROL_AF_MODE_AUTO and cancel any stale AF lock so
-                // the scene is illuminated before triggering active single-shot AF.
+                // the scene is illuminated before triggering active single-shot AF (event-driven
+                // after >=2 lit frames in previewCaptureCallback, with 400ms fallback below).
                 updateRepeatingPreview(triggerAf = false, cancelAf = true)
                 val afStart = Runnable {
                     if (flashPrepState == FlashPrepState.PREPARING && flashPrepWaitAf && !flashPrepAfTriggered) {
@@ -3204,7 +3723,7 @@ class PhotonCameraController(
                     }
                 }
                 flashPrepAfStartRunnable = afStart
-                cameraHandler?.postDelayed(afStart, 160L)
+                cameraHandler?.postDelayed(afStart, 400L)
             } else {
                 // Split AE-only re-meter: keep existing locked focus untouched while torch illuminates.
                 updateRepeatingPreview(triggerAf = false)
@@ -3212,11 +3731,17 @@ class PhotonCameraController(
 
             val timeout = Runnable {
                 if (flashPrepState == FlashPrepState.PREPARING) {
-                    completeFlashPrepareLocked(lastAeExposureNs, lastAeIso, lastAePostRawBoost)
+                    completeFlashPrepareLocked(
+                        lastAeExposureNs,
+                        lastAeIso,
+                        lastAePostRawBoost,
+                        lastPreviewNeutral,
+                        lastPreviewAwbGains,
+                    )
                 }
             }
             flashPrepTimeoutRunnable = timeout
-            cameraHandler?.postDelayed(timeout, 3400L)
+            cameraHandler?.postDelayed(timeout, 3800L)
             activity.runOnUiThread { result?.success(true) }
         } ?: run {
             activity.runOnUiThread { result?.success(false) }
@@ -3436,11 +3961,10 @@ class PhotonCameraController(
             }
         }
 
-        if (autoModeFree && (now - lastAutoDarkAdjustMs >= 350L)) {
+        if (autoModeFree && (now - lastAutoDarkAdjustMs >= 200L)) {
             val charsDark = activeStillChars ?: activeChars
             val clippedFracDark = clippedPx.toDouble() / totalPx.toDouble()
             val (effMinNs, effMaxNs) = resolveEffectiveExposureRange()
-            val darkMaxNs = min(effMaxNs, 100_000_000L).coerceAtLeast(effMinNs)
             val isoRangeDark = charsDark?.get(CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE)
             val hwMinIsoDark = (isoRangeDark?.lower ?: 50).coerceAtLeast(10)
             val hwMaxIsoDark = (isoRangeDark?.upper ?: 3200).coerceAtLeast(hwMinIsoDark)
@@ -3450,7 +3974,17 @@ class PhotonCameraController(
             val minBoostDark = (boostRangeDark?.lower ?: 100).coerceAtLeast(100)
             val maxBoostDark = (boostRangeDark?.upper ?: 100).coerceAtLeast(minBoostDark)
 
+            // Shutter-first solver targeting ISO <= 800: opens shutter cap to 1/10s (100ms)
+            // whenever 60ms would require ISO > 750, dropping back to 60ms only below ISO 480
+            // (hysteresis prevents 60ms <-> 100ms cap oscillation).
             fun solveDarkSlowSpec(targetProd: Double): Triple<Long, Int, Int> {
+                if (targetProd > 60_000_000.0 * 750.0) {
+                    autoDarkUse100msCap = true
+                } else if (targetProd <= 60_000_000.0 * 480.0) {
+                    autoDarkUse100msCap = false
+                }
+                val capNs = if (autoDarkUse100msCap) 100_000_000L else 60_000_000L
+                val darkMaxNs = min(effMaxNs, capNs).coerceAtLeast(effMinNs)
                 val maxExpForMinIso = (targetProd / hwMinIsoDark.toDouble())
                     .roundToLong()
                     .coerceIn(effMinNs, darkMaxNs)
@@ -3468,22 +4002,43 @@ class PhotonCameraController(
 
             if (!autoDarkSlowShutterActive) {
                 val effTotalIso = lastAeIso.toDouble() * (lastAePostRawBoost.coerceIn(100, 1600) / 100.0)
-                val canExtendShutter = darkMaxNs >= 80_000_000L && lastAeExposureNs < darkMaxNs - 5_000_000L
-                if (lastAeHasTelemetry && canExtendShutter && effTotalIso > 400.0) {
+                val aeStateNow = lastPreviewCaptureResult?.get(CaptureResult.CONTROL_AE_STATE)
+                val aeSettledForDark = aeStateNow == CameraMetadata.CONTROL_AE_STATE_CONVERGED ||
+                    aeStateNow == CameraMetadata.CONTROL_AE_STATE_LOCKED
+                val exitCooldownPassed = (now - autoDarkExitMs) >= 2500L || avgLinY < 0.04 || effTotalIso > 900.0
+                val maxCapAvailNs = min(effMaxNs, 100_000_000L).coerceAtLeast(effMinNs)
+                val canExtendShutter = maxCapAvailNs >= 50_000_000L &&
+                    lastAeExposureNs >= 20_000_000L &&
+                    lastAeExposureNs < maxCapAvailNs - 5_000_000L
+                val needsSlowShutter = (effTotalIso > 480.0 && lastAeExposureNs >= 25_000_000L) ||
+                    (effTotalIso > 600.0 && lastAeExposureNs >= 20_000_000L)
+                if (lastAeHasTelemetry &&
+                    exitCooldownPassed &&
+                    aeSettledForDark &&
+                    canExtendShutter &&
+                    needsSlowShutter &&
+                    avgLinY < 0.22 &&
+                    clippedFracDark < 0.04
+                ) {
                     autoDarkLowCount += 1
                     if (autoDarkLowCount >= 2) {
+                        val evStep = activeChars?.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_STEP)?.toDouble() ?: (1.0 / 3.0)
+                        val targetY = (0.165 * 2.0.pow(evSteps.toDouble() * evStep)).coerceIn(0.035, 0.42)
                         var targetProd = (lastAeExposureNs.toDouble() * effTotalIso).coerceAtLeast(1.0)
-                        // If HAL AE was also severely underexposed despite high ISO, apply a gentle lift
-                        if (avgLinY < 0.06 && clippedFracDark < 0.015) {
-                            val lift = (0.11 / avgLinY.coerceAtLeast(0.012)).coerceIn(1.2, 2.5)
+                        // If HAL AE was underexposed despite high ISO, jump closer to targetY on entry
+                        if (avgLinY < targetY * 0.65 && clippedFracDark < 0.02) {
+                            val lift = (targetY / avgLinY.coerceAtLeast(0.012)).pow(0.75).coerceIn(1.15, 2.8)
                             targetProd *= lift
                         }
+                        autoDarkUse100msCap = targetProd > 60_000_000.0 * 750.0
                         val (snappedExp, nextIso, nextBoost) = solveDarkSlowSpec(targetProd)
                         if (snappedExp > lastAeExposureNs + 5_000_000L) {
                             autoDarkShutterNs = snappedExp
                             autoDarkIso = nextIso
                             autoDarkBoost = nextBoost
                             autoDarkSlowShutterActive = true
+                            autoDarkOverbrightCount = 0
+                            autoMeterBiasSteps = 0
                             lastAutoDarkAdjustMs = now
                             autoDarkLastDir = 0
                             autoDarkLastDirMs = 0L
@@ -3496,14 +4051,13 @@ class PhotonCameraController(
                     autoDarkLowCount = 0
                 }
             } else {
-                // Closed-loop exposure tracking while holding slow shutter (up to 1/10s):
-                // 1) Settling guard + >=500ms cooldown so Camera2 2-3 frame pipeline latency
-                //    cannot stack duplicate ISO adjustments before telemetry converges.
-                // 2) Underdamped power-law step within [0.84, 1.19] (~±0.25 EV) and wider
-                //    [0.70, 1.40] deadband (~±0.5 EV) to prevent overshoot.
-                // 3) Asymmetric highlight guard + reversal damping with 2s stabilization hold
-                //    (broken early if scene luminance shifts > ±45% or severe clipping > 12%)
-                //    to eliminate high-contrast ISO hunting.
+                // Fast log-domain closed-loop tracking while holding slow shutter (up to 1/10s):
+                // 1) Fast settling (>=220ms once telemetry matches, 650ms fallback) so exposure
+                //    converges in 1-2 steps instead of stepping slowly over several seconds.
+                // 2) Proportional EV step: large errors (>1.2 EV) jump up to +/-2.0 EV in one step;
+                //    medium errors use 0.72x; fine errors use 0.55x with +/-0.25 EV deadband.
+                // 3) Wide ~1.0 EV exit hysteresis + 2-frame overbright debounce + 2.5s re-entry
+                //    cooldown to eliminate Auto <-> slow-shutter hunting.
                 val elapsedSinceAdjust = now - lastAutoDarkAdjustMs
                 val curTotalIso = autoDarkIso.toDouble() * (autoDarkBoost.coerceIn(100, 1600) / 100.0)
                 val actualTotalIso = lastAeIso.toDouble() * (lastAePostRawBoost.coerceIn(100, 1600) / 100.0)
@@ -3511,12 +4065,12 @@ class PhotonCameraController(
                     abs(lastAeExposureNs - autoDarkShutterNs).toDouble() / autoDarkShutterNs.toDouble() <= 0.15
                 val isoSettled = curTotalIso <= 0.0 ||
                     abs(actualTotalIso - curTotalIso) / curTotalIso <= 0.15
-                val settled = (lastAeHasTelemetry && expSettled && isoSettled) || elapsedSinceAdjust >= 900L
+                val settled = (lastAeHasTelemetry && expSettled && isoSettled) || elapsedSinceAdjust >= 650L
 
                 val holdActive = if (now < autoDarkHoldUntilMs) {
                     val holdRef = autoDarkHoldRefY.coerceAtLeast(1e-4)
                     val relChange = abs(avgLinY - holdRef) / holdRef
-                    if (relChange > 0.45 || clippedFracDark > 0.12) {
+                    if (relChange > 0.25 || clippedFracDark > 0.12) {
                         autoDarkHoldUntilMs = 0L
                         false
                     } else {
@@ -3526,43 +4080,56 @@ class PhotonCameraController(
                     false
                 }
 
-                if (elapsedSinceAdjust >= 500L && settled && !holdActive) {
-                    val evStep = activeChars?.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_STEP)?.toDouble() ?: (1.0 / 3.0)
-                    val targetY = (0.165 * 2.0.pow(evSteps.toDouble() * evStep)).coerceIn(0.035, 0.42)
-                    val lowThresh = targetY * 0.70
-                    val highThresh = (targetY * 1.40).coerceAtMost(0.56)
-                    val curProd = (autoDarkShutterNs.toDouble() * curTotalIso).coerceAtLeast(1.0)
-                    val exitProdThreshold = 33_333_333.0 * 340.0
-
-                    var ratio = when {
-                        clippedFracDark > 0.075 -> 0.86
-                        avgLinY > highThresh -> (targetY / avgLinY.coerceAtLeast(0.01)).pow(0.45).coerceIn(0.84, 0.96)
-                        avgLinY < lowThresh && clippedFracDark <= 0.015 -> (targetY / avgLinY.coerceAtLeast(0.008)).pow(0.45).coerceIn(1.04, 1.19)
-                        else -> 1.0
+                if (clippedFracDark > 0.14 || avgLinY > 0.38) {
+                    autoDarkOverbrightCount += 1
+                    if (autoDarkOverbrightCount >= 2) {
+                        clearAutoDarkSlowShutter(recordExitCooldown = true)
+                        lastAutoDarkAdjustMs = now
+                        cameraHandler?.post { updateRepeatingPreview(triggerAf = false) }
                     }
-                    if (abs(ratio - 1.0) > 0.02) {
-                        val dir = if (ratio > 1.0) 1 else -1
-                        val isReversal = autoDarkLastDir != 0 && dir != autoDarkLastDir && (now - autoDarkLastDirMs) <= 3000L
-                        if (isReversal) {
-                            ratio = 1.0 + (ratio - 1.0) * 0.5
-                            autoDarkHoldUntilMs = now + 2000L
-                            autoDarkHoldRefY = avgLinY
+                } else {
+                    autoDarkOverbrightCount = 0
+                    if (elapsedSinceAdjust >= 220L && settled && !holdActive) {
+                        val evStep = activeChars?.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_STEP)?.toDouble() ?: (1.0 / 3.0)
+                        val targetY = (0.165 * 2.0.pow(evSteps.toDouble() * evStep)).coerceIn(0.035, 0.42)
+                        val curProd = (autoDarkShutterNs.toDouble() * curTotalIso).coerceAtLeast(1.0)
+                        // ~1.0 EV below entry threshold to eliminate Auto <-> slow-shutter hunting
+                        val exitProdThreshold = 33_333_333.0 * 240.0
+
+                        val rawRatio = (targetY / avgLinY.coerceAtLeast(0.004)).coerceIn(0.125, 8.0)
+                        val errEv = kotlin.math.ln(rawRatio) / kotlin.math.ln(2.0)
+                        var stepEv = when {
+                            clippedFracDark > 0.08 -> -0.45
+                            errEv > 0.25 && clippedFracDark > 0.025 -> 0.0
+                            abs(errEv) <= 0.25 -> 0.0
+                            abs(errEv) > 1.2 -> (errEv * 0.85).coerceIn(-2.0, 2.0)
+                            abs(errEv) > 0.5 -> (errEv * 0.72).coerceIn(-1.2, 1.2)
+                            else -> (errEv * 0.55).coerceIn(-0.45, 0.45)
                         }
-                        val newProd = (curProd * ratio).coerceAtLeast(1.0)
-                        if (newProd <= exitProdThreshold) {
-                            clearAutoDarkSlowShutter()
-                            lastAutoDarkAdjustMs = now
-                            cameraHandler?.post { updateRepeatingPreview(triggerAf = false) }
-                        } else {
-                            val (snappedExp, nextIso, nextBoost) = solveDarkSlowSpec(newProd)
-                            if (snappedExp != autoDarkShutterNs || nextIso != autoDarkIso || nextBoost != autoDarkBoost) {
-                                autoDarkShutterNs = snappedExp
-                                autoDarkIso = nextIso
-                                autoDarkBoost = nextBoost
+                        if (abs(stepEv) > 0.04) {
+                            val dir = if (stepEv > 0.0) 1 else -1
+                            val isReversal = autoDarkLastDir != 0 && dir != autoDarkLastDir && (now - autoDarkLastDirMs) <= 2500L
+                            if (isReversal) {
+                                stepEv *= 0.5
+                                autoDarkHoldUntilMs = now + 900L
+                                autoDarkHoldRefY = avgLinY
+                            }
+                            val newProd = (curProd * 2.0.pow(stepEv)).coerceAtLeast(1.0)
+                            if (newProd <= exitProdThreshold) {
+                                clearAutoDarkSlowShutter(recordExitCooldown = true)
                                 lastAutoDarkAdjustMs = now
-                                autoDarkLastDir = dir
-                                autoDarkLastDirMs = now
                                 cameraHandler?.post { updateRepeatingPreview(triggerAf = false) }
+                            } else {
+                                val (snappedExp, nextIso, nextBoost) = solveDarkSlowSpec(newProd)
+                                if (snappedExp != autoDarkShutterNs || nextIso != autoDarkIso || nextBoost != autoDarkBoost) {
+                                    autoDarkShutterNs = snappedExp
+                                    autoDarkIso = nextIso
+                                    autoDarkBoost = nextBoost
+                                    lastAutoDarkAdjustMs = now
+                                    autoDarkLastDir = dir
+                                    autoDarkLastDirMs = now
+                                    cameraHandler?.post { updateRepeatingPreview(triggerAf = false) }
+                                }
                             }
                         }
                     }
@@ -3702,8 +4269,40 @@ class PhotonCameraController(
         hdrBurstEarlyImages.clear()
         hdrBurstCallback = null
 
+        val hadFlashBurst = flashCaptureActive || flashTorchActive || auxTorchActive || auxTorchReportedOn
+        val frozenBurstNeutral = (if (hadFlashBurst) {
+            flashCaptureNeutral ?: flashMeasuredNeutral ?: lastPreviewNeutral
+        } else {
+            lastPreviewNeutral
+        })?.clone()
+        val frozenBurstAwbGains = (if (hadFlashBurst) {
+            flashCaptureAwbGains ?: flashMeasuredAwbGains ?: lastPreviewAwbGains
+        } else {
+            lastPreviewAwbGains
+        })?.clone()
+        val frozenBurstNeutralIsPhys = if (hadFlashBurst) {
+            when {
+                flashCaptureNeutral != null -> flashCaptureNeutralIsPhysical
+                flashMeasuredNeutral != null -> flashMeasuredNeutralIsPhysical
+                else -> lastPreviewNeutralIsPhysical
+            }
+        } else {
+            lastPreviewNeutralIsPhysical
+        }
+        if (hadFlashBurst) {
+            android.util.Log.i(
+                "PhotonFlash",
+                "Frozen flash HDR WB neutral=${frozenBurstNeutral?.joinToString(",") { String.format(Locale.US, "%.4f", it) } ?: "null"} " +
+                    "(capture=${flashCaptureNeutral != null}, measured=${flashMeasuredNeutral != null})",
+            )
+        }
         flashCaptureActive = false
         flashTorchActive = false
+        flashResidualTorchFrames = 0
+        flashTorchForceOffRetries = 0
+        if (hadFlashBurst) {
+            setAuxTorchLocked(false, force = true)
+        }
         flashWarmupSkipLitFrames = 0
         flashWarmupWaitFrames = 0
         flashCaptureMinSensorTs = 0L
@@ -3717,6 +4316,10 @@ class PhotonCameraController(
             try { channel.invokeMethod("onCaptureExposed", null) } catch (_: Exception) {}
         }
         cameraHandler?.post {
+            if (hadFlashBurst) {
+                setAuxTorchLocked(false, force = true)
+                submitExplicitFlashOffFrame(stopRepeatingFirst = true)
+            }
             if (flashPrepState == FlashPrepState.READY) {
                 clearLockedAeSnapshot()
                 updateRepeatingPreview(triggerAf = false)
@@ -3756,12 +4359,15 @@ class PhotonCameraController(
             return
         }
         dispatchMultiFrameRawWriteAsync(
-            frames = allFrames.take(8),
+            frames = allFrames.take(10),
             cb = cb,
             chars = chars,
             includeGps = includeGps,
             hdrExtendStops = extendStops,
             captureTimestampMs = captureMs,
+            previewNeutralOverride = frozenBurstNeutral,
+            previewAwbGainsOverride = frozenBurstAwbGains,
+            previewNeutralIsPhysicalOverride = frozenBurstNeutralIsPhys,
         )
     }
 
@@ -3815,6 +4421,10 @@ class PhotonCameraController(
                             }
                         } else {
                             popMatchedZslFrames(4)
+                        }
+                        // Free unused ZSL ring frames immediately before bracket allocation to curb peak RAM
+                        if (isZslRingActive()) {
+                            clearZslRing()
                         }
                         val baseRes = zslFrames.firstOrNull()?.second ?: lastPreviewCaptureResult
                         val (effExpMinHdr, effExpMaxHdr) = resolveEffectiveExposureRange()
@@ -3874,25 +4484,26 @@ class PhotonCameraController(
                             !flashCaptureActive
                         ) {
                             cancelSplitAeRelock()
-                            if (!lockedAeHoldActive) {
-                                latchLockedAeSnapshot(baseExpNs, baseIso, baseBoost)
-                            }
+                            // Activate manual AE_MODE_OFF hold strictly across HDR captureBurst recovery
+                            // so HAL cannot latch the +EV bracket onto AE_LOCK after burst finishes.
+                            latchLockedAeSnapshot(baseExpNs, baseIso, baseBoost, useManualHold = true)
                         }
 
-                        // Balanced HDR bracket strategy (always includes a +EV shadow boost frame):
-                        // - 1..6 EV: 2 bracket frames — +min(N, 2) EV shadow boost first, -N EV highlight recovery last.
-                        // - 7..10 EV: 3 bracket frames — +2 EV shadow boost first, then two stepped underexposure frames
-                        //   (-max(N/2, 3) EV and -N EV) so both deep shadows and extreme highlights stay clean.
+                        // Balanced stepped HDR bracket strategy (always includes a +EV shadow boost frame):
+                        // Across 1..10 EV, cap each underexposure (-EV) jump to at most 4 stops for smooth
+                        // highlight roll-off without banding or midtone noise cliffs:
+                        // - 1..4 EV -> 1 under frame  (e.g. 4 EV: [-4])
+                        // - 5..8 EV -> 2 under frames (e.g. 6 EV: [-3, -6], 8 EV: [-4, -8])
+                        // - 9..10 EV -> 3 under frames (9 EV: [-3, -6, -9], 10 EV: [-3, -7, -10])
                         val bracketSpecs = mutableListOf<Triple<Long, Int, Int>>()
                         val plusStops = min(clampedStops, 2)
-                        if (clampedStops >= 7) {
-                            val midUnderStops = (clampedStops / 2).coerceAtLeast(3)
-                            bracketSpecs.add(computeBracketExposureSpec(baseExpNs, baseIso, plusStops, chars, baseBoost, manualSlowShutterNs))
-                            bracketSpecs.add(computeBracketExposureSpec(baseExpNs, baseIso, -midUnderStops, chars, baseBoost, manualSlowShutterNs))
-                            bracketSpecs.add(computeBracketExposureSpec(baseExpNs, baseIso, -clampedStops, chars, baseBoost, manualSlowShutterNs))
-                        } else {
-                            bracketSpecs.add(computeBracketExposureSpec(baseExpNs, baseIso, plusStops, chars, baseBoost, manualSlowShutterNs))
-                            bracketSpecs.add(computeBracketExposureSpec(baseExpNs, baseIso, -clampedStops, chars, baseBoost, manualSlowShutterNs))
+                        bracketSpecs.add(computeBracketExposureSpec(baseExpNs, baseIso, plusStops, chars, baseBoost, manualSlowShutterNs))
+                        val underCount = ((clampedStops + 3) / 4).coerceAtLeast(1)
+                        val underStopsList = (1..underCount)
+                            .map { k -> ((clampedStops * k + underCount / 2) / underCount).coerceIn(1, clampedStops) }
+                            .distinct()
+                        for (uStops in underStopsList) {
+                            bracketSpecs.add(computeBracketExposureSpec(baseExpNs, baseIso, -uStops, chars, baseBoost, manualSlowShutterNs))
                         }
 
                         fun buildRawBracketReq(expNs: Long, iso: Int, postRawBoost: Int = 100): CaptureRequest {
@@ -3919,8 +4530,23 @@ class PhotonCameraController(
                         }
 
                         val burstReqs = mutableListOf<CaptureRequest>()
-                        val targetBaseCount = if (baseExpNs > 60_000_000L) 3 else 4
-                        val missingBaseCount = (targetBaseCount - zslFrames.size).coerceAtLeast(0)
+                        // Adaptive 0-EV count across diverse sensors (ISO 32/50/64/100 base ISOs):
+                        // low base-ISO daylight frames already have high SNR, saving ~35% merge cost.
+                        val sensorMinIso = (chars.get(CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE)?.lower ?: 50)
+                            .coerceIn(25, 200)
+                        val lowIsoThresh = max(80, (sensorMinIso * 1.6).toInt())
+                        val midIsoThresh = max(320, sensorMinIso * 6)
+                        val isoBaseCount = when {
+                            baseIso <= lowIsoThresh -> 2
+                            baseIso <= midIsoThresh -> 3
+                            else -> 4
+                        }
+                        val targetBaseCount = if (baseExpNs > 60_000_000L) min(isoBaseCount, 3) else isoBaseCount
+                        val missingBaseCount = if (zslFrames.size >= 2 && (baseExpNs >= 50_000_000L || baseIso <= 1600)) {
+                            0
+                        } else {
+                            (targetBaseCount - zslFrames.size).coerceAtLeast(0)
+                        }
                         for (i in 0 until missingBaseCount) {
                             burstReqs.add(buildRawBracketReq(baseExpNs, baseIso, baseBoost))
                         }
@@ -3953,7 +4579,7 @@ class PhotonCameraController(
                         pauseZslRawForBurst()
                         val totalBurstExpMs = (missingBaseCount.toLong() * (baseExpNs / 1_000_000L)) +
                             bracketSpecs.sumOf { it.first / 1_000_000L }
-                        val dynamicTimeoutMs = max(6000L, totalBurstExpMs * 2L + 5000L)
+                        val dynamicTimeoutMs = max(3500L, totalBurstExpMs * 2L + 2200L)
                         handler.postDelayed(timeoutRun, dynamicTimeoutMs)
 
                         session.captureBurst(burstReqs, object : CameraCaptureSession.CaptureCallback() {
@@ -4016,6 +4642,26 @@ class PhotonCameraController(
                         val (zslFrame, zslRes, ageMs) = matched
                         lastZslCaptureHit = true
                         lastZslCaptureAgeMs = ageMs
+                        val hadFlashZsl = flashCaptureActive || flashTorchActive || auxTorchActive || auxTorchReportedOn
+                        val frozenZslNeutral = (if (hadFlashZsl) {
+                            flashCaptureNeutral ?: flashMeasuredNeutral ?: lastPreviewNeutral
+                        } else {
+                            lastPreviewNeutral
+                        })?.clone()
+                        val frozenZslAwbGains = (if (hadFlashZsl) {
+                            flashCaptureAwbGains ?: flashMeasuredAwbGains ?: lastPreviewAwbGains
+                        } else {
+                            lastPreviewAwbGains
+                        })?.clone()
+                        val frozenZslNeutralIsPhys = if (hadFlashZsl) {
+                            when {
+                                flashCaptureNeutral != null -> flashCaptureNeutralIsPhysical
+                                flashMeasuredNeutral != null -> flashMeasuredNeutralIsPhysical
+                                else -> lastPreviewNeutralIsPhysical
+                            }
+                        } else {
+                            lastPreviewNeutralIsPhysical
+                        }
                         if (flashCaptureActive) {
                             restorePreviewAfterCapture()
                         }
@@ -4032,6 +4678,9 @@ class PhotonCameraController(
                                 includeGps = includeGps,
                                 hdrExtendStops = 0,
                                 captureTimestampMs = shotTimestampMs,
+                                previewNeutralOverride = frozenZslNeutral,
+                                previewAwbGainsOverride = frozenZslAwbGains,
+                                previewNeutralIsPhysicalOverride = frozenZslNeutralIsPhys,
                             )
                             return
                         }
@@ -4100,18 +4749,26 @@ class PhotonCameraController(
                         }
                         onDemandCaptureWaiting.set(false)
                         capturingNow.set(false)
+                        val hadFailFlash = flashCaptureActive || flashTorchActive || auxTorchActive || auxTorchReportedOn
                         flashCaptureActive = false
                         flashTorchActive = false
+                        if (hadFailFlash) {
+                            setAuxTorchLocked(false, force = true)
+                        }
                         cb?.invoke(null, "Capture failed: reason=${failure.reason}")
-                        cameraHandler?.post { updateRepeatingPreview(triggerAf = false) }
+                        cameraHandler?.post { forceTurnOffFlashTorchLocked(stopRepeatingFirst = hadFailFlash) }
                     }
 
                     override fun onCaptureSequenceAborted(session: CameraCaptureSession, sequenceId: Int) {
+                        val hadAbortFlash = flashCaptureActive || flashTorchActive || auxTorchActive || auxTorchReportedOn
                         flashCaptureActive = false
                         flashTorchActive = false
+                        if (hadAbortFlash) {
+                            setAuxTorchLocked(false, force = true)
+                        }
                         onDemandCaptureWaiting.set(false)
                         capturingNow.set(false)
-                        cameraHandler?.post { updateRepeatingPreview(triggerAf = false) }
+                        cameraHandler?.post { forceTurnOffFlashTorchLocked(stopRepeatingFirst = hadAbortFlash) }
                     }
                 }, handler)
                 }
@@ -4123,16 +4780,32 @@ class PhotonCameraController(
                         flashMeasuredExposureNs = lastAeExposureNs.coerceAtLeast(1_000_000L)
                         flashMeasuredIso = lastAeIso.coerceAtLeast(50)
                         flashMeasuredPostRawBoost = lastAePostRawBoost.coerceIn(100, 1600)
+                        flashMeasuredNeutral = lastPreviewNeutral?.takeIf { !isDegenerateUnitRgb(it) }?.clone()
+                        flashMeasuredAwbGains = lastPreviewAwbGains?.takeIf { !isDegenerateUnitRgb(it) }?.clone()
                         flashPrepState = FlashPrepState.READY
                         notifyFlashState(FlashPrepState.READY)
                     }
                     flashCaptureSeq += 1L
                     activeFlashCaptureTag = "flash_cap_$flashCaptureSeq"
                     flashCaptureStartedMs = System.currentTimeMillis()
+                    val capFlashSrc = resolveFlashSource(activeChars, activeOpenCameraId, activeLensId, activeLensFacing)
+                    if (capFlashSrc == FlashSource.AUX_TORCH) {
+                        if (!setAuxTorchLocked(true)) {
+                            resetFlashStateLocked(notify = true)
+                            executeCaptureBody()
+                            return@post
+                        }
+                    }
+                    flashCaptureNeutral = null
+                    flashCaptureAwbGains = null
+                    flashCaptureNeutralIsPhysical = false
+                    flashCapturePrevNeutral = null
+                    flashCaptureAwbStableFrames = 0
+                    flashWarmupAwbExtraFrames = 4
                     flashCaptureActive = true
                     flashTorchActive = true
                     flashCaptureMinSensorTs = 0L
-                    flashWarmupSkipLitFrames = 2
+                    flashWarmupSkipLitFrames = if (capFlashSrc == FlashSource.AUX_TORCH) 3 else 2
                     flashWarmupWaitFrames = 4
                     clearZslRing()
                     updateRepeatingPreview(triggerAf = false)
@@ -4165,13 +4838,18 @@ class PhotonCameraController(
                     flashWarmupCallback = { fireAfterWarmup(false) }
                     val warmupTimeout = Runnable { fireAfterWarmup(true) }
                     flashWarmupTimeoutRunnable = warmupTimeout
-                    handler.postDelayed(warmupTimeout, 700L)
+                    handler.postDelayed(warmupTimeout, 950L)
                 } else {
                     executeCaptureBody()
                 }
             } catch (e: Exception) {
+                val hadCatchFlash = flashCaptureActive || flashTorchActive || auxTorchActive || auxTorchReportedOn
                 flashCaptureActive = false
                 flashTorchActive = false
+                if (hadCatchFlash) {
+                    setAuxTorchLocked(false, force = true)
+                    submitExplicitFlashOffFrame(stopRepeatingFirst = true)
+                }
                 onDemandCaptureWaiting.set(false)
                 capturingNow.set(false)
                 activity.runOnUiThread {
@@ -4218,6 +4896,9 @@ class PhotonCameraController(
         includeGps: Boolean,
         previewSnap: SubPreviewFrame?,
         captureTimestampMs: Long = System.currentTimeMillis(),
+        previewNeutralOverride: DoubleArray? = null,
+        previewAwbGainsOverride: DoubleArray? = null,
+        previewNeutralIsPhysicalOverride: Boolean? = null,
     ) {
         val rawPhysRes: CaptureResult? = if (physId != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             res.physicalCameraTotalResults[physId]
@@ -4272,8 +4953,9 @@ class PhotonCameraController(
         try {
             val alignedNeutral = resolvePreviewAlignedAsShotNeutral(
                 stillResult = wbSourceResult,
-                previewNeutral = lastPreviewNeutral,
-                previewGains = lastPreviewAwbGains,
+                previewNeutral = previewNeutralOverride ?: lastPreviewNeutral,
+                previewGains = previewAwbGainsOverride ?: lastPreviewAwbGains,
+                previewNeutralIsPhysical = previewNeutralIsPhysicalOverride ?: lastPreviewNeutralIsPhysical,
             )
             val wbR = activeWbGainR
             val wbB = activeWbGainB
@@ -4299,6 +4981,68 @@ class PhotonCameraController(
         } catch (_: Exception) {}
     }
 
+    private fun resolvePhysicalCaptureResult(res: TotalCaptureResult, physId: String?): CaptureResult? {
+        if (physId == null) return null
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            res.physicalCameraTotalResults[physId]
+        } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            @Suppress("DEPRECATION")
+            res.physicalCameraResults[physId]
+        } else null
+    }
+
+    private fun writePmRawBurstSidecar(
+        frame: ZslRawFrame,
+        res: TotalCaptureResult,
+        outFile: File,
+        chars: CameraCharacteristics,
+        exposureProduct: Float,
+        physId: String? = null,
+    ) {
+        val cfaArr = when (chars.get(CameraCharacteristics.SENSOR_INFO_COLOR_FILTER_ARRANGEMENT)) {
+            CameraCharacteristics.SENSOR_INFO_COLOR_FILTER_ARRANGEMENT_GRBG -> byteArrayOf(1, 0, 2, 1)
+            CameraCharacteristics.SENSOR_INFO_COLOR_FILTER_ARRANGEMENT_GBRG -> byteArrayOf(1, 2, 0, 1)
+            CameraCharacteristics.SENSOR_INFO_COLOR_FILTER_ARRANGEMENT_BGGR -> byteArrayOf(2, 1, 1, 0)
+            else -> byteArrayOf(0, 1, 1, 2)
+        }
+        val blackFloats = FloatArray(4)
+        val rawPhysRes = resolvePhysicalCaptureResult(res, physId)
+        val dynBlack = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+            rawPhysRes?.get(CaptureResult.SENSOR_DYNAMIC_BLACK_LEVEL)
+                ?: res.get(CaptureResult.SENSOR_DYNAMIC_BLACK_LEVEL)
+        } else null
+        if (dynBlack != null && dynBlack.size >= 4) {
+            for (i in 0 until 4) blackFloats[i] = dynBlack[i]
+        } else {
+            val pat = chars.get(CameraCharacteristics.SENSOR_BLACK_LEVEL_PATTERN)
+            if (pat != null) {
+                val ints = IntArray(4)
+                pat.copyTo(ints, 0)
+                for (i in 0 until 4) blackFloats[i] = ints[i].toFloat()
+            }
+        }
+        val whiteLevel = (chars.get(CameraCharacteristics.SENSOR_INFO_WHITE_LEVEL) ?: 65535).toFloat()
+
+        val hdrBuf = ByteBuffer.allocate(64).order(ByteOrder.LITTLE_ENDIAN)
+        hdrBuf.put('P'.code.toByte())
+        hdrBuf.put('M'.code.toByte())
+        hdrBuf.put('R'.code.toByte())
+        hdrBuf.put('W'.code.toByte())
+        hdrBuf.putInt(1)
+        hdrBuf.putInt(frame.width)
+        hdrBuf.putInt(frame.height)
+        hdrBuf.put(cfaArr)
+        for (i in 0 until 4) hdrBuf.putFloat(blackFloats[i])
+        for (i in 0 until 4) hdrBuf.putFloat(whiteLevel)
+        hdrBuf.putFloat(exposureProduct)
+        hdrBuf.putLong(0L)
+
+        java.io.BufferedOutputStream(FileOutputStream(outFile), 256 * 1024).use { bos ->
+            bos.write(hdrBuf.array())
+            bos.write(frame.bytes)
+        }
+    }
+
     private fun dispatchMultiFrameRawWriteAsync(
         frames: List<Pair<ZslRawFrame, TotalCaptureResult>>,
         cb: (Map<String, Any?>?, String?) -> Unit,
@@ -4306,21 +5050,31 @@ class PhotonCameraController(
         includeGps: Boolean,
         hdrExtendStops: Int,
         captureTimestampMs: Long = System.currentTimeMillis(),
+        previewNeutralOverride: DoubleArray? = null,
+        previewAwbGainsOverride: DoubleArray? = null,
+        previewNeutralIsPhysicalOverride: Boolean? = null,
     ) {
         val physId = activePhysicalCameraId
         val devRot = deviceRotationDeg
         val orient = computeCaptureOrientationDeg(devRot)
         val capturedAvgLinY = lastPreviewAvgLinY
         val previewSnap = lastPreviewSnapshot.get()
+        val capturedPreviewNeutral = (previewNeutralOverride ?: lastPreviewNeutral)?.clone()
+        val capturedPreviewAwbGains = (previewAwbGainsOverride ?: lastPreviewAwbGains)?.clone()
+        val capturedPreviewNeutralIsPhys = previewNeutralIsPhysicalOverride ?: lastPreviewNeutralIsPhysical
+        val hasMultiFrame = frames.size > 1
 
         ioExecutor.execute {
             try {
+                val writeStartNs = System.nanoTime()
                 val stamp = SimpleDateFormat("yyyyMMdd_HHmmss_SSS", Locale.US).format(Date(captureTimestampMs))
                 val fileName = "PM_$stamp.dng"
                 val cacheDir = File(activity.cacheDir, "camera_captures").apply { mkdirs() }
                 val localFile = File(cacheDir, fileName)
 
                 val (baseFrame, baseRes) = frames[0]
+                val baseWidth = baseFrame.width
+                val baseHeight = baseFrame.height
                 writeSingleZslRawDng(
                     frame = baseFrame,
                     res = baseRes,
@@ -4331,13 +5085,24 @@ class PhotonCameraController(
                     includeGps = includeGps,
                     previewSnap = previewSnap,
                     captureTimestampMs = captureTimestampMs,
+                    previewNeutralOverride = capturedPreviewNeutral,
+                    previewAwbGainsOverride = capturedPreviewAwbGains,
+                    previewNeutralIsPhysicalOverride = capturedPreviewNeutralIsPhys,
                 )
+                baseFrame.release()
 
                 fun extractExpProd(r: TotalCaptureResult): Double {
-                    val expNs = (r.get(CaptureResult.SENSOR_EXPOSURE_TIME) ?: 10_000_000L).coerceAtLeast(1_000L)
-                    val iso = (r.get(CaptureResult.SENSOR_SENSITIVITY) ?: 100).coerceAtLeast(10)
+                    val physR = resolvePhysicalCaptureResult(r, physId)
+                    val expNs = (physR?.get(CaptureResult.SENSOR_EXPOSURE_TIME)
+                        ?: r.get(CaptureResult.SENSOR_EXPOSURE_TIME)
+                        ?: 10_000_000L).coerceAtLeast(1_000L)
+                    val iso = (physR?.get(CaptureResult.SENSOR_SENSITIVITY)
+                        ?: r.get(CaptureResult.SENSOR_SENSITIVITY)
+                        ?: 100).coerceAtLeast(10)
                     val boost = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
-                        (r.get(CaptureResult.CONTROL_POST_RAW_SENSITIVITY_BOOST) ?: 100).coerceIn(100, 1600)
+                        (physR?.get(CaptureResult.CONTROL_POST_RAW_SENSITIVITY_BOOST)
+                            ?: r.get(CaptureResult.CONTROL_POST_RAW_SENSITIVITY_BOOST)
+                            ?: 100).coerceIn(100, 1600)
                     } else 100
                     return (expNs.toDouble() / 1_000_000_000.0) * iso.toDouble() * (boost.toDouble() / 100.0)
                 }
@@ -4346,36 +5111,42 @@ class PhotonCameraController(
                 if (frames.size > 1) {
                     for (i in 1 until frames.size) {
                         val (extraFrame, extraRes) = frames[i]
-                        val extraFile = File(cacheDir, "PM_${stamp}_hdr$i.dng")
+                        val extraProd = extractExpProd(extraRes)
+                        val extraFile = File(cacheDir, "PM_${stamp}_hdr$i.pmraw")
                         try {
-                            writeSingleZslRawDng(
+                            writePmRawBurstSidecar(
                                 frame = extraFrame,
                                 res = extraRes,
                                 outFile = extraFile,
                                 chars = chars,
+                                exposureProduct = extraProd.toFloat(),
                                 physId = physId,
-                                orient = orient,
-                                includeGps = false,
-                                previewSnap = null,
-                                captureTimestampMs = captureTimestampMs,
                             )
-                            if (extraFile.exists() && extraFile.length() > 1024) {
+                            if (extraFile.exists() && extraFile.length() > 64) {
                                 hdrPaths.add(extraFile.absolutePath)
-                                hdrExpProducts.add(extractExpProd(extraRes))
+                                hdrExpProducts.add(extraProd)
                             }
-                        } catch (_: Exception) {
-                            try { extraFile.delete() } catch (_: Exception) {}
+                        } catch (_: Throwable) {
+                            try { extraFile.delete() } catch (_: Throwable) {}
+                        } finally {
+                            try { extraFrame.release() } catch (_: Throwable) {}
                         }
                     }
                 }
+                val burstWriteMs = ((System.nanoTime() - writeStartNs) / 1_000_000L).coerceAtLeast(0L)
                 if (hdrPaths.size > 1) {
-                    android.util.Log.i("PhotonHDR", "Writing ${hdrPaths.size} HDR frames (stops=$hdrExtendStops, evProds=$hdrExpProducts)")
+                    android.util.Log.i("PhotonHDR", "Wrote ${hdrPaths.size} HDR frames (pmraw sidecars, ${burstWriteMs}ms, stops=$hdrExtendStops, evProds=$hdrExpProducts)")
                 }
 
+                val usePendingReserve = hasMultiFrame && hdrPaths.size > 1 && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q
                 val mediaUri = try {
-                    saveCaptureToPicturesPhotonMeteor(localFile, fileName, "image/x-adobe-dng", orient, captureTimestampMs)
+                    if (usePendingReserve) {
+                        reservePendingCaptureInPicturesPhotonMeteor(fileName, "image/x-adobe-dng", orient, captureTimestampMs)
+                    } else {
+                        saveCaptureToPicturesPhotonMeteor(localFile, fileName, "image/x-adobe-dng", orient, captureTimestampMs)
+                    }
                 } catch (e: Exception) {
-                    android.util.Log.e("PhotonCameraController", "saveCaptureToPicturesPhotonMeteor failed for $fileName: ${e.message}")
+                    android.util.Log.e("PhotonCameraController", "MediaStore save/reserve failed for $fileName: ${e.message}")
                     ""
                 }
 
@@ -4385,22 +5156,28 @@ class PhotonCameraController(
                         "readablePath" to localFile.absolutePath,
                         "displayName" to fileName,
                         "isRaw" to true,
-                        "width" to baseFrame.width,
-                        "height" to baseFrame.height,
-                        "deviceOrientation" to orient,
+                        "width" to baseWidth,
+                        "height" to baseHeight,
+                        "deviceOrientation" to devRot,
                         "previewAvgLinY" to capturedAvgLinY,
                         "previewRgba" to previewSnap?.rgba,
                         "previewFrameWidth" to (previewSnap?.width ?: 0),
                         "previewFrameHeight" to (previewSnap?.height ?: 0),
-                        "hdrFramePaths" to if (hdrPaths.size > 1) hdrPaths else emptyList<String>(),
-                        "hdrFrameExposureProducts" to if (hdrPaths.size > 1) hdrExpProducts else emptyList<Double>(),
+                        "hdrFramePaths" to if (hasMultiFrame && hdrPaths.size > 1) hdrPaths else emptyList<String>(),
+                        "hdrFrameExposureProducts" to if (hasMultiFrame && hdrPaths.size > 1) hdrExpProducts else emptyList<Double>(),
                         "hdrExtendStops" to hdrExtendStops,
+                        "burstWriteMs" to burstWriteMs,
                         "capturedAtMs" to captureTimestampMs,
                     ),
                     null,
                 )
-            } catch (e: Exception) {
-                cb.invoke(null, e.message ?: e.toString())
+            } catch (t: Throwable) {
+                android.util.Log.e("PhotonHDR", "dispatchMultiFrameRawWriteAsync failed: ${t.javaClass.simpleName}: ${t.message}")
+                cb.invoke(null, t.message ?: t.toString())
+            } finally {
+                for ((f, _) in frames) {
+                    try { f.release() } catch (_: Throwable) {}
+                }
             }
         }
     }
@@ -4524,6 +5301,7 @@ class PhotonCameraController(
 
                     ioExecutor.execute {
                         try {
+                            val writeStartNs = System.nanoTime()
                             val stamp = SimpleDateFormat("yyyyMMdd_HHmmss_SSS", Locale.US).format(Date())
                             val cacheDir = File(activity.cacheDir, "camera_captures").apply { mkdirs() }
                             val paths = mutableListOf<String>()
@@ -4532,17 +5310,6 @@ class PhotonCameraController(
 
                             for ((idx, entry) in frames.withIndex()) {
                                 val (srcTag, rf, tr) = entry
-                                val fOut = File(cacheDir, "pm_hdr_probe_${stamp}_$idx.dng")
-                                writeSingleZslRawDng(
-                                    frame = rf,
-                                    res = tr,
-                                    outFile = fOut,
-                                    chars = chars,
-                                    physId = physId,
-                                    orient = orient,
-                                    includeGps = false,
-                                    previewSnap = null,
-                                )
                                 val expNs = (tr.get(CaptureResult.SENSOR_EXPOSURE_TIME) ?: 10_000_000L).coerceAtLeast(1_000L)
                                 val iso = (tr.get(CaptureResult.SENSOR_SENSITIVITY) ?: 100).coerceAtLeast(10)
                                 val boost = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
@@ -4550,6 +5317,31 @@ class PhotonCameraController(
                                 } else 100
                                 val prod = (expNs.toDouble() / 1_000_000_000.0) * iso.toDouble() * (boost.toDouble() / 100.0)
                                 val evFromBase = if (baseProd > 1e-9 && prod > 1e-9) log2(prod / baseProd) else 0.0
+
+                                val fOut = if (idx == 0) {
+                                    val dngFile = File(cacheDir, "pm_hdr_probe_${stamp}_0.dng")
+                                    writeSingleZslRawDng(
+                                        frame = rf,
+                                        res = tr,
+                                        outFile = dngFile,
+                                        chars = chars,
+                                        physId = physId,
+                                        orient = orient,
+                                        includeGps = false,
+                                        previewSnap = null,
+                                    )
+                                    dngFile
+                                } else {
+                                    val pmFile = File(cacheDir, "pm_hdr_probe_${stamp}_$idx.pmraw")
+                                    writePmRawBurstSidecar(
+                                        frame = rf,
+                                        res = tr,
+                                        outFile = pmFile,
+                                        chars = chars,
+                                        exposureProduct = prod.toFloat(),
+                                    )
+                                    pmFile
+                                }
 
                                 // Sample little-endian 16-bit raw mean/max for quick byte-order & exposure sanity check
                                 val bb = ByteBuffer.wrap(rf.bytes).order(ByteOrder.LITTLE_ENDIAN)
@@ -4567,8 +5359,9 @@ class PhotonCameraController(
                                     pi += step
                                 }
                                 val meanPx = if (cntPx > 0) sumPx / cntPx else 0.0
+                                rf.release()
 
-                                if (fOut.exists() && fOut.length() > 1024) {
+                                if (fOut.exists() && fOut.length() > 64) {
                                     paths.add(fOut.absolutePath)
                                     expProds.add(prod)
                                 }
@@ -4587,6 +5380,7 @@ class PhotonCameraController(
                                     ),
                                 )
                             }
+                            val burstWriteMs = ((System.nanoTime() - writeStartNs) / 1_000_000L).coerceAtLeast(0L)
 
                             val maxBurstExpNs = details
                                 .filter { it["source"] == "burst" }
@@ -4617,6 +5411,8 @@ class PhotonCameraController(
                                         "hwMaxBoost" to hwMaxBoost,
                                         "overHitHwCeiling" to overHitHwCeiling,
                                         "overHalClamped" to overHalClamped,
+                                        "burstWriteMs" to burstWriteMs,
+                                        "sidecarFormat" to "pmraw",
                                         "framePaths" to paths,
                                         "exposureProducts" to expProds,
                                         "frameDetails" to details,
@@ -4731,17 +5527,29 @@ class PhotonCameraController(
                         out.flush()
                         true
                     } == true
-                    if (wrote && captureTimestampMs != null && captureTimestampMs > 0L) {
+                    if (wrote) {
                         try {
                             val cv = ContentValues().apply {
-                                put(MediaStore.Images.Media.DATE_TAKEN, captureTimestampMs)
+                                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                                    put(MediaStore.MediaColumns.IS_PENDING, 0)
+                                }
+                                if (captureTimestampMs != null && captureTimestampMs > 0L) {
+                                    put(MediaStore.Images.Media.DATE_TAKEN, captureTimestampMs)
+                                }
                             }
-                            activity.contentResolver.update(uri, cv, null, null)
-                        } catch (_: Exception) {}
+                            if (cv.size() > 0) {
+                                activity.contentResolver.update(uri, cv, null, null)
+                            }
+                        } catch (e: Exception) {
+                            android.util.Log.w("PhotonHDR", "syncMergedDngToMediaStore metadata/pending finalize warning: ${e.message}")
+                        }
+                    } else {
+                        android.util.Log.e("PhotonHDR", "syncMergedDngToMediaStore wrote=false for $uri")
                     }
                     wrote
                 }
-            } catch (_: Exception) {
+            } catch (e: Exception) {
+                android.util.Log.e("PhotonHDR", "syncMergedDngToMediaStore failed for $uriString: ${e.message}")
                 false
             }
             activity.runOnUiThread { result.success(ok) }
@@ -4762,6 +5570,26 @@ class PhotonCameraController(
         val orient = computeCaptureOrientationDeg(devRot)
         val capturedAvgLinY = lastPreviewAvgLinY
         val previewSnap = lastPreviewSnapshot.get()
+        val isFlashStill = flashCaptureActive || flashTorchActive || auxTorchActive || flashPrepState == FlashPrepState.READY
+        val capturedPreviewNeutral = (if (isFlashStill) {
+            flashCaptureNeutral ?: flashMeasuredNeutral ?: lastPreviewNeutral
+        } else {
+            lastPreviewNeutral
+        })?.clone()
+        val capturedPreviewAwbGains = (if (isFlashStill) {
+            flashCaptureAwbGains ?: flashMeasuredAwbGains ?: lastPreviewAwbGains
+        } else {
+            lastPreviewAwbGains
+        })?.clone()
+        val capturedPreviewNeutralIsPhys = if (isFlashStill) {
+            when {
+                flashCaptureNeutral != null -> flashCaptureNeutralIsPhysical
+                flashMeasuredNeutral != null -> flashMeasuredNeutralIsPhysical
+                else -> lastPreviewNeutralIsPhysical
+            }
+        } else {
+            lastPreviewNeutralIsPhysical
+        }
         val ownerReader = stillReader
         retainStillReaderForImage(ownerReader)
 
@@ -4838,8 +5666,9 @@ class PhotonCameraController(
                     try {
                         val alignedNeutral = resolvePreviewAlignedAsShotNeutral(
                             stillResult = wbSourceResult,
-                            previewNeutral = lastPreviewNeutral,
-                            previewGains = lastPreviewAwbGains,
+                            previewNeutral = capturedPreviewNeutral,
+                            previewGains = capturedPreviewAwbGains,
+                            previewNeutralIsPhysical = capturedPreviewNeutralIsPhys,
                         )
                         val wbR = activeWbGainR
                         val wbB = activeWbGainB
@@ -4928,9 +5757,10 @@ class PhotonCameraController(
                     ),
                     null,
                 )
-            } catch (e: Exception) {
-                try { img.close() } catch (_: Exception) {}
-                cb.invoke(null, e.message ?: e.toString())
+            } catch (t: Throwable) {
+                android.util.Log.e("PhotonCameraController", "dispatchStillWriteAsync failed: ${t.javaClass.simpleName}: ${t.message}")
+                try { img.close() } catch (_: Throwable) {}
+                cb.invoke(null, t.message ?: t.toString())
             } finally {
                 releaseStillReaderForImage(ownerReader)
             }
@@ -4976,6 +5806,7 @@ class PhotonCameraController(
         stillResult: CaptureResult,
         previewNeutral: DoubleArray?,
         previewGains: DoubleArray?,
+        previewNeutralIsPhysical: Boolean = lastPreviewNeutralIsPhysical,
     ): DoubleArray? {
         val stillNeutral = extractValidNeutral(stillResult)
         val previewGainsNeutral = previewGains?.takeIf { !isDegenerateUnitRgb(it) }?.let { g ->
@@ -4991,7 +5822,7 @@ class PhotonCameraController(
         val dynBlMismatch = stillDynBl != null && prevDynBl != null &&
             stillDynBl > 1.0 && prevDynBl > 1.0 &&
             (max(stillDynBl, prevDynBl) / min(stillDynBl, prevDynBl) > 1.35)
-        val crossSensorMismatch = (activePhysicalCameraId != null && !lastPreviewNeutralIsPhysical) || dynBlMismatch
+        val crossSensorMismatch = (activePhysicalCameraId != null && !previewNeutralIsPhysical) || dynBlMismatch
 
         // Case 1: Live preview reported a valid, non-degenerate SENSOR_NEUTRAL_COLOR_POINT.
         if (previewNeutral != null && !isDegenerateUnitRgb(previewNeutral)) {
@@ -5000,8 +5831,8 @@ class PhotonCameraController(
             }
             val needPatch = stillNeutral == null ||
                 isDegenerateUnitRgb(stillNeutral) ||
-                abs(stillNeutral[0] - previewNeutral[0]) / max(previewNeutral[0], 1e-4) > 0.04 ||
-                abs(stillNeutral[2] - previewNeutral[2]) / max(previewNeutral[2], 1e-4) > 0.04
+                abs(stillNeutral[0] - previewNeutral[0]) / max(previewNeutral[0], 1e-4) > 0.025 ||
+                abs(stillNeutral[2] - previewNeutral[2]) / max(previewNeutral[2], 1e-4) > 0.025
             if (needPatch) {
                 val m = max(previewNeutral[0], max(previewNeutral[1], previewNeutral[2])).coerceAtLeast(1e-6)
                 return doubleArrayOf(previewNeutral[0] / m, previewNeutral[1] / m, previewNeutral[2] / m)
@@ -5662,6 +6493,29 @@ class PhotonCameraController(
         return best
     }
 
+    private fun reservePendingCaptureInPicturesPhotonMeteor(
+        fileName: String,
+        mimeType: String,
+        orientationDeg: Int = 0,
+        captureTimestampMs: Long = System.currentTimeMillis(),
+    ): String {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return ""
+        val resolver = activity.contentResolver
+        val nowMs = captureTimestampMs.takeIf { it > 0L } ?: System.currentTimeMillis()
+        val values = ContentValues().apply {
+            put(MediaStore.MediaColumns.DISPLAY_NAME, fileName)
+            put(MediaStore.MediaColumns.MIME_TYPE, mimeType)
+            put(MediaStore.MediaColumns.RELATIVE_PATH, "${Environment.DIRECTORY_PICTURES}/Photon Meteor/PMCamera")
+            put(MediaStore.Images.Media.DATE_TAKEN, nowMs)
+            put(MediaStore.Images.Media.ORIENTATION, orientationDeg)
+            put(MediaStore.MediaColumns.IS_PENDING, 1)
+        }
+        val collection = MediaStore.Images.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
+        val uri: Uri = resolver.insert(collection, values)
+            ?: throw IllegalStateException("MediaStore pending insert returned null for $fileName")
+        return uri.toString()
+    }
+
     private fun saveCaptureToPicturesPhotonMeteor(
         srcFile: File,
         fileName: String,
@@ -5850,6 +6704,11 @@ class PhotonCameraController(
 
     fun dispose() {
         openGeneration.incrementAndGet()
+        activity.runOnUiThread { stopOrientationListenerOnUi() }
+        if (torchCallbackRegistered) {
+            try { cameraManager.unregisterTorchCallback(torchCallback) } catch (_: Exception) {}
+            torchCallbackRegistered = false
+        }
         val handler = cameraHandler
         if (handler != null) {
             handler.post { closeCameraInternal(releaseTexture = true) }
@@ -6157,18 +7016,21 @@ class PhotonCameraController(
         lowLightWarning: Boolean,
         isoClamped: Boolean,
         expEquivRatio: Double,
+        tonemapInvConsistent: Boolean = true,
     ): DoubleArray {
         val eq = expEquivRatio.coerceIn(0.25, 4.0)
         val rawP10 = (rawPct[0] * eq).coerceIn(1e-5, 1.0)
         val rawP50 = (rawPct[1] * eq).coerceIn(1e-5, 1.0)
         val rawP90 = (rawPct[2] * eq).coerceIn(1e-5, 1.0)
         val prevP10 = prevPct[0]; val prevP50 = prevPct[1]; val prevP90 = prevPct[2]
+        val overexposed = prevP50 > 0.60 || rawP50 > 0.60
+        val underexposed = prevP50 < 0.03 || rawP50 < 0.02
 
         // 1. WB gains (only trust when compared in the SAME linear sRGB space via CCM/FM1)
         var wbR = 1.0
         var wbB = 1.0
-        val midEnough = rawPct[7] >= 0.15 && prevPct[5] >= 0.15
-        if (hasCcm && midEnough && !lowLightWarning) {
+        val midEnough = rawPct[7] >= 0.65 && prevPct[5] >= 0.65
+        if (hasCcm && midEnough && !lowLightWarning && !overexposed && !underexposed && tonemapInvConsistent) {
             val rRatio = (prevPct[3] / rawPct[3].coerceAtLeast(1e-4)).coerceIn(0.85, 1.15)
             val bRatio = (prevPct[4] / rawPct[4].coerceAtLeast(1e-4)).coerceIn(0.85, 1.15)
             // Trust native DNG AsShotNeutral unless same-space discrepancy exceeds 6%
@@ -6190,7 +7052,7 @@ class PhotonCameraController(
         var evBias = 0.0
         var hiBias = 0.0
         var shBias = 0.0
-        if (!lowLightWarning && !isoClamped) {
+        if (!lowLightWarning && !isoClamped && !overexposed && !underexposed && tonemapInvConsistent) {
             val rawEvDelta = (ln(prevP50 / rawP50.coerceAtLeast(1e-5)) / ln(2.0)).coerceIn(-1.0, 1.0)
             if (abs(rawEvDelta) > 0.30) {
                 evBias = (rawEvDelta * 0.25).coerceIn(-0.45, 0.45)
@@ -6441,7 +7303,11 @@ class PhotonCameraController(
             }
             sb.appendLine("Device: ${Build.MANUFACTURER} ${Build.MODEL} (SDK ${Build.VERSION.SDK_INT})")
             sb.appendLine("ActiveLensId: $activeLensId | OpenCamId: $activeOpenCameraId | PhysicalId: ${physId ?: "none"} | ZoomOverride: ${activeZoomRatio ?: "none"} | SupportsRaw: $activeSupportsRaw")
+            val diagFlashSrc = resolveFlashSource(logicalChars, activeOpenCameraId, activeLensId, activeLensFacing)
+            val diagNativeFlash = logicalChars.get(CameraCharacteristics.FLASH_INFO_AVAILABLE) == true
             sb.appendLine("Focal: $focals | ActiveArray: $activeArrStr | PreviewSize: ${previewSize.width}x${previewSize.height} | SensorOrient: $sensorOrientation | DevRot: $deviceRotationDeg | CaptureOrientDeg: ${computeCaptureOrientationDeg()}")
+            sb.appendLine(String.format(Locale.US, "OrientSensor: %s | Gravity: (%.2f, %.2f, %.2f) | RawDeg: %d", orientationSensorTypeName, lastGravityX, lastGravityY, lastGravityZ, lastRawOrientationDeg))
+            sb.appendLine("Flash: source=${diagFlashSrc.wire} | nativeHw=$diagNativeFlash | auxCamId=${auxFlashCameraId ?: "none"} | auxUnavailable=$auxTorchUnavailable")
             sb.appendLine("TonemapInvActive: ${lastPreviewTonemapRemapU8 != null} (pts=$lastPreviewTonemapPoints) | PreviewBoundToPhys: $previewBoundToPhysical | SubPreviewFallback: $subPreviewDisabledByFallback")
             if (previewSnap != null) {
                 sb.appendLine("YUVLayout: ${previewSnap.yuvLayoutInfo} | PreviewAgeMs: ${captureStartedMs - previewSnap.capturedMs}")
@@ -7056,7 +7922,7 @@ class PhotonCameraController(
         sb.appendLine("--- Environment & Hardware Audit ---")
         sb.appendLine("Device: ${Build.MANUFACTURER} ${Build.MODEL} (${Build.DEVICE}) | Android SDK ${Build.VERSION.SDK_INT} (${Build.VERSION.RELEASE})")
         sb.appendLine("Permissions: CAMERA=$camPerm | LOCATION=${fineLoc || coarseLoc} (fine=$fineLoc) | READ_MEDIA=$mediaPerm")
-        sb.appendLine("AfAeLock: mode=$lockMode holdActive=$lockedAeHoldActive manualHold=$lockedAeUseManualHold expNs=$lockedAeExposureNs iso=$lockedAeIso boost=$lockedAePostRawBoost")
+        sb.appendLine("AfAeLock: mode=$lockMode holdActive=$lockedAeHoldActive manualHold=$lockedAeUseManualHold remeterPending=$remeterPending expNs=$lockedAeExposureNs iso=$lockedAeIso boost=$lockedAePostRawBoost aeRegion=${aeRegion?.rect}")
         sb.appendLine("RearLogicalCameras (${camDetails.size}):")
         for (line in camDetails) {
             sb.appendLine("  $line")
@@ -7133,6 +7999,10 @@ class PhotonCameraController(
         ensureCameraThread()
         val handler = cameraHandler!!
         val waitStartMs = System.currentTimeMillis()
+        if (autoDarkSlowShutterActive) {
+            clearAutoDarkSlowShutter()
+            handler.post { updateRepeatingPreview(triggerAf = false) }
+        }
         fun executeProbe() {
             val device = cameraDevice
             val session = captureSession
@@ -7155,12 +8025,15 @@ class PhotonCameraController(
             val snapFresh = subPreviewDisabledByFallback ||
                 (snapNow != null && snapNow.capturedMs >= cameraSessionOpenedMs)
             val prevResNow = lastPreviewCaptureResult
+            val aeStateNow = prevResNow?.get(CaptureResult.CONTROL_AE_STATE)
+            val aeSettled = aeStateNow == CameraMetadata.CONTROL_AE_STATE_CONVERGED ||
+                aeStateNow == CameraMetadata.CONTROL_AE_STATE_LOCKED
             val awbStateNow = prevResNow?.get(CaptureResult.CONTROL_AWB_STATE)
             val awbSettled = awbStateNow == CameraMetadata.CONTROL_AWB_STATE_CONVERGED ||
                 awbStateNow == CameraMetadata.CONTROL_AWB_STATE_LOCKED
             val elapsedWait = System.currentTimeMillis() - waitStartMs
-            if (((!snapFresh || prevResNow == null) && elapsedWait < 1100L) ||
-                (!awbSettled && elapsedWait < 1300L)
+            if (((!snapFresh || prevResNow == null || previewFrameCount < 4L) && elapsedWait < 1200L) ||
+                ((!aeSettled || !awbSettled) && elapsedWait < 1600L)
             ) {
                 handler.postDelayed({ executeProbe() }, 80L)
                 return
@@ -7201,7 +8074,11 @@ class PhotonCameraController(
             sb.appendLine("Device: ${Build.MANUFACTURER} ${Build.MODEL} (SDK ${Build.VERSION.SDK_INT})")
             val facingDiag = if (activeLensFacing == CameraCharacteristics.LENS_FACING_FRONT) "FRONT" else "BACK"
             sb.appendLine("ActiveLensId: $activeLensId | Facing: $facingDiag | AfSupported: ${isAfSupported(logicalChars)} | OpenCamId: $activeOpenCameraId | PhysicalId: ${physId ?: "none"} | ZoomOverride: ${activeZoomRatio ?: "none"} | SupportsRaw: $activeSupportsRaw")
-            sb.appendLine("Focal: $focals | ActiveArray: $activeArrStr | PreviewSize: ${previewSize.width}x${previewSize.height} | SensorOrient: $sensorOrientation | DevRot: $deviceRotationDeg")
+            val probeFlashSrc = resolveFlashSource(logicalChars, activeOpenCameraId, activeLensId, activeLensFacing)
+            val probeNativeFlash = logicalChars.get(CameraCharacteristics.FLASH_INFO_AVAILABLE) == true
+            sb.appendLine("Focal: $focals | ActiveArray: $activeArrStr | PreviewSize: ${previewSize.width}x${previewSize.height} | SensorOrient: $sensorOrientation | DevRot: $deviceRotationDeg | CaptureOrientDeg: ${computeCaptureOrientationDeg()}")
+            sb.appendLine(String.format(Locale.US, "OrientSensor: %s | Gravity: (%.2f, %.2f, %.2f) | RawDeg: %d", orientationSensorTypeName, lastGravityX, lastGravityY, lastGravityZ, lastRawOrientationDeg))
+            sb.appendLine("Flash: source=${probeFlashSrc.wire} | nativeHw=$probeNativeFlash | auxCamId=${auxFlashCameraId ?: "none"} | auxUnavailable=$auxTorchUnavailable | FlashForceOffRetries=$flashTorchForceOffRetries | AutoDarkSlow=$autoDarkSlowShutterActive")
             sb.appendLine("TonemapInvActive: ${lastPreviewTonemapRemapU8 != null} (pts=$lastPreviewTonemapPoints) | PreviewBoundToPhys: $previewBoundToPhysical | SubPreviewFallback: $subPreviewDisabledByFallback | BlackScreen: $blackScreen")
             if (previewSnap != null) {
                 sb.appendLine("YUVLayout: ${previewSnap.yuvLayoutInfo} | PreviewAgeMs: ${captureStartedMs - previewSnap.capturedMs}")
@@ -7389,6 +8266,8 @@ class PhotonCameraController(
                             "dngReadyMs" to dngReadyMs,
                             "exifComplete" to exifComplete,
                             "hasGps" to hasGps,
+                            "flashSource" to probeFlashSrc.wire,
+                            "orientSensor" to orientationSensorTypeName,
                             "wbGainR" to wbR,
                             "wbGainB" to wbB,
                             "exposureBiasEv" to evBias,
@@ -7429,7 +8308,53 @@ class PhotonCameraController(
                             val latch = autoPreviewFps >= 15.0 && recFps < autoPreviewFps * 0.55
                             if (latch) warnings.add("LOW_FPS_LATCH")
                             sb.appendLine(String.format(Locale.US, "  AutoRecovery: baseFps=%.1f recoveredFps=%.1f (winFrames=%d/%dms) frameDur=%.1fms lowFpsLatch=%s", autoPreviewFps, recFps, winFrames, winMs, recDurMs, latch))
-                            emitFinal(true, appliedNs, recFps, latch)
+
+                            // Condition D: HDR -EV manual bracket obedience & logical/physical bit-depth audit
+                            sb.appendLine("--- Condition D: HDR -EV Bracket Obedience & Bit-Depth Audit ---")
+                            val logWhite = activeChars?.get(CameraCharacteristics.SENSOR_INFO_WHITE_LEVEL)
+                            val physWhite = stillChars.get(CameraCharacteristics.SENSOR_INFO_WHITE_LEVEL)
+                            val bitDepthMismatch = logWhite != null && physWhite != null && logWhite != physWhite
+                            sb.appendLine("  WhiteLevel: logical=$logWhite physical=$physWhite mismatch=$bitDepthMismatch")
+                            val baseResD = lastPreviewCaptureResult
+                            val basePhysD = baseResD?.let { resolvePhysicalCaptureResult(it, physId) }
+                            val baseExpD = (basePhysD?.get(CaptureResult.SENSOR_EXPOSURE_TIME)
+                                ?: baseResD?.get(CaptureResult.SENSOR_EXPOSURE_TIME)
+                                ?: lastAeExposureNs).coerceAtLeast(1_000_000L)
+                            val baseIsoD = (basePhysD?.get(CaptureResult.SENSOR_SENSITIVITY)
+                                ?: baseResD?.get(CaptureResult.SENSOR_SENSITIVITY)
+                                ?: lastAeIso).coerceAtLeast(50)
+                            val baseBoostD = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                                (basePhysD?.get(CaptureResult.CONTROL_POST_RAW_SENSITIVITY_BOOST)
+                                    ?: baseResD?.get(CaptureResult.CONTROL_POST_RAW_SENSITIVITY_BOOST)
+                                    ?: 100).coerceIn(100, 1600)
+                            } else 100
+                            val (reqExpD, reqIsoD, reqBoostD) = computeBracketExposureSpec(
+                                baseExpD, baseIsoD, -3, stillChars, baseBoostD, null,
+                            )
+                            val reqProdD = (reqExpD.toDouble() / 1e9) * reqIsoD.toDouble() * (reqBoostD.toDouble() / 100.0)
+                            setManualShutter(reqExpD)
+                            setManualIso((reqIsoD.toDouble() * (reqBoostD / 100.0)).roundToInt().coerceAtLeast(10))
+                            handler.postDelayed({
+                                val actResD = lastPreviewCaptureResult
+                                val actPhysD = actResD?.let { resolvePhysicalCaptureResult(it, physId) }
+                                val actExpD = actPhysD?.get(CaptureResult.SENSOR_EXPOSURE_TIME)
+                                    ?: actResD?.get(CaptureResult.SENSOR_EXPOSURE_TIME) ?: 0L
+                                val actIsoD = actPhysD?.get(CaptureResult.SENSOR_SENSITIVITY)
+                                    ?: actResD?.get(CaptureResult.SENSOR_SENSITIVITY) ?: 0
+                                val actBoostD = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                                    (actPhysD?.get(CaptureResult.CONTROL_POST_RAW_SENSITIVITY_BOOST)
+                                        ?: actResD?.get(CaptureResult.CONTROL_POST_RAW_SENSITIVITY_BOOST)
+                                        ?: 100).coerceIn(100, 1600)
+                                } else 100
+                                val actProdD = (actExpD.toDouble() / 1e9) * actIsoD.toDouble() * (actBoostD.toDouble() / 100.0)
+                                val ratioD = if (reqProdD > 1e-9 && actProdD > 1e-9) actProdD / reqProdD else 1.0
+                                val clampedMinusEv = actExpD > 0L && actIsoD > 0 && ratioD > 1.45
+                                if (clampedMinusEv) warnings.add("HDR_MINUS_EV_CLAMPED")
+                                sb.appendLine(String.format(Locale.US, "  Minus3EvProbe: req=(%.2fms, ISO %d, boost %d) act=(%.2fms, ISO %d, boost %d) act/req=%.2fx clamped=%s", reqExpD / 1e6, reqIsoD, reqBoostD, actExpD / 1e6, actIsoD, actBoostD, ratioD, clampedMinusEv))
+                                setManualShutter(null)
+                                setManualIso(null)
+                                emitFinal(true, appliedNs, recFps, latch)
+                            }, 320L)
                         }, 500L)
                     }, 300L)
                 }, 480L)
@@ -7575,6 +8500,12 @@ class PhotonCameraController(
                                 (previewExpNs.toDouble() * previewIso.toDouble() * previewBoost.toDouble()) /
                                     (stillExpNs.toDouble() * stillIso.toDouble() * stillBoost.toDouble())
                             } else 1.0
+                            val tonemapInvConsistent = previewSnap.usedTonemapInverse == (lastPreviewTonemapRemapU8 != null)
+                            val rawP50Eq = (rawPct[1] * expEq.coerceIn(0.25, 4.0)).coerceIn(1e-5, 1.0)
+                            if (prevPct[1] > 0.60 || rawP50Eq > 0.60) warnings.add("CALIB_OVEREXPOSED")
+                            if (prevPct[1] < 0.03 || rawP50Eq < 0.02) warnings.add("CALIB_UNDEREXPOSED")
+                            if (rawPct[7] < 0.65 || prevPct[5] < 0.65) warnings.add("CALIB_LOW_MIDVALID")
+                            if (!tonemapInvConsistent) warnings.add("CALIB_TONEMAP_MISMATCH")
                             val biases = solveSafeCalibrationBiases(
                                 prevPct = prevPct,
                                 rawPct = rawPct,
@@ -7582,6 +8513,7 @@ class PhotonCameraController(
                                 lowLightWarning = lowLightWarning,
                                 isoClamped = isoClamped,
                                 expEquivRatio = expEq,
+                                tonemapInvConsistent = tonemapInvConsistent,
                             )
                             wbR = biases[0]; wbB = biases[1]; evBias = biases[2]; hiBias = biases[3]; shBias = biases[4]
                             sb.appendLine("--- Same-Space WB & Tone Calibration Math (CCM=$ccmSrc) ---")

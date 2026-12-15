@@ -13,6 +13,7 @@ import 'package:photon_meteor/pages/editor_page.dart';
 import 'package:photon_meteor/pages/home_page.dart';
 import 'package:photon_meteor/services/app_settings_store.dart';
 import 'package:photon_meteor/services/app_update_service.dart';
+import 'package:photon_meteor/services/camera_bridge.dart';
 import 'package:photon_meteor/services/camera_lens_calibration_store.dart';
 import 'package:photon_meteor/services/export_queue_service.dart';
 import 'package:photon_meteor/services/export_service.dart';
@@ -40,7 +41,7 @@ void main() {
 
       final winSvc = AppUpdateService(isAndroidOverride: false, isWindowsOverride: true);
       expect(winSvc.expectedAssetName('1.2.2'), 'Photon-Meteor-v1.2.2-windows-x64.zip');
-      expect(winSvc.currentVersion, '1.2.2');
+      expect(winSvc.currentVersion, '1.2.3');
 
       // 1. Newer release available -> updateAvailable + hasNewerVersion
       final svcUpdate = AppUpdateService(
@@ -84,7 +85,8 @@ void main() {
       final st1 = await svcUpdate.checkForUpdates(currentVersion: '1.2.2', force: true);
       expect(st1, UpdateCheckStatus.updateAvailable);
       expect(svcUpdate.hasNewerVersion, isTrue);
-      expect(svcUpdate.releases.map((r) => r.version).toList(), ['1.3.0', '1.2.2', '1.2.1']);
+      // Versions below 1.2.2 are filtered out because they lack in-app networking/update support
+      expect(svcUpdate.releases.map((r) => r.version).toList(), ['1.3.0', '1.2.2']);
       expect(svcUpdate.isVersionNewer('1.3.0'), isTrue);
       expect(svcUpdate.isVersionNewer('1.2.2'), isFalse);
       expect(svcUpdate.isVersionNewer('1.2.1'), isFalse);
@@ -122,6 +124,7 @@ void main() {
         isAndroidOverride: false,
         isWindowsOverride: true,
         releasesFetcher: () async => [
+          {'tag_name': '1.2.3', 'draft': false, 'prerelease': false, 'assets': []},
           {'tag_name': '1.2.2', 'draft': false, 'prerelease': false, 'assets': []},
           {'tag_name': '1.2.1', 'draft': false, 'prerelease': false, 'assets': []},
         ],
@@ -142,8 +145,9 @@ void main() {
       );
 
       await svc.checkForUpdates(currentVersion: '1.2.2', force: true);
+      expect(svc.releases.any((r) => r.version == '1.2.1'), isFalse);
       final currentRel = svc.releases.firstWhere((r) => r.version == '1.2.2');
-      final olderRel = svc.releases.firstWhere((r) => r.version == '1.2.1');
+      final otherRel = svc.releases.firstWhere((r) => r.version == '1.2.3');
 
       // Re-downloading current version is allowed
       final firstFuture = svc.downloadAndInstall(currentRel);
@@ -153,7 +157,7 @@ void main() {
       expect(svc.downloadProgress, closeTo(0.25, 0.01));
 
       // Concurrent second download is rejected while first is active
-      final secondAccepted = await svc.downloadAndInstall(olderRel);
+      final secondAccepted = await svc.downloadAndInstall(otherRel);
       expect(secondAccepted, isFalse);
       expect(svc.downloadingVersion, '1.2.2');
 
@@ -965,7 +969,8 @@ void main() {
 
       final androidSvc = AppUpdateService(isAndroidOverride: true, isWindowsOverride: false);
       final parsedAndroid = androidSvc.parseReleasesJson(raw);
-      expect(parsedAndroid.length, 2);
+      // 1.2.1 is filtered out (< minSupportedReleaseVersion 1.2.2)
+      expect(parsedAndroid.length, 1);
       expect(parsedAndroid.first.version, '1.2.2');
       expect(
         parsedAndroid.first.downloadUrl,
@@ -1082,6 +1087,63 @@ HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settin
         decoded.add(utf16Bytes[i] | (utf16Bytes[i + 1] << 8));
       }
       expect(String.fromCharCodes(decoded), vbs);
+    });
+  });
+
+  group('Round-94: Min Version Filter (>= 1.2.2) & Aux Flash Source Parsing', () {
+    test('parseReleasesJson filters all versions below 1.2.2 while keeping 1.2.2 and newer', () {
+      final svc = AppUpdateService(isAndroidOverride: true, isWindowsOverride: false);
+      final parsed = svc.parseReleasesJson([
+        {'tag_name': 'v1.0.0', 'draft': false, 'prerelease': false, 'assets': []},
+        {'tag_name': '1.1.9', 'draft': false, 'prerelease': false, 'assets': []},
+        {'tag_name': '1.2.0', 'draft': false, 'prerelease': false, 'assets': []},
+        {'tag_name': '1.2.1', 'draft': false, 'prerelease': false, 'assets': []},
+        {'tag_name': '1.2.2', 'draft': false, 'prerelease': false, 'assets': []},
+        {'tag_name': 'v1.2.3', 'draft': false, 'prerelease': false, 'assets': []},
+        {'tag_name': '1.2.4', 'draft': false, 'prerelease': false, 'assets': []},
+      ]);
+      expect(parsed.map((r) => r.version).toList(), ['1.2.4', '1.2.3', '1.2.2']);
+    });
+
+    test('CameraSessionInfo parses flashSource with backwards-compatible fallback', () {
+      final aux = CameraSessionInfo.fromMap({
+        'textureId': 1,
+        'previewWidth': 1080,
+        'previewHeight': 1440,
+        'sensorOrientation': 90,
+        'deviceOrientation': 180,
+        'activeLensId': 'uw',
+        'activeLensFacing': 'back',
+        'supportsRaw': true,
+        'hasFlash': true,
+        'flashSource': 'aux_torch',
+        'minEvSteps': -12,
+        'maxEvSteps': 12,
+        'evStep': 0.333,
+        'minExposureNs': 100000,
+        'maxExposureNs': 1000000000,
+        'lenses': [],
+      });
+      expect(aux.hasFlash, isTrue);
+      expect(aux.flashSource, 'aux_torch');
+      expect(aux.deviceOrientation, 180);
+
+      final legacy = CameraSessionInfo.fromMap({
+        'textureId': 2,
+        'previewWidth': 1080,
+        'previewHeight': 1440,
+        'sensorOrientation': 90,
+        'activeLensId': '0',
+        'supportsRaw': true,
+        'hasFlash': true,
+        'minEvSteps': -12,
+        'maxEvSteps': 12,
+        'evStep': 0.333,
+        'minExposureNs': 100000,
+        'maxExposureNs': 1000000000,
+        'lenses': [],
+      });
+      expect(legacy.flashSource, 'native');
     });
   });
 }

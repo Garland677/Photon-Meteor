@@ -88,6 +88,9 @@ class AppUpdateService extends ChangeNotifier {
   static const MethodChannel _updateChannel = MethodChannel('com.photonmeteor/update');
   static const String pendingUpdateResultFileName = 'pending_update_result.json';
   static const String updateLogFileName = 'photon_meteor_update.log';
+  /// Minimum release version exposed in the in-app version list.
+  /// Versions below 1.2.2 lack in-app networking/update support and would strand users.
+  static const String minSupportedReleaseVersion = '1.2.2';
 
   /// Live-verified GitHub mirror prefixes supporting both `releases.atom` and binary downloads.
   static const List<String> atomMirrorPrefixes = <String>[
@@ -135,7 +138,7 @@ class AppUpdateService extends ChangeNotifier {
 
   UpdateCheckStatus _status = UpdateCheckStatus.idle;
   List<ReleaseVersionInfo> _releases = const [];
-  String _currentVersion = '1.2.2';
+  String _currentVersion = '1.2.3';
   String? _downloadingVersion;
   double _downloadProgress = 0.0;
   String? _lastError;
@@ -217,6 +220,7 @@ class AppUpdateService extends ChangeNotifier {
       final tag = (item['tag_name'] ?? item['name'] ?? '').toString().trim();
       final norm = normalizeVersion(tag);
       if (norm == null || !seen.add(norm)) continue;
+      if (compareSemver(norm, minSupportedReleaseVersion) < 0) continue;
 
       final targetAssetName = expectedAssetName(norm);
       String? downloadUrl;
@@ -1196,7 +1200,7 @@ try {
   void resetForTest() {
     _status = UpdateCheckStatus.idle;
     _releases = const [];
-    _currentVersion = '1.2.2';
+    _currentVersion = '1.2.3';
     _downloadingVersion = null;
     _downloadProgress = 0.0;
     _lastError = null;

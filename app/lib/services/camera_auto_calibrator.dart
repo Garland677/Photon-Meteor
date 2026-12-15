@@ -1,7 +1,9 @@
 import 'dart:io';
 
+import '../models/edit_document.dart';
 import 'camera_bridge.dart';
 import 'camera_lens_calibration_store.dart';
+import 'export_service.dart';
 import 'photon_bridge.dart';
 import 'storage_service.dart';
 
@@ -268,7 +270,9 @@ class CameraAutoCalibrator {
         final hiBias = ((probe?['highlightsBias'] as num?)?.toDouble() ?? 0.0).clamp(-0.35, 0.35);
         final shBias = ((probe?['shadowsBias'] as num?)?.toDouble() ?? 0.0).clamp(-0.35, 0.35);
         final zslHit = probe?['zslHit'] == true;
-        final halLagMs = (probe?['halLagMs'] as num?)?.toDouble() ?? -1.0;
+        final halLagMs = ((probe?['halShutterLagMs'] ?? probe?['halLagMs']) as num?)?.toDouble() ?? -1.0;
+        final flashSource = probe?['flashSource']?.toString() ?? 'unknown';
+        final orientSensor = probe?['orientSensor']?.toString() ?? 'unknown';
         final warnings = (probe?['warnings'] as List<dynamic>? ?? const [])
             .map((e) => e.toString())
             .toList();
@@ -303,6 +307,8 @@ class CameraAutoCalibrator {
           'evBias': evBias,
           'zslHit': zslHit,
           'halLagMs': halLagMs,
+          'flashSource': flashSource,
+          'orientSensor': orientSensor,
           'warnings': warnings,
           'slot': calibrated,
         });
@@ -369,7 +375,9 @@ class CameraAutoCalibrator {
             reportBuf.writeln(
               '  Capture: ok=${hdrProbe['ok']} raw=${hdrProbe['activeSupportsRaw']} '
               'zslBase=${hdrProbe['zslBaseCount']} burstMatched=${hdrProbe['burstMatched']}/${hdrProbe['burstExpected']} '
-              'timedOut=${hdrProbe['timedOut']} antibanding=${hdrProbe['antibandingMode']} err=${hdrProbe['error'] ?? "none"}',
+              'timedOut=${hdrProbe['timedOut']} antibanding=${hdrProbe['antibandingMode']} '
+              'write=${hdrProbe['burstWriteMs'] ?? "-"}ms sidecar=${hdrProbe['sidecarFormat'] ?? "dng"} '
+              'err=${hdrProbe['error'] ?? "none"}',
             );
             if (hdrProbe['baseExpNs'] != null) {
               final baseMs = ((hdrProbe['baseExpNs'] as num?)?.toDouble() ?? 0.0) / 1e6;
@@ -406,13 +414,45 @@ class CameraAutoCalibrator {
                 );
                 reportBuf.writeln(
                   '  Rust Merge: ok=${mergeRes['ok']} merged=${mergeRes['merged_frames']}/${mergeRes['input_frames']} '
-                  'dropped=${mergeRes['dropped_frames']} headroom=${((mergeRes['headroom_stops'] as num?)?.toDouble() ?? 0.0).toStringAsFixed(2)}EV '
+                  'dropped=${mergeRes['dropped_frames']}(hlDrop=${mergeRes['highlight_dropped'] ?? 0}/shDrop=${mergeRes['shadow_dropped'] ?? 0}/basePartial=${mergeRes['base_partial_frames'] ?? 0}) '
+                  'headroom=${((mergeRes['headroom_stops'] as num?)?.toDouble() ?? 0.0).toStringAsFixed(2)}EV '
                   'ratios=${mergeRes['frame_aligned_ratios']} empGains=${mergeRes['empirical_gain_ratios']} '
                   'dngWL=${mergeRes['dng_white_level']} dngBE=${((mergeRes['dng_baseline_exposure'] as num?)?.toDouble() ?? 0.0).toStringAsFixed(2)}EV '
                   'noiseStd=${((mergeRes['ref_noise_std'] as num?)?.toDouble() ?? 0.0).toStringAsFixed(5)}->'
                   '${((mergeRes['merged_noise_std'] as num?)?.toDouble() ?? 0.0).toStringAsFixed(5)} '
+                  'timing=${mergeRes['elapsed_ms'] ?? "-"}ms(dec=${mergeRes['decode_ms'] ?? "-"}/aln=${mergeRes['align_ms'] ?? "-"}/fus=${mergeRes['fusion_ms'] ?? "-"}/enc=${mergeRes['encode_ms'] ?? "-"}) '
                   'err=${mergeRes['error'] ?? "none"}',
                 );
+                if (mergeRes['ok'] == true && File(outMerged).existsSync()) {
+                  final probeJpg = '${paths.first}.probe_uhdr.jpg';
+                  final probeThumb = '${paths.first}.probe_thumb.png';
+                  try {
+                    final probeDoc = EditDocument.defaults().copyWith(imagingInitialized: true);
+                    final probeOpts = ExportService.defaultCameraSettings.toOptionsJson(
+                      thumbnailPath: probeThumb,
+                      thumbnailMaxEdge: 380,
+                    );
+                    final expRes = await PhotonWorker.instance.exportPhoto(
+                      srcPath: outMerged,
+                      docJson: probeDoc.toJsonString(),
+                      exportOptionsJson: probeOpts,
+                      outPath: probeJpg,
+                    );
+                    final thumbOk = File(probeThumb).existsSync() && File(probeThumb).lengthSync() > 0;
+                    reportBuf.writeln(
+                      '  Rust Export(UltraHDR): ok=${expRes['ok']} ${expRes['width']}x${expRes['height']} '
+                      'bytes=${expRes['bytes']} thumb=$thumbOk '
+                      'fastDec=${expRes['fast_dec'] ?? false} gpuFastPath=${expRes['gpu_fast_path'] ?? false} '
+                      'timing=${expRes['total_ms'] ?? "-"}ms(dec=${expRes['decode_ms'] ?? "-"}/gpu=${expRes['gpu_spectral_ms'] ?? "-"}/sen=${expRes['sensor_finalize_ms'] ?? "-"}/enc=${expRes['encode_ms'] ?? "-"}) '
+                      'err=${expRes['error'] ?? "none"}',
+                    );
+                  } catch (e) {
+                    reportBuf.writeln('  Rust Export(UltraHDR): EXCEPTION $e');
+                  } finally {
+                    StorageService.deleteCameraCaptureCacheFile(probeJpg);
+                    StorageService.deleteCameraCaptureCacheFile(probeThumb);
+                  }
+                }
               } catch (e) {
                 reportBuf.writeln('  Rust Merge: EXCEPTION $e');
               } finally {

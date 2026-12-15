@@ -362,11 +362,11 @@ void main() {
     expect(find.byIcon(Icons.drag_handle), findsNWidgets(3));
     expect(find.text('滤镜层 4'), findsNothing);
 
-    // Switch to Projection tab -> single-row 裁切 + icon-only rotate buttons + 3 exposure modes
+    // Switch to Projection tab -> single-row 裁切 + icon-only rotate buttons + 2 exposure modes (Round-98 removed 中灰感知)
     await tester.tap(find.text('投影'));
     await tester.pumpAndSettle();
     expect(find.text('沿用还原'), findsOneWidget);
-    expect(find.text('中灰感知'), findsOneWidget);
+    expect(find.text('中灰感知'), findsNothing);
     expect(find.text('平均测光'), findsOneWidget);
     expect(find.text('左旋 90°'), findsNothing);
     expect(find.text('右旋 90°'), findsNothing);
@@ -688,8 +688,8 @@ void main() {
     tester.view.devicePixelRatio = 1.0;
     addTearDown(tester.view.resetPhysicalSize);
 
-    // 1. InputMeteringMode: new doc defaults to sceneAverage, legacy JSON without key defaults to manual
-    expect(EditDocument.defaults().input.autoExposureMode, InputMeteringMode.sceneAverage);
+    // 1. InputMeteringMode: Round-98 defaults to manual (original light intensity), legacy JSON without key defaults to manual
+    expect(EditDocument.defaults().input.autoExposureMode, InputMeteringMode.manual);
     final legacyDoc = EditDocument.fromJson(<String, dynamic>{
       'schema_version': 1,
       'input': <String, dynamic>{'exposure_ev': 0.5},
@@ -1324,11 +1324,11 @@ void main() {
     tester.view.devicePixelRatio = 1.0;
     addTearDown(tester.view.resetPhysicalSize);
 
-    // 1. New/default document uses FollowRestore; legacy JSON without auto_exposure_mode keeps VirtualGreyCard
+    // 1. Round-98: New/default document and legacy JSON without auto_exposure_mode default to SceneAverage
     final freshDoc = EditDocument.defaults();
-    expect(freshDoc.print.autoExposureMode, AutoExposureMode.followRestore);
+    expect(freshDoc.print.autoExposureMode, AutoExposureMode.sceneAverage);
     final legacyPrint = PrintParams.fromJson(const {'exposure_ev': 0.25});
-    expect(legacyPrint.autoExposureMode, AutoExposureMode.virtualGreyCard);
+    expect(legacyPrint.autoExposureMode, AutoExposureMode.sceneAverage);
 
     final expandedFirstDoc = freshDoc.copyWith(
       imagingInitialized: true,
@@ -1384,11 +1384,11 @@ void main() {
     expect(absRect.top, lessThan(strayTolRect.top));
     expect(strayTolRect.top, lessThan(strayPermRect.top));
 
-    // 4. Projection tab shows 3 segments with 沿用还原 selected by default
+    // 4. Round-98: Projection tab shows 2 segments (中灰感知 removed) with 平均测光 selected by default
     await tester.tap(find.text('投影'));
     await tester.pumpAndSettle();
     expect(find.text('沿用还原'), findsOneWidget);
-    expect(find.text('中灰感知'), findsOneWidget);
+    expect(find.text('中灰感知'), findsNothing);
     expect(find.text('平均测光'), findsOneWidget);
   });
 
@@ -1929,7 +1929,7 @@ void main() {
     expect(builtins.length, 5);
     for (final p in builtins) {
       expect(p.version, PresetStore.kBuiltinPresetVersion);
-      expect(p.version, 22);
+      expect(p.version, 23);
       expect(p.presetKind, FilmPresetKind.style);
       if (p.id == PresetStore.builtinNaturalId || p.id == PresetStore.builtinHighContrastFilmId) {
         for (final l in p.layers.where((e) => e.isChromogenic)) {
@@ -2248,7 +2248,7 @@ void main() {
       () async {
     // 1. Default 24MP binning resolution rule + persistence
     expect(DefaultBinningPreference.auto12Mp.resolveForImageSize(6000, 4000), PixelBinningMode.bin2x2);
-    expect(DefaultBinningPreference.auto12Mp.resolveForImageSize(5472, 3648), PixelBinningMode.bin2x2);
+    expect(DefaultBinningPreference.auto12Mp.resolveForImageSize(5472, 3648), PixelBinningMode.original);
     expect(DefaultBinningPreference.auto12Mp.resolveForImageSize(4000, 3000), PixelBinningMode.original);
     final tmpDir = await Directory.systemTemp.createTemp('photon_r13_prefs_');
     try {
@@ -6294,12 +6294,6 @@ void main() {
   testWidgets(
       'Round-36 Fix4: preview-matched exposureEv, >12MP auto binning, live shutter + red auto dot, centered 1:1 sub-preview & TactileRulerSlider EV bar',
       (WidgetTester tester) async {
-    // 1. Preview-matched Restore exposureEv formula
-    expect(CameraPage.computePreviewMatchedExposureEv(0.184), closeTo(0.0, 1e-4));
-    expect(CameraPage.computePreviewMatchedExposureEv(0.368), closeTo(1.0, 1e-4));
-    expect(CameraPage.computePreviewMatchedExposureEv(0.092), closeTo(-0.75, 1e-4));
-    expect(CameraPage.computePreviewMatchedExposureEv(null), 0.0);
-
     // 2. >=24MP auto 1/4 pixel binning matches LibraryStore import logic
     expect(
       DefaultBinningPreference.auto12Mp.resolveForImageSize(6000, 4000),
@@ -6307,7 +6301,7 @@ void main() {
     );
     expect(
       DefaultBinningPreference.auto12Mp.resolveForImageSize(4080, 3072),
-      PixelBinningMode.bin2x2,
+      PixelBinningMode.original,
     );
 
     tester.view.physicalSize = const Size(390, 844);
@@ -6375,13 +6369,6 @@ void main() {
     expect(CameraPage.shouldCloseCameraForLifecycle(AppLifecycleState.inactive), isFalse);
     expect(CameraPage.shouldCloseCameraForLifecycle(AppLifecycleState.paused), isTrue);
     expect(CameraPage.shouldCloseCameraForLifecycle(AppLifecycleState.hidden), isTrue);
-
-    // 2. Conservative [-1.5, +1.5] clamp at 0 EV prevents extreme highlight/shadow RAW over-push,
-    //    while allowing gentle expansion up to [-2.0, +2.0] when user intentionally dials camera EV.
-    expect(CameraPage.computePreviewMatchedExposureEv(0.95), closeTo(1.5, 1e-4));
-    expect(CameraPage.computePreviewMatchedExposureEv(0.01), closeTo(-0.75, 1e-4));
-    expect(CameraPage.computePreviewMatchedExposureEv(0.95, userCameraEv: 1.0), closeTo(2.0, 1e-4));
-    expect(CameraPage.computePreviewMatchedExposureEv(0.01, userCameraEv: -1.0), closeTo(-2.0, 1e-4));
   });
 
   test('Round-36 Fix6: export filename keeps original stem & appends " (1)" on duplicate, and PMCamera path detection', () {
@@ -6590,8 +6577,8 @@ void main() {
         PixelBinningMode.bin2x2,
       );
       expect(
-        DefaultBinningPreference.auto12Mp.resolveForImageSize(5472, 3648), // 20MP > 12.5MP
-        PixelBinningMode.bin2x2,
+        DefaultBinningPreference.auto12Mp.resolveForImageSize(5472, 3648), // 20MP < 21MP
+        PixelBinningMode.original,
       );
       expect(
         DefaultBinningPreference.auto12Mp.resolveForImageSize(3600, 3000), // 10.8MP < 24MP
@@ -6711,20 +6698,6 @@ void main() {
   testWidgets(
     'Round-36 Fix9: sub-preview arithmetic luminance EV parity & equal-height rounded-square shutter and gallery buttons',
     (WidgetTester tester) async {
-      // 1. Sub-preview EV preserves exact 1:1 energy parity with arithmetic mean luminance
-      expect(
-        CameraPage.computePreviewMatchedExposureEv(0.184, isSubpreview: true),
-        closeTo(0.0, 1e-4),
-      );
-      expect(
-        CameraPage.computePreviewMatchedExposureEv(0.046, isSubpreview: true),
-        closeTo(-2.0, 0.02),
-      );
-      expect(
-        CameraPage.computePreviewMatchedExposureEv(0.368, isSubpreview: true),
-        closeTo(1.0, 0.02),
-      );
-
       // 2. Bottom-right shutter & gallery buttons are equal-height rounded squares
       tester.view.physicalSize = const Size(1080, 2340);
       tester.view.devicePixelRatio = 2.5;
@@ -7510,7 +7483,7 @@ void main() {
     expect(ExportService.defaultCameraSettings.quality, 97);
 
     expect(DefaultBinningPreference.auto12Mp.resolveForImageSize(6000, 4000), PixelBinningMode.bin2x2);
-    expect(DefaultBinningPreference.auto12Mp.resolveForImageSize(4080, 3072), PixelBinningMode.bin2x2);
+    expect(DefaultBinningPreference.auto12Mp.resolveForImageSize(4080, 3072), PixelBinningMode.original);
     expect(DefaultBinningPreference.auto12Mp.resolveForImageSize(4000, 3000), PixelBinningMode.original);
 
     final defSettings = AppSettings.defaults();
@@ -8291,7 +8264,7 @@ void main() {
   });
 
   test('Round-71: builtin Tomato Soup style 1 fade is 0.0 and version bumped to 16', () {
-    expect(PresetStore.kBuiltinPresetVersion, 22);
+    expect(PresetStore.kBuiltinPresetVersion, 23);
     final builtins = PresetStore.instance.builtinPresets();
     final tomato = builtins.firstWhere(
       (p) => p.id == PresetStore.builtinTomatoSoupId,
@@ -8300,14 +8273,6 @@ void main() {
     expect(cfg, isNotNull);
     expect(cfg!.styleCards.isNotEmpty, isTrue);
     expect(cfg.styleCards[0].fade, closeTo(0.0, 1e-9));
-  });
-
-  test('Round-71: computePreviewMatchedExposureEv limits dark downward pull at 0 EV', () {
-    final ev = CameraPage.computePreviewMatchedExposureEv(
-      0.04,
-      userCameraEv: 0.0,
-    );
-    expect(ev, greaterThanOrEqualTo(-0.75));
   });
 
   test('Round-72: auto-generates missing covers and regenerates on reference/preset version change', () async {
@@ -8859,8 +8824,8 @@ void main() {
       expect(rawImages.any((r) => identical(r.image, roiImg)), isTrue);
     },
   );
-  test('Upgraded built-in Film, Tomato Soup, Glass Room, and Indika presets parse at v22', () {
-    expect(PresetStore.kBuiltinPresetVersion, 22);
+  test('Upgraded built-in Film, Tomato Soup, Glass Room, and Indika presets parse at v23', () {
+    expect(PresetStore.kBuiltinPresetVersion, 23);
     final builtins = PresetStore.instance.builtinPresets();
     final film = builtins.firstWhere((p) => p.id == PresetStore.builtinHighContrastFilmId);
     final tomato = builtins.firstWhere((p) => p.id == PresetStore.builtinTomatoSoupId);
@@ -8868,7 +8833,7 @@ void main() {
     final indika = builtins.firstWhere((p) => p.id == PresetStore.builtinIndikaId);
 
     for (final p in [film, tomato, glass, indika]) {
-      expect(p.version, 22);
+      expect(p.version, 23);
       expect(p.presetKind, FilmPresetKind.style);
       expect(p.spectralInitConfig, isNotNull);
     }
@@ -8889,6 +8854,36 @@ void main() {
     expect(film.inputLumaCurve?.points.length, 4);
     expect(film.layers.any((l) => l.id == 'spec_scatter_kp_red'), isTrue);
     expect(tomato.dynamicRangeStops, closeTo(9.3362465, 1e-3));
+    expect(glass.spectralInitConfig!.styleCards.length, 2);
+  });
+
+  test('CameraPage shutter groove glows red while capturing regardless of flash state', () {
+    const red = Color(0xFFFF2A3B);
+    const green = Color(0xFF00E676);
+    expect(
+      CameraPage.resolveShutterGrooveGlowColor(capturing: true, flashState: CameraFlashState.off),
+      red,
+    );
+    expect(
+      CameraPage.resolveShutterGrooveGlowColor(capturing: true, flashState: CameraFlashState.ready),
+      red,
+    );
+    expect(
+      CameraPage.resolveShutterGrooveGlowColor(capturing: true, flashState: CameraFlashState.preparing),
+      red,
+    );
+    expect(
+      CameraPage.resolveShutterGrooveGlowColor(capturing: false, flashState: CameraFlashState.off),
+      isNull,
+    );
+    expect(
+      CameraPage.resolveShutterGrooveGlowColor(capturing: false, flashState: CameraFlashState.ready),
+      green,
+    );
+    expect(
+      CameraPage.resolveShutterGrooveGlowColor(capturing: false, flashState: CameraFlashState.preparing),
+      red,
+    );
   });
 
   testWidgets(
@@ -9216,4 +9211,101 @@ void main() {
       expect(subReentered.center.dx, lessThan(shutterReentered.center.dx));
     },
   );
+
+  test('Round-96: 21MP auto pixel-binning threshold, wire compatibility & LibraryStore crash-safe recovery', () async {
+    // 1. 21MP threshold prevents 12.53MP/12.58MP Xiaomi/vivo RAWs from unintended 2x2 binning
+    expect(kAutoBinningMaxPixels, 21000000);
+    expect(DefaultBinningPreference.auto12Mp.resolveForImageSize(4096, 3072), PixelBinningMode.original); // 12.58MP
+    expect(DefaultBinningPreference.auto12Mp.resolveForImageSize(4080, 3072), PixelBinningMode.original); // 12.53MP
+    expect(DefaultBinningPreference.auto12Mp.resolveForImageSize(5472, 3648), PixelBinningMode.original); // 19.96MP
+    expect(DefaultBinningPreference.auto12Mp.resolveForImageSize(6000, 4000), PixelBinningMode.bin2x2);   // 24.0MP
+    expect(DefaultBinningPreference.fromWire('auto_12mp'), DefaultBinningPreference.auto12Mp);
+    expect(DefaultBinningPreference.fromWire('auto_21mp'), DefaultBinningPreference.auto12Mp);
+
+    // 2. LibraryStore crash-safe atomic save, .tmp/.bak recovery, and serialized upsert/update
+    final tmpDir = Directory.systemTemp.createTempSync('photon_r96_libstore_test_');
+    final store = LibraryStore.instance;
+    store.setTestStorageDir(tmpDir);
+    addTearDown(() {
+      store.setTestStorageDir(null);
+      if (tmpDir.existsSync()) {
+        tmpDir.deleteSync(recursive: true);
+      }
+    });
+
+    PhotoLibraryItem makeItem(String id, {double exposure = 0.0}) => PhotoLibraryItem(
+          id: id,
+          sourcePath: '/tmp/$id.dng',
+          displayName: '$id.dng',
+          importedAtMs: 1765800000000,
+          document: EditDocument.defaults().copyWith(
+            input: EditDocument.defaults().input.copyWith(exposureEv: exposure),
+          ),
+        );
+
+    await store.saveAll([makeItem('p1', exposure: 0.5)]);
+    await store.saveAll([makeItem('p1', exposure: 0.5), makeItem('p2', exposure: -0.3)]);
+    final mainFile = File('${tmpDir.path}/library.json');
+    final bakFile = File('${tmpDir.path}/library.json.bak');
+    final tmpFile = File('${tmpDir.path}/library.json.tmp');
+    expect(mainFile.existsSync(), isTrue);
+    expect(bakFile.existsSync(), isTrue);
+
+    // Case A: library.json corrupted -> recover automatically from .bak
+    await mainFile.writeAsString('{corrupted truncated json', flush: true);
+    final recoveredFromBak = await store.loadAll();
+    expect(recoveredFromBak.map((e) => e.id).toList(), ['p1']);
+    expect(recoveredFromBak.first.document.input.exposureEv, closeTo(0.5, 1e-6));
+
+    // Case B: library.json missing, .tmp intact -> recover from .tmp
+    await tmpFile.writeAsString(
+      jsonEncode([makeItem('p_tmp', exposure: 1.25).toJson()]),
+      flush: true,
+    );
+    await mainFile.delete();
+    if (bakFile.existsSync()) await bakFile.delete();
+    final recoveredFromTmp = await store.loadAll();
+    expect(recoveredFromTmp.map((e) => e.id).toList(), ['p_tmp']);
+    expect(recoveredFromTmp.first.document.input.exposureEv, closeTo(1.25, 1e-6));
+
+    // Case C: Concurrent upsertItem + updateItem preserve all edits without clobbering
+    await store.saveAll([makeItem('base', exposure: 0.0)]);
+    await Future.wait([
+      store.upsertItem(makeItem('cam1', exposure: 0.2)),
+      store.upsertItem(makeItem('cam2', exposure: 0.4)),
+      store.updateItem('base', (cur) => cur.copyWith(lastEditedAtMs: 1765800099999)),
+    ]);
+    final finalItems = await store.loadAll();
+    final byId = {for (final it in finalItems) it.id: it};
+    expect(byId.keys.toSet(), {'base', 'cam1', 'cam2'});
+    expect(byId['base']!.lastEditedAtMs, 1765800099999);
+    expect(byId['cam1']!.document.input.exposureEv, closeTo(0.2, 1e-6));
+    expect(byId['cam2']!.document.input.exposureEv, closeTo(0.4, 1e-6));
+  });
+
+  test('Round-98: exposure defaults, fallback deserialization & zoom decode edge', () {
+    final doc = EditDocument.defaults();
+    // 1. Restore defaults to Manual (original light intensity) with 0.0 EV
+    expect(doc.input.autoExposureMode, InputMeteringMode.manual);
+    expect(doc.input.exposureEv, closeTo(0.0, 1e-9));
+    expect(InputMeteringMode.fromWire('unknown_value'), InputMeteringMode.manual);
+    expect(InputMeteringMode.fromWire(null), InputMeteringMode.manual);
+
+    // 2. Print defaults to SceneAverage; VirtualGreyCard removed; unknown falls back to default
+    expect(doc.print.autoExposureMode, AutoExposureMode.sceneAverage);
+    expect(doc.print.exposureEv, closeTo(0.0, 1e-9));
+    expect(AutoExposureMode.values, const [
+      AutoExposureMode.followRestore,
+      AutoExposureMode.sceneAverage,
+    ]);
+    expect(AutoExposureMode.fromWire('virtual_grey_card'), AutoExposureMode.sceneAverage);
+    expect(AutoExposureMode.fromWire('unknown_mode'), AutoExposureMode.sceneAverage);
+    expect(AutoExposureMode.fromWire(null), AutoExposureMode.sceneAverage);
+
+    // 3. Static-zoom Android decode edges are lifted above base full-decode edges
+    expect(PreviewQuality.performance.androidZoomDecodeEdge, 3000);
+    expect(PreviewQuality.balanced.androidZoomDecodeEdge, 4096);
+    expect(PreviewQuality.high.androidZoomDecodeEdge, 6000);
+    expect(PreviewQuality.ultra.androidZoomDecodeEdge, 0);
+  });
 }

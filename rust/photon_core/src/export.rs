@@ -1,11 +1,13 @@
 use std::fs::File;
 use std::io::{BufWriter, Read, Seek, SeekFrom};
 use std::path::Path;
+use std::sync::OnceLock;
 
 use flate2::write::ZlibEncoder;
 use flate2::Compression;
 use image::codecs::tiff::TiffEncoder;
 use image::{ExtendedColorType, ImageEncoder};
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use crate::distortion::extract_cr3_cmt_tiff;
@@ -24,6 +26,10 @@ pub enum ExportFormat {
     UltraHdrJpeg,
 }
 
+fn default_thumb_edge() -> u32 {
+    380
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ExportOptions {
@@ -32,6 +38,10 @@ pub struct ExportOptions {
     pub keep_metadata: bool,
     pub keep_gps: bool,
     pub color_space: Option<OutputColorSpace>,
+    #[serde(default)]
+    pub thumbnail_path: Option<String>,
+    #[serde(default = "default_thumb_edge")]
+    pub thumbnail_max_edge: u32,
 }
 
 impl Default for ExportOptions {
@@ -42,8 +52,33 @@ impl Default for ExportOptions {
             keep_metadata: true,
             keep_gps: false,
             color_space: None,
+            thumbnail_path: None,
+            thumbnail_max_edge: default_thumb_edge(),
         }
     }
+}
+
+/// Compact downsampled HDR & SDR luminance grid (`<= 1024px` long edge, ~6 MB) accumulated
+/// directly during Ideal Sensor finalization, avoiding 800 MB full-res HDR + 200 MB log-gain buffers.
+#[derive(Debug, Clone)]
+pub struct GainMapGrid {
+    pub width: u32,
+    pub height: u32,
+    pub hdr_luma: Vec<f32>,
+    pub sdr_luma: Vec<f32>,
+}
+
+#[inline]
+pub fn compute_gain_map_dims(width: u32, height: u32) -> (u32, u32) {
+    let mut gw = (width / 4).max(1);
+    let mut gh = (height / 4).max(1);
+    let long = gw.max(gh);
+    if long > 1024 {
+        let s = 1024.0 / long as f32;
+        gw = (gw as f32 * s).round().max(1.0) as u32;
+        gh = (gh as f32 * s).round().max(1.0) as u32;
+    }
+    (gw, gh)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -53,6 +88,20 @@ pub struct ExportResult {
     pub width: u32,
     pub height: u32,
     pub bytes: usize,
+    #[serde(default)]
+    pub decode_ms: u64,
+    #[serde(default)]
+    pub gpu_spectral_ms: u64,
+    #[serde(default)]
+    pub sensor_finalize_ms: u64,
+    #[serde(default)]
+    pub encode_ms: u64,
+    #[serde(default)]
+    pub total_ms: u64,
+    #[serde(default)]
+    pub fast_dec: bool,
+    #[serde(default)]
+    pub gpu_fast_path: bool,
 }
 
 /// Exports rendered pixels to disk in 8/16-bit TIFF, PNG, JPEG, or Ultra HDR JPEG with
@@ -68,6 +117,34 @@ pub fn export_rendered_image(
     hdr_linear_rec2020: Option<&[[f32; 4]]>,
     opts: &ExportOptions,
 ) -> Result<ExportResult, CoreError> {
+    export_rendered_image_ext(
+        source_path,
+        out_path,
+        width,
+        height,
+        rgba8,
+        rgba16,
+        hdr_linear_rec2020,
+        None,
+        opts,
+    )
+}
+
+/// Extended export entry point supporting compact `GainMapGrid` for Ultra HDR JPEG and
+/// optional in-memory PNG thumbnail emission (`opts.thumbnail_path`).
+#[allow(clippy::too_many_arguments)]
+pub fn export_rendered_image_ext(
+    source_path: Option<&Path>,
+    out_path: &Path,
+    width: u32,
+    height: u32,
+    rgba8: &[u8],
+    rgba16: Option<&[u16]>,
+    hdr_linear_rec2020: Option<&[[f32; 4]]>,
+    gain_map_grid: Option<&GainMapGrid>,
+    opts: &ExportOptions,
+) -> Result<ExportResult, CoreError> {
+    let t_encode = std::time::Instant::now();
     if let Some(parent) = out_path.parent() {
         if !parent.as_os_str().is_empty() {
             std::fs::create_dir_all(parent).map_err(|e| CoreError::Io(e.to_string()))?;
@@ -103,31 +180,145 @@ pub fn export_rendered_image(
         }
         ExportFormat::UltraHdrJpeg => {
             let quality = opts.quality.clamp(10, 100);
-            let hdr_slice = hdr_linear_rec2020.ok_or_else(|| {
-                CoreError::Io("HDR linear buffer required for Ultra HDR JPEG export".to_string())
-            })?;
-            let uhdr = encode_ultra_hdr_jpeg_with_cs(
-                width,
-                height,
-                rgba8,
-                hdr_slice,
-                quality,
-                exif_tiff.as_deref(),
-                eff_cs,
-                Some(&icc_profile),
-            )?;
+            let uhdr = if let Some(grid) = gain_map_grid {
+                encode_ultra_hdr_jpeg_from_gain_grid(
+                    width,
+                    height,
+                    rgba8,
+                    grid,
+                    quality,
+                    exif_tiff.as_deref(),
+                    Some(&icc_profile),
+                )?
+            } else {
+                let hdr_slice = hdr_linear_rec2020.ok_or_else(|| {
+                    CoreError::Io("HDR linear buffer or GainMapGrid required for Ultra HDR JPEG export".to_string())
+                })?;
+                encode_ultra_hdr_jpeg_with_cs(
+                    width,
+                    height,
+                    rgba8,
+                    hdr_slice,
+                    quality,
+                    exif_tiff.as_deref(),
+                    eff_cs,
+                    Some(&icc_profile),
+                )?
+            };
             std::fs::write(out_path, &uhdr).map_err(|e| CoreError::Io(e.to_string()))?;
             uhdr.len()
         }
     };
 
+    if let Some(ref thumb_path_str) = opts.thumbnail_path {
+        if !thumb_path_str.is_empty() {
+            let _ = write_fast_thumbnail_png(
+                Path::new(thumb_path_str),
+                width,
+                height,
+                rgba8,
+                opts.thumbnail_max_edge.clamp(64, 1024),
+            );
+        }
+    }
+
+    let encode_ms = t_encode.elapsed().as_millis() as u64;
     Ok(ExportResult {
         ok: true,
         output_path: out_path.display().to_string(),
         width,
         height,
         bytes: bytes_written,
+        decode_ms: 0,
+        gpu_spectral_ms: 0,
+        sensor_finalize_ms: 0,
+        encode_ms,
+        total_ms: encode_ms,
+        fast_dec: false,
+        gpu_fast_path: false,
     })
+}
+
+fn write_fast_thumbnail_png(
+    out_path: &Path,
+    width: u32,
+    height: u32,
+    rgba8: &[u8],
+    max_edge: u32,
+) -> Result<(), CoreError> {
+    let wu = width as usize;
+    let hu = height as usize;
+    if wu == 0 || hu == 0 || rgba8.len() < wu * hu * 4 {
+        return Err(CoreError::Io("invalid thumbnail input buffer".to_string()));
+    }
+    if let Some(parent) = out_path.parent() {
+        if !parent.as_os_str().is_empty() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+    }
+    let long = width.max(height);
+    let (tw, th) = if long > max_edge {
+        let s = max_edge as f32 / long as f32;
+        (
+            ((width as f32 * s).round() as u32).max(1),
+            ((height as f32 * s).round() as u32).max(1),
+        )
+    } else {
+        (width, height)
+    };
+    let twu = tw as usize;
+    let thu = th as usize;
+    let mut rgb = vec![0u8; twu * thu * 3];
+
+    rgb.par_chunks_mut(twu * 3)
+        .enumerate()
+        .for_each(|(ty, out_row)| {
+            let sy0 = (ty * hu) / thu;
+            let sy1 = (((ty + 1) * hu) / thu).max(sy0 + 1).min(hu);
+            let step_y = ((sy1 - sy0) / 4).max(1);
+            for tx in 0..twu {
+                let sx0 = (tx * wu) / twu;
+                let sx1 = (((tx + 1) * wu) / twu).max(sx0 + 1).min(wu);
+                let step_x = ((sx1 - sx0) / 4).max(1);
+                let mut sr = 0_u32;
+                let mut sg = 0_u32;
+                let mut sb = 0_u32;
+                let mut cnt = 0_u32;
+                let mut sy = sy0;
+                while sy < sy1 {
+                    let row_off = sy * wu;
+                    let mut sx = sx0;
+                    while sx < sx1 {
+                        let p = (row_off + sx) * 4;
+                        sr += rgba8[p] as u32;
+                        sg += rgba8[p + 1] as u32;
+                        sb += rgba8[p + 2] as u32;
+                        cnt += 1;
+                        sx += step_x;
+                    }
+                    sy += step_y;
+                }
+                let inv = cnt.max(1);
+                out_row[tx * 3] = (sr / inv) as u8;
+                out_row[tx * 3 + 1] = (sg / inv) as u8;
+                out_row[tx * 3 + 2] = (sb / inv) as u8;
+            }
+        });
+
+    let tmp_path = out_path.with_extension("png.tmp");
+    {
+        let file = File::create(&tmp_path).map_err(|e| CoreError::Io(e.to_string()))?;
+        let mut encoder = png::Encoder::new(BufWriter::new(file), tw, th);
+        encoder.set_color(png::ColorType::Rgb);
+        encoder.set_depth(png::BitDepth::Eight);
+        encoder.set_compression(png::Compression::Fast);
+        let mut writer = encoder.write_header().map_err(|e| CoreError::Io(e.to_string()))?;
+        writer
+            .write_image_data(&rgb)
+            .map_err(|e| CoreError::Io(e.to_string()))?;
+    }
+    std::fs::rename(&tmp_path, out_path).map_err(|e| CoreError::Io(e.to_string()))?;
+    Ok(())
 }
 
 fn rgba8_to_rgb8(rgba8: &[u8]) -> Vec<u8> {
@@ -331,14 +522,20 @@ fn inject_jpeg_segments(jpeg: &[u8], segments: &[Vec<u8>]) -> Result<Vec<u8>, Co
     Ok(out)
 }
 
-#[inline]
-fn srgb_to_linear_u8(v: u8) -> f32 {
-    let x = v as f32 / 255.0;
-    if x <= 0.04045 {
-        x / 12.92
-    } else {
-        ((x + 0.055) / 1.055).powf(2.4)
-    }
+fn srgb_u8_linear_lut() -> &'static [f32; 256] {
+    static LUT: OnceLock<[f32; 256]> = OnceLock::new();
+    LUT.get_or_init(|| {
+        let mut t = [0.0_f32; 256];
+        for (i, slot) in t.iter_mut().enumerate() {
+            let x = i as f32 / 255.0;
+            *slot = if x <= 0.04045 {
+                x / 12.92
+            } else {
+                ((x + 0.055) / 1.055).powf(2.4)
+            };
+        }
+        t
+    })
 }
 
 /// Pure-Rust Ultra HDR JPEG encoder compliant with Google Ultra HDR v1 (XMP hdrgm + Container),
@@ -360,6 +557,60 @@ pub fn encode_ultra_hdr_jpeg(
         exif_tiff,
         OutputColorSpace::SRgb,
         None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn encode_ultra_hdr_jpeg_from_gain_grid(
+    width: u32,
+    height: u32,
+    rgba8: &[u8],
+    grid: &GainMapGrid,
+    quality: u8,
+    exif_tiff: Option<&[u8]>,
+    icc_profile: Option<&[u8]>,
+) -> Result<Vec<u8>, CoreError> {
+    let wu = width as usize;
+    let hu = height as usize;
+    let px_count = wu * hu;
+    let g_count = (grid.width as usize) * (grid.height as usize);
+    if rgba8.len() < px_count * 4
+        || grid.hdr_luma.len() < g_count
+        || grid.sdr_luma.len() < g_count
+    {
+        return Err(CoreError::Io("Ultra HDR GainMapGrid buffer size mismatch".to_string()));
+    }
+
+    const OFFSET: f32 = 0.015625; // 1/64
+    let mut down_gains = Vec::with_capacity(g_count);
+    let mut min_g = 0.0_f32;
+    let mut max_g = 0.5_f32;
+
+    for i in 0..g_count {
+        let y_hdr = grid.hdr_luma[i].max(0.0);
+        let y_sdr = grid.sdr_luma[i].max(0.0);
+        let g = ((y_hdr + OFFSET) / (y_sdr + OFFSET)).log2().clamp(-6.0, 8.0);
+        if g < min_g {
+            min_g = g;
+        }
+        if g > max_g {
+            max_g = g;
+        }
+        down_gains.push(g);
+    }
+
+    assemble_ultra_hdr_jpeg_from_down_gains(
+        width,
+        height,
+        rgba8,
+        grid.width,
+        grid.height,
+        &down_gains,
+        min_g,
+        max_g,
+        quality,
+        exif_tiff,
+        icc_profile,
     )
 }
 
@@ -386,64 +637,89 @@ pub fn encode_ultra_hdr_jpeg_with_cs(
         OutputColorSpace::DisplayP3 => (0.22897_f32, 0.69174, 0.07929),
         OutputColorSpace::Rec2020 => (0.26270_f32, 0.67800, 0.05930),
     };
+    let srgb_lut = srgb_u8_linear_lut();
 
-    const OFFSET: f32 = 0.015625; // 1/64
-    let mut log_gains = vec![0.0_f32; px_count];
-    for i in 0..px_count {
-        let base = i * 4;
-        let sr = srgb_to_linear_u8(rgba8[base]);
-        let sg = srgb_to_linear_u8(rgba8[base + 1]);
-        let sb = srgb_to_linear_u8(rgba8[base + 2]);
-        let y_sdr = (ly_r * sr + ly_g * sg + ly_b * sb).max(0.0);
-
-        let h = hdr_linear_rec2020[i];
-        let y_hdr = (0.26270021 * h[0] + 0.67799807 * h[1] + 0.05930172 * h[2]).max(0.0);
-
-        log_gains[i] = ((y_hdr + OFFSET) / (y_sdr + OFFSET)).log2().clamp(-6.0, 8.0);
-    }
-
-    // Downsample GainMap to 1/4 linear scale and cap max edge at 1024px per Ultra HDR spec
-    // so GainMap stays smooth and strictly compact (< 0.1 MB).
-    let mut gw = (width / 4).max(1);
-    let mut gh = (height / 4).max(1);
-    let long = gw.max(gh);
-    if long > 1024 {
-        let s = 1024.0 / long as f32;
-        gw = (gw as f32 * s).round().max(1.0) as u32;
-        gh = (gh as f32 * s).round().max(1.0) as u32;
-    }
-
+    let (gw, gh) = compute_gain_map_dims(width, height);
     let gwu = gw as usize;
     let ghu = gh as usize;
-    let mut down_gains = Vec::with_capacity(gwu * ghu);
+    const OFFSET: f32 = 0.015625; // 1/64
+
+    // Compute downsampled GainMap directly per target cell in parallel (zero 200MB `log_gains` vec,
+    // zero per-pixel `powf`, 64x fewer `log2` calls).
+    let down_gains: Vec<f32> = (0..ghu)
+        .into_par_iter()
+        .flat_map_iter(|gy| {
+            let y0 = (gy * hu) / ghu;
+            let y1 = (((gy + 1) * hu) / ghu).max(y0 + 1).min(hu);
+            (0..gwu).map(move |gx| {
+                let x0 = (gx * wu) / gwu;
+                let x1 = (((gx + 1) * wu) / gwu).max(x0 + 1).min(wu);
+                let mut sum_hdr = 0.0_f32;
+                let mut sum_sdr = 0.0_f32;
+                let mut cnt = 0_usize;
+                for sy in y0..y1 {
+                    let row_off = sy * wu;
+                    for sx in x0..x1 {
+                        let idx = row_off + sx;
+                        let base = idx * 4;
+                        let sr = srgb_lut[rgba8[base] as usize];
+                        let sg = srgb_lut[rgba8[base + 1] as usize];
+                        let sb = srgb_lut[rgba8[base + 2] as usize];
+                        sum_sdr += (ly_r * sr + ly_g * sg + ly_b * sb).max(0.0);
+
+                        let h = hdr_linear_rec2020[idx];
+                        sum_hdr += (0.26270021 * h[0] + 0.67799807 * h[1] + 0.05930172 * h[2]).max(0.0);
+                        cnt += 1;
+                    }
+                }
+                let inv_c = 1.0 / (cnt.max(1) as f32);
+                let y_hdr = sum_hdr * inv_c;
+                let y_sdr = sum_sdr * inv_c;
+                ((y_hdr + OFFSET) / (y_sdr + OFFSET)).log2().clamp(-6.0, 8.0)
+            })
+        })
+        .collect();
+
     let mut min_g = 0.0_f32;
     let mut max_g = 0.5_f32;
-
-    for gy in 0..ghu {
-        let y0 = (gy * hu) / ghu;
-        let y1 = (((gy + 1) * hu) / ghu).max(y0 + 1).min(hu);
-        for gx in 0..gwu {
-            let x0 = (gx * wu) / gwu;
-            let x1 = (((gx + 1) * wu) / gwu).max(x0 + 1).min(wu);
-            let mut sum = 0.0_f32;
-            let mut cnt = 0_usize;
-            for sy in y0..y1 {
-                let row_off = sy * wu;
-                for sx in x0..x1 {
-                    sum += log_gains[row_off + sx];
-                    cnt += 1;
-                }
-            }
-            let g = sum / (cnt.max(1) as f32);
-            if g < min_g {
-                min_g = g;
-            }
-            if g > max_g {
-                max_g = g;
-            }
-            down_gains.push(g);
+    for &g in &down_gains {
+        if g < min_g {
+            min_g = g;
+        }
+        if g > max_g {
+            max_g = g;
         }
     }
+
+    assemble_ultra_hdr_jpeg_from_down_gains(
+        width,
+        height,
+        rgba8,
+        gw,
+        gh,
+        &down_gains,
+        min_g,
+        max_g,
+        quality,
+        exif_tiff,
+        icc_profile,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn assemble_ultra_hdr_jpeg_from_down_gains(
+    width: u32,
+    height: u32,
+    rgba8: &[u8],
+    gw: u32,
+    gh: u32,
+    down_gains: &[f32],
+    min_g: f32,
+    max_g: f32,
+    quality: u8,
+    exif_tiff: Option<&[u8]>,
+    icc_profile: Option<&[u8]>,
+) -> Result<Vec<u8>, CoreError> {
 
     let span = (max_g - min_g).max(0.25);
     let gain_gray: Vec<u8> = down_gains
@@ -963,4 +1239,84 @@ pub fn save_rgba8_png(path: &Path, width: u32, height: u32, rgba: &[u8]) -> Resu
     let img: image::RgbaImage = image::ImageBuffer::from_raw(width, height, rgba.to_vec())
         .ok_or_else(|| CoreError::Io("invalid RGBA8 buffer size for PNG".to_string()))?;
     img.save(path).map_err(|e| CoreError::Io(e.to_string()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn round82_ultra_hdr_gain_map_grid_and_fused_thumbnail_export() {
+        let dir = std::env::temp_dir().join(format!(
+            "photon_export_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let w = 256_u32;
+        let h = 192_u32;
+        let mut rgba8 = Vec::with_capacity((w * h * 4) as usize);
+        for y in 0..h {
+            for x in 0..w {
+                rgba8.extend_from_slice(&[((x % 255) as u8), ((y % 255) as u8), 160, 255]);
+            }
+        }
+        let (gw, gh) = compute_gain_map_dims(w, h);
+        assert_eq!((gw, gh), (64, 48));
+        let mut grid = GainMapGrid {
+            width: gw,
+            height: gh,
+            hdr_luma: vec![0.4_f32; (gw * gh) as usize],
+            sdr_luma: vec![0.25_f32; (gw * gh) as usize],
+        };
+        // Highlight region inside GainMapGrid
+        for gy in 12..36 {
+            for gx in 16..48 {
+                grid.hdr_luma[(gy * gw + gx) as usize] = 3.2;
+            }
+        }
+
+        let out_jpg = dir.join("out_uhdr.jpg");
+        let thumb_png = dir.join("thumb.png");
+        let opts = ExportOptions {
+            format: ExportFormat::UltraHdrJpeg,
+            quality: 92,
+            keep_metadata: false,
+            keep_gps: false,
+            color_space: Some(OutputColorSpace::SRgb),
+            thumbnail_path: Some(thumb_png.display().to_string()),
+            thumbnail_max_edge: 96,
+        };
+
+        let res = export_rendered_image_ext(
+            None,
+            &out_jpg,
+            w,
+            h,
+            &rgba8,
+            None,
+            None,
+            Some(&grid),
+            &opts,
+        )
+        .expect("Ultra HDR export with GainMapGrid failed");
+        assert!(res.ok && res.bytes > 1024);
+
+        let jpg_bytes = std::fs::read(&out_jpg).unwrap();
+        assert!(
+            jpg_bytes.windows(b"hdrgm".len()).any(|win| win == b"hdrgm"),
+            "Ultra HDR JPEG missing hdrgm XMP"
+        );
+        let decoded_base = image::load_from_memory(&jpg_bytes).expect("base JPEG valid");
+        assert_eq!((decoded_base.width(), decoded_base.height()), (w, h));
+
+        let thumb_img = image::open(&thumb_png).expect("fused thumbnail PNG created");
+        assert_eq!(thumb_img.width().max(thumb_img.height()), 96);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

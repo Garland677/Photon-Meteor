@@ -80,12 +80,26 @@ impl Curve1D {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum InputMeteringMode {
-    #[default]
     SceneAverage,
+    #[default]
     Manual,
+}
+
+impl<'de> serde::Deserialize<'de> for InputMeteringMode {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let opt = Option::<String>::deserialize(deserializer)?;
+        Ok(match opt.as_deref() {
+            Some("scene_average") => Self::SceneAverage,
+            Some("manual") => Self::Manual,
+            _ => Self::default(),
+        })
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -112,14 +126,10 @@ impl PixelBinningMode {
     }
 }
 
-fn default_deserialized_input_metering_mode() -> InputMeteringMode {
-    InputMeteringMode::Manual
-}
-
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct InputParams {
-    #[serde(default = "default_deserialized_input_metering_mode")]
+    #[serde(default)]
     pub auto_exposure_mode: InputMeteringMode,
     #[serde(default)]
     pub pixel_binning: PixelBinningMode,
@@ -136,7 +146,7 @@ pub struct InputParams {
 impl Default for InputParams {
     fn default() -> Self {
         Self {
-            auto_exposure_mode: InputMeteringMode::SceneAverage,
+            auto_exposure_mode: InputMeteringMode::Manual,
             pixel_binning: PixelBinningMode::Original,
             exposure_ev: 0.0,
             temperature: 0.0,
@@ -592,17 +602,26 @@ pub struct LayerItem {
     pub kind: LayerKind,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum AutoExposureMode {
-    #[default]
     FollowRestore,
-    VirtualGreyCard,
+    #[default]
     SceneAverage,
 }
 
-fn default_deserialized_print_auto_exposure_mode() -> AutoExposureMode {
-    AutoExposureMode::VirtualGreyCard
+impl<'de> serde::Deserialize<'de> for AutoExposureMode {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let opt = Option::<String>::deserialize(deserializer)?;
+        Ok(match opt.as_deref() {
+            Some("follow_restore") => Self::FollowRestore,
+            Some("scene_average") => Self::SceneAverage,
+            _ => Self::default(),
+        })
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -617,7 +636,7 @@ pub enum OutputColorSpace {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct PrintParams {
-    #[serde(default = "default_deserialized_print_auto_exposure_mode")]
+    #[serde(default)]
     pub auto_exposure_mode: AutoExposureMode,
     pub exposure_ev: f32,
     pub dynamic_range_stops: f32,
@@ -677,7 +696,7 @@ impl PrintParams {
 impl Default for PrintParams {
     fn default() -> Self {
         Self {
-            auto_exposure_mode: AutoExposureMode::FollowRestore,
+            auto_exposure_mode: AutoExposureMode::SceneAverage,
             exposure_ev: 0.0,
             dynamic_range_stops: 11.0,
             resolution_scale: 1.0,
@@ -890,25 +909,38 @@ mod tests {
     use super::*;
 
     #[test]
-    fn round5_legacy_json_defaults_to_manual_input_metering_and_new_doc_to_scene_average() {
+    fn round98_input_metering_defaults_to_manual_and_unknown_falls_back_to_default() {
         let new_doc = EditDocument::default();
-        assert_eq!(new_doc.input.auto_exposure_mode, InputMeteringMode::SceneAverage);
-        assert_eq!(InputParams::default().auto_exposure_mode, InputMeteringMode::SceneAverage);
+        assert_eq!(new_doc.input.auto_exposure_mode, InputMeteringMode::Manual);
+        assert_eq!(new_doc.input.exposure_ev, 0.0);
+        assert_eq!(InputParams::default().auto_exposure_mode, InputMeteringMode::Manual);
 
         let legacy_json = r#"{"schema_version":1,"input":{"exposure_ev":0.5,"temperature":0.0,"tint":0.0,"highlights":0.0,"shadows":0.0,"luma_curve":{"points":[{"x":-6.0,"y":-6.0},{"x":6.0,"y":6.0}]}},"layers":[],"print":{}}"#;
         let legacy_doc: EditDocument = serde_json::from_str(legacy_json).expect("legacy parse");
         assert_eq!(legacy_doc.input.auto_exposure_mode, InputMeteringMode::Manual);
+
+        let unknown_json = r#"{"schema_version":1,"input":{"auto_exposure_mode":"nonexistent_mode"},"layers":[],"print":{}}"#;
+        let unknown_doc: EditDocument = serde_json::from_str(unknown_json).expect("unknown input mode parse");
+        assert_eq!(unknown_doc.input.auto_exposure_mode, InputMeteringMode::Manual);
     }
 
     #[test]
-    fn round8_print_auto_exposure_defaults_to_follow_restore_and_legacy_deserializes_to_virtual_grey_card() {
+    fn round98_print_auto_exposure_defaults_to_scene_average_and_unknown_falls_back_to_default() {
         let new_doc = EditDocument::default();
-        assert_eq!(new_doc.print.auto_exposure_mode, AutoExposureMode::FollowRestore);
-        assert_eq!(PrintParams::default().auto_exposure_mode, AutoExposureMode::FollowRestore);
+        assert_eq!(new_doc.print.auto_exposure_mode, AutoExposureMode::SceneAverage);
+        assert_eq!(PrintParams::default().auto_exposure_mode, AutoExposureMode::SceneAverage);
 
         let legacy_json = r#"{"schema_version":1,"input":{},"layers":[],"print":{"exposure_ev":0.25}}"#;
         let legacy_doc: EditDocument = serde_json::from_str(legacy_json).expect("legacy parse");
-        assert_eq!(legacy_doc.print.auto_exposure_mode, AutoExposureMode::VirtualGreyCard);
+        assert_eq!(legacy_doc.print.auto_exposure_mode, AutoExposureMode::SceneAverage);
+
+        let unknown_json = r#"{"schema_version":1,"input":{},"layers":[],"print":{"auto_exposure_mode":"virtual_grey_card"}}"#;
+        let unknown_doc: EditDocument = serde_json::from_str(unknown_json).expect("unknown print mode parse");
+        assert_eq!(unknown_doc.print.auto_exposure_mode, AutoExposureMode::SceneAverage);
+
+        let random_unknown_json = r#"{"schema_version":1,"input":{},"layers":[],"print":{"auto_exposure_mode":"some_future_mode"}}"#;
+        let random_doc: EditDocument = serde_json::from_str(random_unknown_json).expect("random unknown parse");
+        assert_eq!(random_doc.print.auto_exposure_mode, AutoExposureMode::SceneAverage);
     }
 
     #[test]

@@ -3,7 +3,7 @@
   <h1>光子流星 (Photon Meteor)</h1>
   <p><strong>面向 Android 与 Windows 的仿物理光谱成像照片调色软件与专业 RAW 相机</strong></p>
   <p>
-    <img alt="Version" src="https://img.shields.io/badge/version-1.2.2-blue.svg" />
+    <img alt="Version" src="https://img.shields.io/badge/version-1.2.3-blue.svg" />
     <img alt="License" src="https://img.shields.io/badge/License-CC%20BY--NC--SA%204.0-lightgrey.svg" />
     <img alt="Platforms" src="https://img.shields.io/badge/Platforms-Android%20(arm64)%20%7C%20Windows%20(x64)-success.svg" />
   </p>
@@ -13,7 +13,6 @@
 </div>
 
 ---
-<img width="3428" height="2742" alt="ResizedImage_2026-12-12_01-10-20_1947" src="https://github.com/user-attachments/assets/5a4c2a46-24d1-4c31-990b-de9cb4c7f95c" />
 <img width="3840" height="2112" alt="2026-12-07_00-20-58" src="https://github.com/user-attachments/assets/f6736879-704e-4c6d-a4bb-16185a67ad2d" />
 
 ## 1. 设计原理、光片渲染管线与学术致谢
@@ -46,7 +45,7 @@ flowchart TD
     F --> G["后台排队导出 (JPG / PNG / 8 & 16-bit TIFF / Ultra HDR GainMap JPG)"]
 ```
 
-### 内置光片预设（v1.2.2）
+### 内置光片预设（v1.2.3）
 光子流星内置 5 款风格类光片，开箱即用于调色与相机实时取景：
 - **自然（Natural）**：忠实还原、平直均衡的中性光谱基线。
 - **胶片（Film）**：温和对比与克制层间显色抑制的经典光片质感。
@@ -86,13 +85,13 @@ flowchart TD
 
 | 术语 | 含义说明 |
 | :--- | :--- |
-| **光强测光（Exposure Metering）** | 决定进入还原流程前的初始光强基准：**平均测光** 自动对全图平均亮度做归一化校准；**原始光强（Original）** 严格保留原始解码曝光。 |
+| **光强测光（Exposure Metering）** | 决定进入还原流程前的初始光强基准：**原始光强（Original）**（默认，`0 EV`）严格保留原始解码曝光与真实场景动态范围；**平均测光（Average Metering）** 自动对全图平均亮度做归一化校准。 |
 | **光强 (EV)（Light Intensity (EV)）** | 在线性空间对入射光场进行的曝光增减调节（`-8.0` 至 `+8.0 EV`）。 |
 | **色温（Temperature）** | 沿冷蓝—暖黄黑体轨迹调整白平衡（`-100` 至 `+100`）。 |
 | **色调（Tint）** | 沿绿—品红方向微调白平衡偏移（`-100` 至 `+100`）。 |
 | **高光补偿（Highlights）** | 基于 2D 引导滤波基础-细节分解的边缘保持高光压暗/提亮，消除白边光晕伪影。 |
 | **阴影补偿（Shadows）** | 在线性光域进行的边缘保持暗部细节提亮或压暗。 |
-| **像素合并（Pixel Binning）** | 在 RAW 解码阶段进行抗混叠合并（**原始 / `1/4` / `1/9` / `1/16`**），支持设置 `>1250 万像素` 默认自动 `1/4`，以分辨率换取极暗部色彩噪点的显著净化。 |
+| **像素合并（Pixel Binning）** | 在 RAW 解码阶段进行抗混叠合并（**原始 / `1/4` / `1/9` / `1/16`**），支持设置 `>2100 万像素` 默认自动 `1/4`，以分辨率换取极暗部色彩噪点的显著净化。 |
 
 ### 2.2 成像区（Imaging）
 核心工作区，包含光片全局曲线、全光谱自适应初始化、风格工具栈以及可逐层精调的显色/滤镜层。*（自 v1.2.0 起，**能量曲线**与**宽容度**均已移入成像区并随光片一并封装。）*
@@ -136,7 +135,7 @@ flowchart TD
 
 | 术语 | 含义说明 |
 | :--- | :--- |
-| **自动曝光标定（Auto Exposure Calibration）** | **沿用还原（Follow Restore）**、**中灰感知（Mid-Grey Perceptual）**（虚拟 18% 灰卡求解）或 **平均测光（Average Metering）**。 |
+| **自动曝光标定（Auto Exposure Calibration）** | **平均测光（Average Metering）**（默认）或 **沿用还原（Follow Restore）**。 |
 | **投影曝光 (EV)（Projection Exposure (EV)）** | 理想虚拟传感器的整体曝光补偿（`-5.0` 至 `+5.0 EV`）。 |
 | **裁切与方向旋转（Crop & Orientation）** | 支持交互式 **裁切（自由/原比例）**、任意微调 **旋转角度** 以及快速 **左旋/右旋 90°**。 |
 | **畸变矫正强度（Distortion Correction）** | 当检测到文件内嵌镜头畸变配置（Sony ARW `0x7037` / Adobe DNG `WarpRectilinear`）时，按 `0.0–1.0` 进行矫正。 |
@@ -153,7 +152,7 @@ flowchart TD
 - **多帧 RAW HDR 合成**：内置基于 **Hasinoff et al. (SIGGRAPH Asia 2016)** 思路的多帧 Bayer RAW 金字塔对齐与 8×8 DCT 融合管线，支持宽包围曝光提升动态范围并抑制暗部噪点。
 - **相机设置与性能控制**：新增 **导出像素（无 / 半 / 全）** 开关（可关闭自动导出以获得最高连拍/连续拍摄性能）与 **重置相机设置**（恢复该版本默认值且保留相机镜头校准参数）。
 - **自动镜头校准与 Debug 诊断**：内置自动校准工具自动探测并校准各镜头白平衡、影调、快门延迟与畸变信息，支持导出完整 Debug 诊断报告。
-  > **机型适配说明**：相机功能目前仅在个别三星与 vivo 机型实测，无法保证适配所有 Android 机型（特别是非高通平台机型）。若需反馈相机问题，请附带校准后的 Debug 诊断数据。
+  > **机型适配说明**：相机功能目前仅在个别三星、小米与 vivo 机型实测，无法保证适配所有 Android 机型（特别是非高通平台机型）。若需反馈相机问题，请附带校准后的 Debug 诊断数据。
 
 ### 非破坏性相册、目录生态与应用内更新
 - **多格式导入与 `PMCamera` 自动导入**：支持 `RAW/DNG`、`HEIC/HEIF`、`JPG/PNG/TIFF` 导入与 Android 系统分享直达；将照片放入导出目录的 `PMCamera/` 文件夹后，下次打开或回到主页时自动扫描导入。缩略图左下角 **绿灯** 表示 RAW 原片、**红灯** 表示源自 `PMCamera/`（注意：在主页删除红灯文件会同步永久删除原图；其他导入照片原图若丢失会拒绝打开，但编辑参数仍保留供复制粘贴）。导出目录默认区分 `Lightplates/` 与 `PMCamera/` 两个子目录。
@@ -191,9 +190,9 @@ copy app\android\key.properties.example app\android\key.properties
 .\scripts\package_release.ps1 -Target android -AllowDebugReleaseSigning
 ```
 
-打包完成后，成品统一位于 `dist/v1.2.2/`：
-- `Photon-Meteor-v1.2.2-android-arm64.apk`
-- `Photon-Meteor-v1.2.2-windows-x64.zip`（解压后双击 `photon_meteor.exe` 即可运行）
+打包完成后，成品统一位于 `dist/v1.2.3/`：
+- `Photon-Meteor-v1.2.3-android-arm64.apk`
+- `Photon-Meteor-v1.2.3-windows-x64.zip`（解压后双击 `photon_meteor.exe` 即可运行）
 - `SHA256SUMS.txt`
 
 ---

@@ -6,9 +6,12 @@ import 'package:path_provider/path_provider.dart';
 
 import '../models/edit_document.dart';
 
+/// Threshold above which auto pixel-binning applies 2x2 (1/4) reduction.
+const int kAutoBinningMaxPixels = 21000000;
+
 /// Default initial pixel-binning preference assigned when importing new photos.
 enum DefaultBinningPreference {
-  auto12Mp('auto_12mp'),
+  auto12Mp('auto_21mp'),
   original('original'),
   bin2x2('bin2x2'),
   bin3x3('bin3x3'),
@@ -17,16 +20,21 @@ enum DefaultBinningPreference {
   const DefaultBinningPreference(this.wire);
   final String wire;
 
-  static DefaultBinningPreference fromWire(String? w) => values.firstWhere(
-        (e) => e.wire == w,
-        orElse: () => auto12Mp,
-      );
+  static DefaultBinningPreference fromWire(String? w) {
+    if (w == 'auto_12mp' || w == 'auto_21mp') {
+      return auto12Mp;
+    }
+    return values.firstWhere(
+      (e) => e.wire == w,
+      orElse: () => auto12Mp,
+    );
+  }
 
   PixelBinningMode resolveForImageSize(int origWidth, int origHeight) {
     switch (this) {
       case DefaultBinningPreference.auto12Mp:
         final px = origWidth * origHeight;
-        return px > 12500000 ? PixelBinningMode.bin2x2 : PixelBinningMode.original;
+        return px > kAutoBinningMaxPixels ? PixelBinningMode.bin2x2 : PixelBinningMode.original;
       case DefaultBinningPreference.original:
         return PixelBinningMode.original;
       case DefaultBinningPreference.bin2x2:
@@ -49,6 +57,7 @@ enum PreviewQuality {
     viewportShortCap: 480,
     roiMaxWorkPx: 260000,
     androidFullDecodeEdge: 1600,
+    androidZoomDecodeEdge: 3000,
     gpuQualityLevel: 0,
   ),
   balanced(
@@ -57,6 +66,7 @@ enum PreviewQuality {
     viewportShortCap: 680,
     roiMaxWorkPx: 520000,
     androidFullDecodeEdge: 2400,
+    androidZoomDecodeEdge: 4096,
     gpuQualityLevel: 1,
   ),
   high(
@@ -65,6 +75,7 @@ enum PreviewQuality {
     viewportShortCap: 1280,
     roiMaxWorkPx: 1500000,
     androidFullDecodeEdge: 3600,
+    androidZoomDecodeEdge: 6000,
     gpuQualityLevel: 2,
   ),
   ultra(
@@ -73,6 +84,7 @@ enum PreviewQuality {
     viewportShortCap: 1920,
     roiMaxWorkPx: 2400000,
     androidFullDecodeEdge: 4096,
+    androidZoomDecodeEdge: 0,
     gpuQualityLevel: 2,
   );
 
@@ -82,6 +94,7 @@ enum PreviewQuality {
     required this.viewportShortCap,
     required this.roiMaxWorkPx,
     required this.androidFullDecodeEdge,
+    required this.androidZoomDecodeEdge,
     required this.gpuQualityLevel,
   });
 
@@ -90,6 +103,7 @@ enum PreviewQuality {
   final int viewportShortCap;
   final int roiMaxWorkPx;
   final int androidFullDecodeEdge;
+  final int androidZoomDecodeEdge;
   final int gpuQualityLevel;
 
   static PreviewQuality get platformDefault =>
@@ -305,10 +319,14 @@ class AppSettingsStore {
       }
       final tmp = File('${f.path}.tmp');
       tmp.writeAsStringSync(jsonEncode(settings.toJson()), flush: true);
-      if (f.existsSync()) {
-        f.deleteSync();
+      try {
+        tmp.renameSync(f.path);
+      } catch (_) {
+        if (f.existsSync()) {
+          f.deleteSync();
+        }
+        tmp.renameSync(f.path);
       }
-      tmp.renameSync(f.path);
     } catch (_) {}
   }
 }

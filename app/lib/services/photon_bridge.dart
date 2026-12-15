@@ -136,11 +136,6 @@ typedef _PhotonThumbNative = Pointer<Utf8> Function(
 typedef _PhotonThumbDart = Pointer<Utf8> Function(
     Pointer<Utf8>, Pointer<Utf8>, int, Pointer<Utf8>);
 
-typedef _PhotonMatchRawToPreviewNative = Pointer<Utf8> Function(
-    Pointer<Utf8>, Pointer<Uint8>, Uint32, Uint32, Pointer<Utf8>);
-typedef _PhotonMatchRawToPreviewDart = Pointer<Utf8> Function(
-    Pointer<Utf8>, Pointer<Uint8>, int, int, Pointer<Utf8>);
-
 typedef _PhotonMergeHdrDngBurstNative = Pointer<Utf8> Function(
     Pointer<Utf8>, Pointer<Utf8>, Float);
 typedef _PhotonMergeHdrDngBurstDart = Pointer<Utf8> Function(
@@ -327,7 +322,6 @@ class PhotonBridge {
   _PhotonSampleEyedropperOrientedDart? _sampleLayerIncidentEyedropperFn;
   _PhotonExportDart? _exportPhotoFn;
   _PhotonThumbDart? _renderThumbFn;
-  _PhotonMatchRawToPreviewDart? _matchRawToPreviewFn;
   _PhotonMergeHdrDngBurstDart? _mergeHdrDngBurstFn;
   _PhotonFreeStringDart? _freeStringFn;
   _PhotonFreeBytesDart? _freeBytesFn;
@@ -395,11 +389,6 @@ class PhotonBridge {
       try {
         _renderCameraSubFn = _lib!
             .lookup<NativeFunction<_PhotonRenderCameraSubNative>>('photon_render_camera_subpreview_rgba')
-            .asFunction();
-      } catch (_) {}
-      try {
-        _matchRawToPreviewFn = _lib!
-            .lookup<NativeFunction<_PhotonMatchRawToPreviewNative>>('photon_match_raw_to_preview')
             .asFunction();
       } catch (_) {}
       try {
@@ -506,35 +495,6 @@ class PhotonBridge {
       return _takeCString(fn(ptr));
     } finally {
       calloc.free(ptr);
-    }
-  }
-
-  Map<String, dynamic> matchRawToPreview({
-    required String rawPath,
-    required Uint8List previewRgba,
-    required int previewWidth,
-    required int previewHeight,
-    required String docJson,
-  }) {
-    _ensureLoaded();
-    final fn = _matchRawToPreviewFn;
-    if (fn == null) return {'ok': false, 'error': _loadError ?? 'native library unavailable'};
-    if (previewWidth <= 0 || previewHeight <= 0 || previewRgba.length < previewWidth * previewHeight * 4) {
-      return {'ok': false, 'error': 'invalid preview frame'};
-    }
-    final rawPtr = rawPath.toNativeUtf8();
-    final docPtr = docJson.toNativeUtf8();
-    final rgbaPtr = calloc<Uint8>(previewRgba.length);
-    try {
-      rgbaPtr.asTypedList(previewRgba.length).setAll(0, previewRgba);
-      final res = _takeCString(fn(rawPtr, rgbaPtr, previewWidth, previewHeight, docPtr));
-      return jsonDecode(res) as Map<String, dynamic>;
-    } catch (e) {
-      return {'ok': false, 'error': e.toString()};
-    } finally {
-      calloc.free(rawPtr);
-      calloc.free(docPtr);
-      calloc.free(rgbaPtr);
     }
   }
 
@@ -956,7 +916,7 @@ class PhotonBridge {
     final pathsPtr = payload.toNativeUtf8();
     final outPtr = outDngPath.toNativeUtf8();
     try {
-      final res = _takeCString(fn(pathsPtr, outPtr, maxExtendStops.clamp(1.0, 6.0)));
+      final res = _takeCString(fn(pathsPtr, outPtr, maxExtendStops.clamp(1.0, 10.0)));
       return jsonDecode(res) as Map<String, dynamic>;
     } catch (e) {
       return {'ok': false, 'error': e.toString()};
@@ -1152,23 +1112,6 @@ class PhotonWorker {
         'docJson': docJson,
       }));
 
-  Future<Map<String, dynamic>> matchRawToPreview({
-    required String rawPath,
-    required Uint8List previewRgba,
-    required int previewWidth,
-    required int previewHeight,
-    required String docJson,
-  }) async {
-    final res = await _call<Map<Object?, Object?>>('match_raw_to_preview', {
-      'rawPath': rawPath,
-      'previewRgba': TransferableTypedData.fromList([previewRgba]),
-      'previewWidth': previewWidth,
-      'previewHeight': previewHeight,
-      'docJson': docJson,
-    });
-    return Map<String, dynamic>.from(res);
-  }
-
   Future<RgbaFrame?> renderOriginalRgba({int quarterTurns = 0}) async =>
       _unpackFrame(await _call<Object?>('render_original', {'quarterTurns': quarterTurns}));
 
@@ -1359,16 +1302,6 @@ void _photonWorkerEntry(SendPort mainPort) {
               height: args['height'] as int,
               docJson: args['docJson'] as String,
             ),
-          );
-          break;
-        case 'match_raw_to_preview':
-          final prevTtd = args['previewRgba'] as TransferableTypedData;
-          result = PhotonBridge.instance.matchRawToPreview(
-            rawPath: args['rawPath'] as String,
-            previewRgba: prevTtd.materialize().asUint8List(),
-            previewWidth: args['previewWidth'] as int,
-            previewHeight: args['previewHeight'] as int,
-            docJson: args['docJson'] as String,
           );
           break;
         case 'render_original':

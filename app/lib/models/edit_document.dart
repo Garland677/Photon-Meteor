@@ -216,7 +216,7 @@ enum InputMeteringMode {
 
 class InputParams {
   const InputParams({
-    this.autoExposureMode = InputMeteringMode.sceneAverage,
+    this.autoExposureMode = InputMeteringMode.manual,
     this.exposureEv = 0.0,
     this.temperature = 0.0,
     this.tint = 0.0,
@@ -714,14 +714,13 @@ class LayerItem {
 
 enum AutoExposureMode {
   followRestore('follow_restore'),
-  virtualGreyCard('virtual_grey_card'),
   sceneAverage('scene_average');
 
   const AutoExposureMode(this.wire);
   final String wire;
 
   static AutoExposureMode fromWire(String? w) =>
-      values.firstWhere((e) => e.wire == w, orElse: () => virtualGreyCard);
+      values.firstWhere((e) => e.wire == w, orElse: () => sceneAverage);
 }
 
 enum OutputColorSpace {
@@ -738,7 +737,7 @@ enum OutputColorSpace {
 
 class PrintParams {
   const PrintParams({
-    this.autoExposureMode = AutoExposureMode.followRestore,
+    this.autoExposureMode = AutoExposureMode.sceneAverage,
     this.exposureEv = 0.0,
     this.dynamicRangeStops = 11.0,
     this.resolutionScale = 1.0,

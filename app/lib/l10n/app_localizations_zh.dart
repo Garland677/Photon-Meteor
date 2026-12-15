@@ -272,9 +272,6 @@ class AppLocalizationsZh extends AppLocalizations {
   String get modeFollowRestore => '沿用还原';
 
   @override
-  String get modeVirtualGreyCard => '中灰感知';
-
-  @override
   String get modeSceneAverage => '平均测光';
 
   @override
@@ -571,7 +568,7 @@ class AppLocalizationsZh extends AppLocalizations {
   String get defaultBinningLabel => '默认分辨率 (像素合并)';
 
   @override
-  String get defaultBinningAuto12Mp => '自动 (>1250 万像素默认 1/4)';
+  String get defaultBinningAuto12Mp => '自动 (>2100 万像素默认 1/4)';
 
   @override
   String get defaultBinningHint => '设置新导入照片的初始还原像素合并倍率，编辑时可随时更改';

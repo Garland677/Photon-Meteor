@@ -43,6 +43,7 @@ class CameraSessionInfo {
     this.activeLensFacing = 'back',
     required this.supportsRaw,
     this.hasFlash = false,
+    this.flashSource = 'none',
     required this.minEvSteps,
     required this.maxEvSteps,
     required this.evStep,
@@ -63,6 +64,7 @@ class CameraSessionInfo {
   final String activeLensFacing;
   final bool supportsRaw;
   final bool hasFlash;
+  final String flashSource;
 
   bool get isFront => activeLensFacing == 'front';
   final int minEvSteps;
@@ -90,6 +92,8 @@ class CameraSessionInfo {
       activeLensFacing: map['activeLensFacing']?.toString() == 'front' ? 'front' : 'back',
       supportsRaw: map['supportsRaw'] as bool? ?? false,
       hasFlash: map['hasFlash'] as bool? ?? false,
+      flashSource: map['flashSource']?.toString() ??
+          ((map['hasFlash'] as bool? ?? false) ? 'native' : 'none'),
       minEvSteps: (map['minEvSteps'] as num?)?.toInt() ?? -12,
       maxEvSteps: (map['maxEvSteps'] as num?)?.toInt() ?? 12,
       evStep: (map['evStep'] as num?)?.toDouble() ?? (1.0 / 3.0),

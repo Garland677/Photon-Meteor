@@ -23,6 +23,7 @@
 use crate::curve::{evaluate_curve, ExtrapolationMode};
 use crate::schema::{ChromogenicLayer, Curve1D, WavelengthSource};
 use crate::spectral::{spectral_basis, NUM_BANDS};
+use rayon::prelude::*;
 
 /// Number of log-spaced spatial frequency bands from fine high-frequency (`0`) to smooth low-frequency (`5`).
 pub const NUM_FREQ_BANDS: usize = 6;
@@ -72,7 +73,7 @@ pub fn evaluate_single_wavelength_probe(sources: &[WavelengthSource]) -> [f32; N
     probe
 }
 
-/// Separable O(N) box blur with clamp-to-edge boundaries.
+/// Separable O(N) box blur with clamp-to-edge boundaries (row-parallel & cache-friendly).
 fn box_blur_f32(src: &[f32], dst: &mut [f32], tmp: &mut [f32], w: usize, h: usize, radius: usize) {
     let n = w * h;
     if n == 0 {
@@ -88,40 +89,61 @@ fn box_blur_f32(src: &[f32], dst: &mut [f32], tmp: &mut [f32], w: usize, h: usiz
     let wi = w as isize;
     let hi = h as isize;
 
-    // Horizontal pass: src -> tmp
-    for y in 0..h {
-        let row = y * w;
-        let mut acc = 0.0_f32;
-        for dx in -r..=r {
-            let sx = dx.clamp(0, wi - 1) as usize;
-            acc += src[row + sx];
-        }
-        tmp[row] = acc * inv_win;
-        for x in 1..w {
-            let xi = x as isize;
-            let add_x = (xi + r).clamp(0, wi - 1) as usize;
-            let rem_x = (xi - r - 1).clamp(0, wi - 1) as usize;
-            acc += src[row + add_x] - src[row + rem_x];
-            tmp[row + x] = acc * inv_win;
-        }
-    }
+    // Horizontal pass: src -> tmp (parallelized across rows)
+    tmp[..n]
+        .par_chunks_mut(w)
+        .enumerate()
+        .for_each(|(y, tmp_row)| {
+            let src_row = &src[y * w..(y + 1) * w];
+            let mut acc = 0.0_f32;
+            for dx in -r..=r {
+                let sx = dx.clamp(0, wi - 1) as usize;
+                acc += src_row[sx];
+            }
+            tmp_row[0] = acc * inv_win;
+            for x in 1..w {
+                let xi = x as isize;
+                let add_x = (xi + r).clamp(0, wi - 1) as usize;
+                let rem_x = (xi - r - 1).clamp(0, wi - 1) as usize;
+                acc += src_row[add_x] - src_row[rem_x];
+                tmp_row[x] = acc * inv_win;
+            }
+        });
 
-    // Vertical pass: tmp -> dst
-    for x in 0..w {
-        let mut acc = 0.0_f32;
-        for dy in -r..=r {
-            let sy = dy.clamp(0, hi - 1) as usize;
-            acc += tmp[sy * w + x];
-        }
-        dst[x] = acc * inv_win;
-        for y in 1..h {
-            let yi = y as isize;
-            let add_y = (yi + r).clamp(0, hi - 1) as usize;
-            let rem_y = (yi - r - 1).clamp(0, hi - 1) as usize;
-            acc += tmp[add_y * w + x] - tmp[rem_y * w + x];
-            dst[y * w + x] = acc * inv_win;
-        }
-    }
+    // Vertical pass: tmp -> dst (parallelized in horizontal row strips with SIMD-friendly inner x loop)
+    let strip_rows = (h / (rayon::current_num_threads().max(1) * 2)).clamp(16, 128);
+    dst[..n]
+        .par_chunks_mut(w * strip_rows)
+        .enumerate()
+        .for_each(|(strip_idx, dst_strip)| {
+            let y_start = strip_idx * strip_rows;
+            let rows_in_strip = dst_strip.len() / w;
+            let mut acc = vec![0.0_f32; w];
+            let y0i = y_start as isize;
+            for dy in -r..=r {
+                let sy = (y0i + dy).clamp(0, hi - 1) as usize;
+                let trow = &tmp[sy * w..(sy + 1) * w];
+                for x in 0..w {
+                    acc[x] += trow[x];
+                }
+            }
+            let first_out = &mut dst_strip[..w];
+            for x in 0..w {
+                first_out[x] = acc[x] * inv_win;
+            }
+            for ly in 1..rows_in_strip {
+                let yi = (y_start + ly) as isize;
+                let add_y = (yi + r).clamp(0, hi - 1) as usize;
+                let rem_y = (yi - r - 1).clamp(0, hi - 1) as usize;
+                let add_row = &tmp[add_y * w..(add_y + 1) * w];
+                let rem_row = &tmp[rem_y * w..(rem_y + 1) * w];
+                let out_row = &mut dst_strip[ly * w..(ly + 1) * w];
+                for x in 0..w {
+                    acc[x] += add_row[x] - rem_row[x];
+                    out_row[x] = acc[x] * inv_win;
+                }
+            }
+        });
 }
 
 /// Ultra-crisp separable 3x3 tent filter `[1, 2, 1] / 4` (effective sigma ~0.7 px).
@@ -133,22 +155,25 @@ fn tent_blur_3x3(src: &[f32], w: usize, h: usize) -> Vec<f32> {
     }
     let mut tmp = vec![0.0_f32; n];
     let mut dst = vec![0.0_f32; n];
-    for y in 0..h {
-        let row = y * w;
+    tmp.par_chunks_mut(w).enumerate().for_each(|(y, trow)| {
+        let srow = &src[y * w..(y + 1) * w];
         for x in 0..w {
             let xm = x.saturating_sub(1);
             let xp = (x + 1).min(w - 1);
-            tmp[row + x] = 0.25 * src[row + xm] + 0.50 * src[row + x] + 0.25 * src[row + xp];
+            trow[x] = 0.25 * srow[xm] + 0.50 * srow[x] + 0.25 * srow[xp];
         }
-    }
-    for y in 0..h {
+    });
+    dst.par_chunks_mut(w).enumerate().for_each(|(y, drow)| {
         let ym = y.saturating_sub(1) * w;
         let yc = y * w;
         let yp = (y + 1).min(h - 1) * w;
+        let rm = &tmp[ym..ym + w];
+        let rc = &tmp[yc..yc + w];
+        let rp = &tmp[yp..yp + w];
         for x in 0..w {
-            dst[yc + x] = 0.25 * tmp[ym + x] + 0.50 * tmp[yc + x] + 0.25 * tmp[yp + x];
+            drow[x] = 0.25 * rm[x] + 0.50 * rc[x] + 0.25 * rp[x];
         }
-    }
+    });
     dst
 }
 
@@ -182,28 +207,27 @@ fn downsample_box(src: &[f32], w: usize, h: usize, sub: usize) -> (Vec<f32>, usi
 fn upsample_bilinear(src: &[f32], sw: usize, sh: usize, w: usize, h: usize, dst: &mut [f32]) {
     let sx_scale = sw as f32 / w.max(1) as f32;
     let sy_scale = sh as f32 / h.max(1) as f32;
-    for y in 0..h {
+    dst[..w * h].par_chunks_mut(w).enumerate().for_each(|(y, drow)| {
         let fy = ((y as f32 + 0.5) * sy_scale - 0.5).clamp(0.0, (sh.saturating_sub(1)) as f32);
         let y0 = fy.floor() as usize;
         let y1 = (y0 + 1).min(sh - 1);
         let ty = fy - y0 as f32;
-        let row0 = y0 * sw;
-        let row1 = y1 * sw;
-        let drow = y * w;
+        let row0 = &src[y0 * sw..(y0 + 1) * sw];
+        let row1 = &src[y1 * sw..(y1 + 1) * sw];
         for x in 0..w {
             let fx = ((x as f32 + 0.5) * sx_scale - 0.5).clamp(0.0, (sw.saturating_sub(1)) as f32);
             let x0 = fx.floor() as usize;
             let x1 = (x0 + 1).min(sw - 1);
             let tx = fx - x0 as f32;
-            let v00 = src[row0 + x0];
-            let v10 = src[row0 + x1];
-            let v01 = src[row1 + x0];
-            let v11 = src[row1 + x1];
+            let v00 = row0[x0];
+            let v10 = row0[x1];
+            let v01 = row1[x0];
+            let v11 = row1[x1];
             let top = v00 + (v10 - v00) * tx;
             let bot = v01 + (v11 - v01) * tx;
-            dst[drow + x] = top + (bot - top) * ty;
+            drow[x] = top + (bot - top) * ty;
         }
-    }
+    });
 }
 
 /// Fast Self-Guided Edge-Preserving Filter (He & Sun, 2015).
@@ -359,7 +383,7 @@ pub fn compute_freq_spectrum_map(w: usize, h: usize, single_wl_b: &[f32]) -> Fre
     // Smooth flat regions have negligible detail energy and map cleanly to Band 5 (low frequency).
     const LOW_BASE_SCALE: f32 = 0.022;
     let mut bands = vec![[0u8; NUM_FREQ_BANDS]; n];
-    for i in 0..n {
+    bands.par_iter_mut().enumerate().for_each(|(i, slot)| {
         let e0 = energies[0][i].max(0.0);
         let e1 = energies[1][i].max(0.0);
         let e2 = energies[2][i].max(0.0);
@@ -375,8 +399,8 @@ pub fn compute_freq_spectrum_map(w: usize, h: usize, single_wl_b: &[f32]) -> Fre
         let q4 = (e4 * inv).round().clamp(0.0, 255.0) as u8;
         let used = (q0 as u16) + (q1 as u16) + (q2 as u16) + (q3 as u16) + (q4 as u16);
         let q5 = 255u16.saturating_sub(used) as u8;
-        bands[i] = [q0, q1, q2, q3, q4, q5];
-    }
+        *slot = [q0, q1, q2, q3, q4, q5];
+    });
 
     FreqSpectrumMap { bands }
 }

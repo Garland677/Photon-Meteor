@@ -47,8 +47,8 @@ fn chromogenic_stray_purity(@builtin(global_invocation_id) gid: vec3<u32>) {
     var acc_w = 0.0;
     var acc_s = 0.0;
     var w_sum = 0.0;
-    let inv_2sig_sp = 1.0 / (2.0 * 1.4 * 1.4);
-    let inv_2sig_rg = 1.0 / (2.0 * 0.65 * 0.65);
+    let inv_2sig_sp = 1.0 / (2.0 * 2.0 * 2.0);
+    let inv_2sig_rg = 1.0 / (2.0 * 0.90 * 0.90);
     let rad = select(2, 1, u.params.w < 0.0);
 
     for (var dy = -rad; dy <= rad; dy = dy + 1) {
@@ -77,8 +77,8 @@ fn chromogenic_stray_purity(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (perm > 1e-5 && avg_s > 1e-7) {
         let eps_floor = 0.002 * ref_e;
         let r = avg_s / (avg_s + avg_w + eps_floor);
-        let u_k = clamp(2.0 * r, 0.0, 1.0);
-        let g = (u_k * u_k) / (u_k * u_k + (1.0 - u_k) * (1.0 - u_k) * 0.55 + 1e-6);
+        let u_k = clamp(1.35 * r, 0.0, 1.0);
+        let g = (u_k * u_k) / (u_k * u_k + (1.0 - u_k) * (1.0 - u_k) * 1.15 + 1e-6);
         bypass = clamp(perm * g, 0.0, 1.0);
     }
     aux_spec[c_idx] = bitcast<u32>(1.0 - bypass);
@@ -94,19 +94,20 @@ fn chromogenic_absorb(@builtin(global_invocation_id) gid: vec3<u32>) {
     let absorption = clamp(u.params.z, 0.0, 1.0);
     let use_purity = u.params.w > 0.5;
     let pure_factor = select(1.0, clamp(bitcast<f32>(purity_buf[idx]), 0.0, 1.0), use_purity);
+    let lat_prev = bitcast<f32>(aux_spec[idx]);
 
+    var absorbed_sum = 0.0;
     for (var p = 0u; p < 16u; p = p + 1u) {
         let b0 = p * 2u;
         let b1 = b0 + 1u;
         let beam = unpack2x16float(beam_spec[base + p]);
-        let lat = unpack2x16float(aux_spec[base + p]);
         let r_vec = vec2<f32>(spectral_param[b0], spectral_param[b1]) * (absorption * pure_factor);
         let absorbed = beam * r_vec;
         let passed = max(beam - absorbed, vec2<f32>(0.0));
-        let next_lat = clamp(lat + absorbed, vec2<f32>(0.0), vec2<f32>(65000.0));
+        absorbed_sum = absorbed_sum + absorbed.x + absorbed.y;
         beam_spec[base + p] = pack2x16float(passed);
-        aux_spec[base + p] = pack2x16float(next_lat);
     }
+    aux_spec[idx] = bitcast<u32>(clamp(lat_prev + absorbed_sum, 0.0, 2000000.0));
 }
 
 @compute @workgroup_size(8, 8, 1)

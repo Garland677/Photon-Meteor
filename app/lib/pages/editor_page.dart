@@ -137,6 +137,7 @@ class _EditorPageState extends State<EditorPage>
   late EditDocument _savedSnapshotDoc;
   final RenderScheduler _scheduler = RenderScheduler();
   final RenderScheduler _bypassScheduler = RenderScheduler();
+  String? _lastBypassRenderKey;
 
   int _selectedSection = 1; // 0 = Input, 1 = Layers, 2 = Print
   OpenedPhotoInfo? _photoInfo;
@@ -640,17 +641,74 @@ class _EditorPageState extends State<EditorPage>
           roiH: 1.0,
           isZoomed: false,
         );
-    final cappedShort = baseSpec.viewportShortPx.clamp(240, eff.viewportShortCap);
+    final isStaticZoom = baseSpec.isZoomed && !useFastInteractive;
+    final cappedShort = isStaticZoom
+        ? baseSpec.viewportShortPx.clamp(240, 2200)
+        : baseSpec.viewportShortPx.clamp(240, eff.viewportShortCap);
+    final androidDecodeEdge =
+        isStaticZoom ? eff.androidZoomDecodeEdge : eff.androidFullDecodeEdge;
     final spec = baseSpec.copyWith(
       viewportShortPx: cappedShort,
       qualityLevel: baseQuality.gpuQualityLevel,
       maxWorkPx: eff.roiMaxWorkPx,
-      fullDecodeEdge: Platform.isAndroid ? eff.androidFullDecodeEdge : 0,
+      fullDecodeEdge: Platform.isAndroid ? androidDecodeEdge : 0,
     );
     if (spec.isZoomed) {
       _basePreviewStale = true;
     }
-    final docJson = _history.document.toJsonString();
+    final curDoc = _history.document;
+    final docJson = curDoc.toJsonString();
+    final bypassKey = _computeBypassRenderKey(curDoc, spec);
+    final bypassDirty = bypassKey != _lastBypassRenderKey ||
+        (spec.isZoomed ? _originalRoiImage == null : _originalPreviewImage == null);
+
+    void enqueueBypass() {
+      _lastBypassRenderKey = bypassKey;
+      _bypassScheduler.enqueueRender(
+        docJson: docJson,
+        viewport: spec,
+        customRenderer: (j, _, vp) {
+          final s = vp ?? spec;
+          return PhotonWorker.instance.renderBypassViewportRgba(
+            docJson: j,
+            roiLeft: s.roiLeft,
+            roiTop: s.roiTop,
+            roiW: s.roiW,
+            roiH: s.roiH,
+            viewportShortPx: s.viewportShortPx,
+            isZoomed: s.isZoomed,
+            qualityLevel: s.qualityLevel,
+            maxWorkPx: s.maxWorkPx,
+            fullDecodeEdge: s.fullDecodeEdge,
+          );
+        },
+        onFrameReady: (img, roiRect) {
+          if (!mounted) {
+            img.dispose();
+            return;
+          }
+          setState(() {
+            if (roiRect != null) {
+              _originalRoiImage?.dispose();
+              _originalRoiImage = img;
+              _originalRoiNormRect = roiRect;
+            } else {
+              _originalPreviewImage?.dispose();
+              _originalPreviewImage = img;
+              if (!useFastInteractive) {
+                _refreshDragProxyForOriginal(img);
+              }
+              if (!(_viewportSpec?.isZoomed ?? false)) {
+                _originalRoiImage?.dispose();
+                _originalRoiImage = null;
+                _originalRoiNormRect = null;
+              }
+            }
+          });
+        },
+      );
+    }
+
     _scheduler.enqueueRender(
       docJson: docJson,
       viewport: spec,
@@ -664,11 +722,15 @@ class _EditorPageState extends State<EditorPage>
             _roiImage?.dispose();
             _roiImage = img;
             _roiNormRect = roiRect;
-            _refreshDragProxyForRoi(img);
+            if (!useFastInteractive) {
+              _refreshDragProxyForRoi(img);
+            }
           } else {
             _previewImage?.dispose();
             _previewImage = img;
-            _refreshDragProxyForPreview(img);
+            if (!useFastInteractive) {
+              _refreshDragProxyForPreview(img);
+            }
             if (!(_viewportSpec?.isZoomed ?? false)) {
               _roiImage?.dispose();
               _roiImage = null;
@@ -680,49 +742,47 @@ class _EditorPageState extends State<EditorPage>
             }
           }
         });
-      },
-    );
-    _bypassScheduler.enqueueRender(
-      docJson: docJson,
-      viewport: spec,
-      customRenderer: (j, _, vp) {
-        final s = vp ?? spec;
-        return PhotonWorker.instance.renderBypassViewportRgba(
-          docJson: j,
-          roiLeft: s.roiLeft,
-          roiTop: s.roiTop,
-          roiW: s.roiW,
-          roiH: s.roiH,
-          viewportShortPx: s.viewportShortPx,
-          isZoomed: s.isZoomed,
-          qualityLevel: s.qualityLevel,
-          maxWorkPx: s.maxWorkPx,
-          fullDecodeEdge: s.fullDecodeEdge,
-        );
-      },
-      onFrameReady: (img, roiRect) {
-        if (!mounted) {
-          img.dispose();
-          return;
+        if (!useFastInteractive && !_isSbsPreviewActive && bypassDirty) {
+          enqueueBypass();
         }
-        setState(() {
-          if (roiRect != null) {
-            _originalRoiImage?.dispose();
-            _originalRoiImage = img;
-            _originalRoiNormRect = roiRect;
-          } else {
-            _originalPreviewImage?.dispose();
-            _originalPreviewImage = img;
-            _refreshDragProxyForOriginal(img);
-            if (!(_viewportSpec?.isZoomed ?? false)) {
-              _originalRoiImage?.dispose();
-              _originalRoiImage = null;
-              _originalRoiNormRect = null;
-            }
-          }
-        });
       },
     );
+    if (_isSbsPreviewActive && bypassDirty) {
+      enqueueBypass();
+    }
+  }
+
+  String _computeBypassRenderKey(EditDocument doc, ViewportRenderSpec spec) {
+    final inp = doc.input;
+    final pr = doc.print;
+    return [
+      inp.autoExposureMode.wire,
+      inp.pixelBinning.wire,
+      inp.exposureEv.toStringAsFixed(4),
+      inp.temperature.toStringAsFixed(3),
+      inp.tint.toStringAsFixed(3),
+      inp.highlights.toStringAsFixed(4),
+      inp.shadows.toStringAsFixed(4),
+      pr.autoExposureMode.wire,
+      pr.exposureEv.toStringAsFixed(4),
+      pr.resolutionScale.toStringAsFixed(4),
+      pr.cropLeft.toStringAsFixed(5),
+      pr.cropTop.toStringAsFixed(5),
+      pr.cropWidth.toStringAsFixed(5),
+      pr.cropHeight.toStringAsFixed(5),
+      pr.quarterTurns,
+      pr.rotationDeg.toStringAsFixed(3),
+      pr.distortionStrength.toStringAsFixed(4),
+      pr.outputColorSpace.wire,
+      spec.isZoomed,
+      spec.viewportShortPx,
+      spec.roiLeft.toStringAsFixed(5),
+      spec.roiTop.toStringAsFixed(5),
+      spec.roiW.toStringAsFixed(5),
+      spec.roiH.toStringAsFixed(5),
+      spec.maxWorkPx,
+      spec.fullDecodeEdge,
+    ].join('|');
   }
 
   Future<void> _enterCropMode() async {
@@ -2024,6 +2084,9 @@ class _EditorPageState extends State<EditorPage>
       onSbsChanged: (sbs) {
         if (_isSbsPreviewActive != sbs) {
           setState(() => _isSbsPreviewActive = sbs);
+          if (sbs) {
+            _schedulePreviewRender(interactive: false);
+          }
         }
       },
       onViewportDraggingChanged: _handleViewportDraggingChanged,
@@ -4089,15 +4152,6 @@ class _EditorPageState extends State<EditorPage>
               value: AutoExposureMode.followRestore,
               label: Text(
                 l10n.modeFollowRestore,
-                style: const TextStyle(fontSize: 11.5),
-                overflow: TextOverflow.ellipsis,
-                maxLines: 1,
-              ),
-            ),
-            ButtonSegment(
-              value: AutoExposureMode.virtualGreyCard,
-              label: Text(
-                l10n.modeVirtualGreyCard,
                 style: const TextStyle(fontSize: 11.5),
                 overflow: TextOverflow.ellipsis,
                 maxLines: 1,

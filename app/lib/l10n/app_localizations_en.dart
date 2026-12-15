@@ -274,9 +274,6 @@ class AppLocalizationsEn extends AppLocalizations {
   String get modeFollowRestore => 'Follow Restore';
 
   @override
-  String get modeVirtualGreyCard => 'Mid-Grey Perceptual';
-
-  @override
   String get modeSceneAverage => 'Average Metering';
 
   @override
@@ -578,7 +575,7 @@ class AppLocalizationsEn extends AppLocalizations {
   String get defaultBinningLabel => 'Default Resolution (Binning)';
 
   @override
-  String get defaultBinningAuto12Mp => 'Auto (1/4 for >12.5MP)';
+  String get defaultBinningAuto12Mp => 'Auto (1/4 for >21MP)';
 
   @override
   String get defaultBinningHint =>
