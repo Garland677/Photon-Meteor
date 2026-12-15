@@ -13,6 +13,7 @@
 </div>
 
 ---
+<img width="3428" height="2742" alt="ResizedImage_2026-12-12_01-10-20_1947" src="https://github.com/user-attachments/assets/bb7aed83-edc8-4c08-9478-1d0394664577" />
 <img width="3840" height="2112" alt="2026-12-07_00-20-58" src="https://github.com/user-attachments/assets/f6736879-704e-4c6d-a4bb-16185a67ad2d" />
 
 ## 1. 设计原理、光片渲染管线与学术致谢
