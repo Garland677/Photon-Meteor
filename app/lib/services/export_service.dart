@@ -111,11 +111,7 @@ class ExportService {
   ExportSettings? _cachedCameraSettings;
 
   Future<File> _settingsFile() async {
-    final docDir = await getApplicationDocumentsDirectory();
-    final folder = Directory('${docDir.path}${Platform.pathSeparator}photon_meteor');
-    if (!folder.existsSync()) {
-      folder.createSync(recursive: true);
-    }
+    final folder = await StorageService.instance.appDataDir();
     return File('${folder.path}${Platform.pathSeparator}export_settings.json');
   }
 
@@ -151,6 +147,34 @@ class ExportService {
     }
   }
 
+  int _tmpCounter = 0;
+
+  void _writeJsonAtomicSync(File file, Map<String, dynamic> payload) {
+    File? tmp;
+    try {
+      if (!file.parent.existsSync()) {
+        file.parent.createSync(recursive: true);
+      }
+      final seq = ++_tmpCounter;
+      tmp = File('${file.path}.${DateTime.now().microsecondsSinceEpoch}.$seq.tmp');
+      tmp.writeAsStringSync(jsonEncode(payload), flush: true);
+      try {
+        tmp.renameSync(file.path);
+      } catch (_) {
+        if (file.existsSync()) {
+          file.deleteSync();
+        }
+        tmp.renameSync(file.path);
+      }
+    } catch (_) {
+      if (tmp != null && tmp.existsSync()) {
+        try {
+          tmp.deleteSync();
+        } catch (_) {}
+      }
+    }
+  }
+
   /// Persists export settings so future exports remember user choices.
   Future<void> saveSettings(ExportSettings settings, {File? overrideFile}) async {
     if (overrideFile == null) {
@@ -158,19 +182,12 @@ class ExportService {
     }
     try {
       final file = overrideFile ?? await _settingsFile();
-      if (!file.parent.existsSync()) {
-        file.parent.createSync(recursive: true);
-      }
-      file.writeAsStringSync(jsonEncode(settings.toJson()), flush: true);
+      _writeJsonAtomicSync(file, settings.toJson());
     } catch (_) {}
   }
 
   Future<File> _cameraSettingsFile() async {
-    final docDir = await getApplicationDocumentsDirectory();
-    final folder = Directory('${docDir.path}${Platform.pathSeparator}photon_meteor');
-    if (!folder.existsSync()) {
-      folder.createSync(recursive: true);
-    }
+    final folder = await StorageService.instance.appDataDir();
     return File('${folder.path}${Platform.pathSeparator}camera_export_settings.json');
   }
 
@@ -198,10 +215,7 @@ class ExportService {
     }
     try {
       final file = overrideFile ?? await _cameraSettingsFile();
-      if (!file.parent.existsSync()) {
-        file.parent.createSync(recursive: true);
-      }
-      file.writeAsStringSync(jsonEncode(settings.toJson()), flush: true);
+      _writeJsonAtomicSync(file, settings.toJson());
     } catch (_) {}
   }
 

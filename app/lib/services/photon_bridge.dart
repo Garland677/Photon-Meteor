@@ -28,6 +28,25 @@ typedef _PhotonFreeBytesDart = void Function(Pointer<Uint8>, int);
 typedef _PhotonSetBgThrottleNative = Void Function(Bool);
 typedef _PhotonSetBgThrottleDart = void Function(bool);
 
+typedef _PhotonDoubleExposureOpenNative = Pointer<Utf8> Function(Pointer<Utf8>, Pointer<Utf8>, Uint32, Int32, Int32);
+typedef _PhotonDoubleExposureOpenDart = Pointer<Utf8> Function(Pointer<Utf8>, Pointer<Utf8>, int, int, int);
+typedef _PhotonDoubleExposureCloseNative = Void Function();
+typedef _PhotonDoubleExposureCloseDart = void Function();
+typedef _PhotonDoubleExposureMergeNative = Pointer<Utf8> Function(Pointer<Utf8>, Pointer<Utf8>, Pointer<Utf8>, Pointer<Utf8>);
+typedef _PhotonDoubleExposureMergeDart = Pointer<Utf8> Function(Pointer<Utf8>, Pointer<Utf8>, Pointer<Utf8>, Pointer<Utf8>);
+typedef _PhotonReOpenNative = Pointer<Utf8> Function(Pointer<Utf8>, Uint32);
+typedef _PhotonReOpenDart = Pointer<Utf8> Function(Pointer<Utf8>, int);
+typedef _PhotonReUpdateCurveNative = Int32 Function(Pointer<Utf8>, Pointer<Utf8>);
+typedef _PhotonReUpdateCurveDart = int Function(Pointer<Utf8>, Pointer<Utf8>);
+typedef _PhotonReRenderPlateCurveNative = Pointer<Uint8> Function(Pointer<Utf8>, Pointer<Utf8>, Pointer<Utf8>, Pointer<Uint32>, Pointer<Uint32>, Pointer<Size>);
+typedef _PhotonReRenderPlateCurveDart = Pointer<Uint8> Function(Pointer<Utf8>, Pointer<Utf8>, Pointer<Utf8>, Pointer<Uint32>, Pointer<Uint32>, Pointer<Size>);
+typedef _PhotonReRenderGroupFilterNative = Pointer<Uint8> Function(Pointer<Utf8>, Pointer<Utf8>, Pointer<Utf8>, Pointer<Uint32>, Pointer<Uint32>, Pointer<Size>);
+typedef _PhotonReRenderGroupFilterDart = Pointer<Uint8> Function(Pointer<Utf8>, Pointer<Utf8>, Pointer<Utf8>, Pointer<Uint32>, Pointer<Uint32>, Pointer<Size>);
+typedef _PhotonReRenderGroupIsolatedNative = Pointer<Uint8> Function(Pointer<Utf8>, Pointer<Utf8>, Uint8, Pointer<Uint32>, Pointer<Uint32>, Pointer<Size>);
+typedef _PhotonReRenderGroupIsolatedDart = Pointer<Uint8> Function(Pointer<Utf8>, Pointer<Utf8>, int, Pointer<Uint32>, Pointer<Uint32>, Pointer<Size>);
+typedef _PhotonReExportNative = Pointer<Utf8> Function(Pointer<Utf8>, Pointer<Utf8>);
+typedef _PhotonReExportDart = Pointer<Utf8> Function(Pointer<Utf8>, Pointer<Utf8>);
+
 typedef _PhotonRenderPreviewNative = Pointer<Uint8> Function(
     Pointer<Utf8>, Pointer<Uint32>, Pointer<Uint32>, Pointer<Size>);
 typedef _PhotonRenderPreviewDart = Pointer<Uint8> Function(
@@ -323,9 +342,27 @@ class PhotonBridge {
   _PhotonExportDart? _exportPhotoFn;
   _PhotonThumbDart? _renderThumbFn;
   _PhotonMergeHdrDngBurstDart? _mergeHdrDngBurstFn;
+  _PhotonMergeHdrDngBurstDart? _mergeHdrJpegBurstFn;
+  _PhotonDoubleExposureOpenDart? _doubleExposureOpenFn;
+  _PhotonDoubleExposureCloseDart? _doubleExposureCloseFn;
+  _PhotonRenderPreviewDart? _doubleExposureRenderPreviewFn;
+  _PhotonDoubleExposureMergeDart? _doubleExposureMergeFn;
+  _PhotonReOpenDart? _reOpenFn;
+  _PhotonDoubleExposureCloseDart? _reCloseFn;
+  _PhotonReUpdateCurveDart? _reUpdatePlateCurveFn;
+  _PhotonRenderPreviewDart? _reRenderMainPreviewFn;
+  Pointer<Uint8> Function(Pointer<Utf8>, Pointer<Utf8>, Pointer<Utf8>, Pointer<Uint32>, Pointer<Uint32>, Pointer<Size>)?
+      _reRenderFilteredPreviewFn;
+  Pointer<Uint8> Function(Pointer<Utf8>, int, Pointer<Uint32>, Pointer<Uint32>, Pointer<Size>)?
+      _reRenderPlateThumbnailFn;
+  _PhotonReRenderPlateCurveDart? _reRenderPlateCurveRawFn;
+  _PhotonReRenderGroupFilterDart? _reRenderGroupFilterRawFn;
+  _PhotonReRenderGroupIsolatedDart? _reRenderGroupIsolatedFn;
+  _PhotonReExportDart? _reExportToPmdngFn;
   _PhotonFreeStringDart? _freeStringFn;
   _PhotonFreeBytesDart? _freeBytesFn;
   _PhotonSetBgThrottleDart? _setBgThrottleFn;
+  _PhotonSetBgThrottleDart? _setUiYieldModeFn;
 
   bool _initialized = false;
   String? _loadError;
@@ -346,6 +383,11 @@ class PhotonBridge {
       try {
         _setBgThrottleFn = _lib!
             .lookup<NativeFunction<_PhotonSetBgThrottleNative>>('photon_set_background_throttle')
+            .asFunction();
+      } catch (_) {}
+      try {
+        _setUiYieldModeFn = _lib!
+            .lookup<NativeFunction<_PhotonSetBgThrottleNative>>('photon_set_ui_yield_mode')
             .asFunction();
       } catch (_) {}
       _engineVersionFn = _lib!
@@ -394,6 +436,61 @@ class PhotonBridge {
       try {
         _mergeHdrDngBurstFn = _lib!
             .lookup<NativeFunction<_PhotonMergeHdrDngBurstNative>>('photon_merge_hdr_dng_burst')
+            .asFunction();
+        _mergeHdrJpegBurstFn = _lib!
+            .lookup<NativeFunction<_PhotonMergeHdrDngBurstNative>>('photon_merge_hdr_jpeg_burst_to_pmdng')
+            .asFunction();
+      } catch (_) {}
+      try {
+        _doubleExposureOpenFn = _lib!
+            .lookup<NativeFunction<_PhotonDoubleExposureOpenNative>>('photon_double_exposure_open_json')
+            .asFunction();
+        _doubleExposureCloseFn = _lib!
+            .lookup<NativeFunction<_PhotonDoubleExposureCloseNative>>('photon_double_exposure_close')
+            .asFunction();
+        _doubleExposureRenderPreviewFn = _lib!
+            .lookup<NativeFunction<_PhotonRenderPreviewNative>>('photon_double_exposure_render_preview_rgba')
+            .asFunction();
+        _doubleExposureMergeFn = _lib!
+            .lookup<NativeFunction<_PhotonDoubleExposureMergeNative>>('photon_double_exposure_merge_to_pmdng_json')
+            .asFunction();
+        _reOpenFn = _lib!
+            .lookup<NativeFunction<_PhotonReOpenNative>>('photon_re_open_json')
+            .asFunction();
+        _reCloseFn = _lib!
+            .lookup<NativeFunction<_PhotonDoubleExposureCloseNative>>('photon_re_close')
+            .asFunction();
+        _reUpdatePlateCurveFn = _lib!
+            .lookup<NativeFunction<_PhotonReUpdateCurveNative>>('photon_re_update_plate_curve_json')
+            .asFunction();
+        _reRenderMainPreviewFn = _lib!
+            .lookup<NativeFunction<_PhotonRenderPreviewNative>>('photon_re_render_main_preview_rgba')
+            .asFunction();
+        _reRenderFilteredPreviewFn = _lib!
+            .lookup<
+                NativeFunction<
+                    Pointer<Uint8> Function(
+                        Pointer<Utf8>, Pointer<Utf8>, Pointer<Utf8>, Pointer<Uint32>, Pointer<Uint32>, Pointer<Size>)>>(
+                'photon_re_render_filtered_preview_rgba')
+            .asFunction();
+        _reRenderPlateThumbnailFn = _lib!
+            .lookup<
+                NativeFunction<
+                    Pointer<Uint8> Function(
+                        Pointer<Utf8>, Uint32, Pointer<Uint32>, Pointer<Uint32>, Pointer<Size>)>>(
+                'photon_re_render_plate_thumbnail_rgba')
+            .asFunction();
+        _reRenderPlateCurveRawFn = _lib!
+            .lookup<NativeFunction<_PhotonReRenderPlateCurveNative>>('photon_re_render_plate_curve_raw_rgba')
+            .asFunction();
+        _reRenderGroupFilterRawFn = _lib!
+            .lookup<NativeFunction<_PhotonReRenderGroupFilterNative>>('photon_re_render_group_filter_raw_rgba')
+            .asFunction();
+        _reRenderGroupIsolatedFn = _lib!
+            .lookup<NativeFunction<_PhotonReRenderGroupIsolatedNative>>('photon_re_render_group_isolated_rgba')
+            .asFunction();
+        _reExportToPmdngFn = _lib!
+            .lookup<NativeFunction<_PhotonReExportNative>>('photon_re_export_to_pmdng_json')
             .asFunction();
       } catch (_) {}
       _renderOriginalFn = _lib!
@@ -462,6 +559,13 @@ class PhotonBridge {
     _ensureLoaded();
     try {
       _setBgThrottleFn?.call(enabled);
+    } catch (_) {}
+  }
+
+  void setUiYieldMode(bool enabled) {
+    _ensureLoaded();
+    try {
+      _setUiYieldModeFn?.call(enabled);
     } catch (_) {}
   }
 
@@ -926,6 +1030,372 @@ class PhotonBridge {
     }
   }
 
+  /// Round 149: Merge a non-RAW multi-frame JPEG HDR burst into a standard
+  /// Bayer Float32 `.pmdng` file.
+  Map<String, dynamic> mergeHdrJpegBurstToPmdng({
+    required List<String> framePaths,
+    required String outDngPath,
+    double maxExtendStops = 3.0,
+    List<double>? exposureProducts,
+  }) {
+    _ensureLoaded();
+    final fn = _mergeHdrJpegBurstFn;
+    if (fn == null) {
+      return {'ok': false, 'error': _loadError ?? 'native library unavailable'};
+    }
+    final payload = (exposureProducts != null && exposureProducts.length == framePaths.length)
+        ? jsonEncode({'paths': framePaths, 'exposure_products': exposureProducts})
+        : jsonEncode(framePaths);
+    final pathsPtr = payload.toNativeUtf8();
+    final outPtr = outDngPath.toNativeUtf8();
+    try {
+      final res = _takeCString(fn(pathsPtr, outPtr, maxExtendStops.clamp(1.0, 10.0)));
+      return jsonDecode(res) as Map<String, dynamic>;
+    } catch (e) {
+      return {'ok': false, 'error': e.toString()};
+    } finally {
+      calloc.free(pathsPtr);
+      calloc.free(outPtr);
+    }
+  }
+
+  Map<String, dynamic> doubleExposureOpen({
+    required String primaryPath,
+    required String secondaryPath,
+    int previewLongEdge = 1280,
+    int primaryQuarterTurns = 0,
+    int secondaryQuarterTurns = 0,
+  }) {
+    _ensureLoaded();
+    final fn = _doubleExposureOpenFn;
+    if (fn == null) {
+      return {'ok': false, 'error': _loadError ?? 'native library unavailable'};
+    }
+    final pPtr = primaryPath.toNativeUtf8();
+    final sPtr = secondaryPath.toNativeUtf8();
+    try {
+      final res = _takeCString(fn(
+        pPtr,
+        sPtr,
+        previewLongEdge.clamp(256, 2048),
+        primaryQuarterTurns,
+        secondaryQuarterTurns,
+      ));
+      return jsonDecode(res) as Map<String, dynamic>;
+    } catch (e) {
+      return {'ok': false, 'error': e.toString()};
+    } finally {
+      calloc.free(pPtr);
+      calloc.free(sPtr);
+    }
+  }
+
+  void doubleExposureClose() {
+    _ensureLoaded();
+    _doubleExposureCloseFn?.call();
+  }
+
+  RgbaFrame? doubleExposureRenderPreview(String paramsJson) {
+    _ensureLoaded();
+    final fn = _doubleExposureRenderPreviewFn;
+    final freeFn = _freeBytesFn;
+    if (fn == null || freeFn == null) return null;
+    final paramsPtr = paramsJson.toNativeUtf8();
+    final outW = calloc<Uint32>();
+    final outH = calloc<Uint32>();
+    final outLen = calloc<Size>();
+    Pointer<Uint8> ptr = nullptr;
+    try {
+      ptr = fn(paramsPtr, outW, outH, outLen);
+      final len = outLen.value;
+      final w = outW.value;
+      final h = outH.value;
+      if (ptr == nullptr || len == 0 || w == 0 || h == 0) return null;
+      final copy = Uint8List.fromList(ptr.asTypedList(len));
+      freeFn(ptr, len);
+      ptr = nullptr;
+      return RgbaFrame(width: w, height: h, bytes: copy);
+    } finally {
+      if (ptr != nullptr) {
+        freeFn(ptr, outLen.value);
+      }
+      calloc.free(paramsPtr);
+      calloc.free(outW);
+      calloc.free(outH);
+      calloc.free(outLen);
+    }
+  }
+
+  Map<String, dynamic> doubleExposureMergeToPmdng({
+    required String primaryPath,
+    required String secondaryPath,
+    required String outputPath,
+    required String paramsJson,
+  }) {
+    _ensureLoaded();
+    final fn = _doubleExposureMergeFn;
+    if (fn == null) {
+      return {'ok': false, 'error': _loadError ?? 'native library unavailable'};
+    }
+    final pPtr = primaryPath.toNativeUtf8();
+    final sPtr = secondaryPath.toNativeUtf8();
+    final oPtr = outputPath.toNativeUtf8();
+    final paramsPtr = paramsJson.toNativeUtf8();
+    try {
+      final res = _takeCString(fn(pPtr, sPtr, oPtr, paramsPtr));
+      return jsonDecode(res) as Map<String, dynamic>;
+    } catch (e) {
+      return {'ok': false, 'error': e.toString()};
+    } finally {
+      calloc.free(pPtr);
+      calloc.free(sPtr);
+      calloc.free(oPtr);
+      calloc.free(paramsPtr);
+    }
+  }
+
+  Map<String, dynamic> reOpen({
+    required String projectJson,
+    int previewLongEdge = 1280,
+  }) {
+    _ensureLoaded();
+    final fn = _reOpenFn;
+    if (fn == null) return {'ok': false, 'error': 'photon_re_open_json missing'};
+    final pProj = projectJson.toNativeUtf8();
+    try {
+      final resPtr = fn(pProj, previewLongEdge);
+      final str = _takeCString(resPtr);
+      return Map<String, dynamic>.from(jsonDecode(str) as Map);
+    } finally {
+      calloc.free(pProj);
+    }
+  }
+
+  void reClose() {
+    _ensureLoaded();
+    _reCloseFn?.call();
+  }
+
+  bool reUpdatePlateCurve({
+    required String plateId,
+    required String curveJson,
+  }) {
+    _ensureLoaded();
+    final fn = _reUpdatePlateCurveFn;
+    if (fn == null) return false;
+    final pId = plateId.toNativeUtf8();
+    final pCurve = curveJson.toNativeUtf8();
+    try {
+      return fn(pId, pCurve) != 0;
+    } finally {
+      calloc.free(pId);
+      calloc.free(pCurve);
+    }
+  }
+
+  RgbaFrame? reRenderFilteredPreview({
+    required String projectJson,
+    String? soloPlateId,
+    String? stopPlateId,
+  }) {
+    _ensureLoaded();
+    final fn = _reRenderFilteredPreviewFn;
+    if (fn == null) return reRenderMainPreview(projectJson);
+    final pProj = projectJson.toNativeUtf8();
+    final pSolo = (soloPlateId ?? '').toNativeUtf8();
+    final pStop = (stopPlateId ?? '').toNativeUtf8();
+    final outW = calloc<Uint32>();
+    final outH = calloc<Uint32>();
+    final outLen = calloc<Size>();
+    try {
+      final ptr = fn(pProj, pSolo, pStop, outW, outH, outLen);
+      if (ptr == nullptr) return null;
+      final w = outW.value;
+      final h = outH.value;
+      final len = outLen.value;
+      final bytes = Uint8List.fromList(ptr.asTypedList(len));
+      _freeBytesFn!(ptr, len);
+      return RgbaFrame(width: w, height: h, bytes: bytes);
+    } finally {
+      calloc.free(pProj);
+      calloc.free(pSolo);
+      calloc.free(pStop);
+      calloc.free(outW);
+      calloc.free(outH);
+      calloc.free(outLen);
+    }
+  }
+
+  RgbaFrame? reRenderPlateThumbnail({
+    required String plateId,
+    int size = 72,
+  }) {
+    _ensureLoaded();
+    final fn = _reRenderPlateThumbnailFn;
+    if (fn == null) return null;
+    final pId = plateId.toNativeUtf8();
+    final outW = calloc<Uint32>();
+    final outH = calloc<Uint32>();
+    final outLen = calloc<Size>();
+    try {
+      final ptr = fn(pId, size, outW, outH, outLen);
+      if (ptr == nullptr) return null;
+      final w = outW.value;
+      final h = outH.value;
+      final len = outLen.value;
+      final bytes = Uint8List.fromList(ptr.asTypedList(len));
+      _freeBytesFn!(ptr, len);
+      return RgbaFrame(width: w, height: h, bytes: bytes);
+    } finally {
+      calloc.free(pId);
+      calloc.free(outW);
+      calloc.free(outH);
+      calloc.free(outLen);
+    }
+  }
+
+  RgbaFrame? reRenderMainPreview(String projectJson) {
+    _ensureLoaded();
+    final fn = _reRenderMainPreviewFn;
+    if (fn == null) return null;
+    final pProj = projectJson.toNativeUtf8();
+    final outW = calloc<Uint32>();
+    final outH = calloc<Uint32>();
+    final outLen = calloc<Size>();
+    try {
+      final ptr = fn(pProj, outW, outH, outLen);
+      if (ptr == nullptr) return null;
+      final w = outW.value;
+      final h = outH.value;
+      final len = outLen.value;
+      final bytes = Uint8List.fromList(ptr.asTypedList(len));
+      _freeBytesFn!(ptr, len);
+      return RgbaFrame(width: w, height: h, bytes: bytes);
+    } finally {
+      calloc.free(pProj);
+      calloc.free(outW);
+      calloc.free(outH);
+      calloc.free(outLen);
+    }
+  }
+
+  RgbaFrame? reRenderPlateCurveRaw({
+    required String projectJson,
+    required String plateId,
+    required String curveJson,
+  }) {
+    _ensureLoaded();
+    final fn = _reRenderPlateCurveRawFn;
+    if (fn == null) return null;
+    final pProj = projectJson.toNativeUtf8();
+    final pId = plateId.toNativeUtf8();
+    final pCurve = curveJson.toNativeUtf8();
+    final outW = calloc<Uint32>();
+    final outH = calloc<Uint32>();
+    final outLen = calloc<Size>();
+    try {
+      final ptr = fn(pProj, pId, pCurve, outW, outH, outLen);
+      if (ptr == nullptr) return null;
+      final w = outW.value;
+      final h = outH.value;
+      final len = outLen.value;
+      final bytes = Uint8List.fromList(ptr.asTypedList(len));
+      _freeBytesFn!(ptr, len);
+      return RgbaFrame(width: w, height: h, bytes: bytes);
+    } finally {
+      calloc.free(pProj);
+      calloc.free(pId);
+      calloc.free(pCurve);
+      calloc.free(outW);
+      calloc.free(outH);
+      calloc.free(outLen);
+    }
+  }
+
+  RgbaFrame? reRenderGroupIsolated({
+    required String projectJson,
+    required String groupId,
+    bool applyMasks = true,
+  }) {
+    _ensureLoaded();
+    final fn = _reRenderGroupIsolatedFn;
+    if (fn == null) return null;
+    final pProj = projectJson.toNativeUtf8();
+    final pGroup = groupId.toNativeUtf8();
+    final outW = calloc<Uint32>();
+    final outH = calloc<Uint32>();
+    final outLen = calloc<Size>();
+    try {
+      final ptr = fn(pProj, pGroup, applyMasks ? 1 : 0, outW, outH, outLen);
+      if (ptr == nullptr) return null;
+      final w = outW.value;
+      final h = outH.value;
+      final len = outLen.value;
+      final bytes = Uint8List.fromList(ptr.asTypedList(len));
+      _freeBytesFn!(ptr, len);
+      return RgbaFrame(width: w, height: h, bytes: bytes);
+    } finally {
+      calloc.free(pProj);
+      calloc.free(pGroup);
+      calloc.free(outW);
+      calloc.free(outH);
+      calloc.free(outLen);
+    }
+  }
+
+  RgbaFrame? reRenderGroupFilterRaw({
+    required String projectJson,
+    required String groupId,
+    required String curveJson,
+  }) {
+    _ensureLoaded();
+    final fn = _reRenderGroupFilterRawFn;
+    if (fn == null) return null;
+    final pProj = projectJson.toNativeUtf8();
+    final pGroup = groupId.toNativeUtf8();
+    final pCurve = curveJson.toNativeUtf8();
+    final outW = calloc<Uint32>();
+    final outH = calloc<Uint32>();
+    final outLen = calloc<Size>();
+    try {
+      final ptr = fn(pProj, pGroup, pCurve, outW, outH, outLen);
+      if (ptr == nullptr) return null;
+      final w = outW.value;
+      final h = outH.value;
+      final len = outLen.value;
+      final bytes = Uint8List.fromList(ptr.asTypedList(len));
+      _freeBytesFn!(ptr, len);
+      return RgbaFrame(width: w, height: h, bytes: bytes);
+    } finally {
+      calloc.free(pProj);
+      calloc.free(pGroup);
+      calloc.free(pCurve);
+      calloc.free(outW);
+      calloc.free(outH);
+      calloc.free(outLen);
+    }
+  }
+
+  Map<String, dynamic> reExportToPmdng({
+    required String projectJson,
+    required String outputPath,
+  }) {
+    _ensureLoaded();
+    final fn = _reExportToPmdngFn;
+    if (fn == null) return {'ok': false, 'error': 'photon_re_export_to_pmdng_json missing'};
+    final pProj = projectJson.toNativeUtf8();
+    final pOut = outputPath.toNativeUtf8();
+    try {
+      final resPtr = fn(pProj, pOut);
+      final str = _takeCString(resPtr);
+      return Map<String, dynamic>.from(jsonDecode(str) as Map);
+    } finally {
+      calloc.free(pProj);
+      calloc.free(pOut);
+    }
+  }
+
+
   Map<String, dynamic> renderThumbnailPng({
     required String srcPath,
     required String docJson,
@@ -1189,6 +1659,221 @@ class PhotonWorker {
     return Map<String, dynamic>.from(res);
   }
 
+  Future<Map<String, dynamic>> mergeHdrJpegBurstToPmdng({
+    required List<String> framePaths,
+    required String outDngPath,
+    double maxExtendStops = 3.0,
+    List<double>? exposureProducts,
+  }) async {
+    final res = await _call<Map<Object?, Object?>>('merge_hdr_jpeg_burst_to_pmdng', {
+      'framePaths': framePaths,
+      'outDngPath': outDngPath,
+      'maxExtendStops': maxExtendStops,
+      if (exposureProducts != null) 'exposureProducts': exposureProducts,
+    });
+    return Map<String, dynamic>.from(res);
+  }
+
+  Future<Map<String, dynamic>> doubleExposureOpen({
+    required String primaryPath,
+    required String secondaryPath,
+    int previewLongEdge = 1280,
+    int primaryQuarterTurns = 0,
+    int secondaryQuarterTurns = 0,
+  }) async {
+    final res = await _call<Map<Object?, Object?>>('de_open', {
+      'primaryPath': primaryPath,
+      'secondaryPath': secondaryPath,
+      'previewLongEdge': previewLongEdge,
+      'primaryQuarterTurns': primaryQuarterTurns,
+      'secondaryQuarterTurns': secondaryQuarterTurns,
+    });
+    return Map<String, dynamic>.from(res);
+  }
+
+  Future<void> doubleExposureClose() async {
+    await _call<Object?>('de_close', const {});
+  }
+
+  Future<RgbaFrame?> doubleExposureRenderPreview(String paramsJson) async {
+    final res = await _call<Map<Object?, Object?>?>('de_render_preview', {
+      'paramsJson': paramsJson,
+    });
+    if (res == null) return null;
+    final ttd = res['rgba'] as TransferableTypedData?;
+    if (ttd == null) return null;
+    return RgbaFrame(
+      width: res['w'] as int,
+      height: res['h'] as int,
+      bytes: ttd.materialize().asUint8List(),
+    );
+  }
+
+  Future<Map<String, dynamic>> doubleExposureMergeToPmdng({
+    required String primaryPath,
+    required String secondaryPath,
+    required String outputPath,
+    required String paramsJson,
+  }) async {
+    final res = await _call<Map<Object?, Object?>>('de_merge_pmdng', {
+      'primaryPath': primaryPath,
+      'secondaryPath': secondaryPath,
+      'outputPath': outputPath,
+      'paramsJson': paramsJson,
+    });
+    return Map<String, dynamic>.from(res);
+  }
+
+  Future<Map<String, dynamic>> reOpen({
+    required String projectJson,
+    int previewLongEdge = 1280,
+  }) async {
+    final res = await _call<Map<Object?, Object?>>('re_open', {
+      'projectJson': projectJson,
+      'previewLongEdge': previewLongEdge,
+    });
+    return Map<String, dynamic>.from(res);
+  }
+
+  Future<void> reClose() async {
+    await _call<Object?>('re_close', const {});
+  }
+
+  Future<bool> reUpdatePlateCurve({
+    required String plateId,
+    required String curveJson,
+  }) async {
+    final res = await _call<Object?>('re_update_plate_curve', {
+      'plateId': plateId,
+      'curveJson': curveJson,
+    });
+    return res == true;
+  }
+
+  Future<RgbaFrame?> reRenderFilteredPreview({
+    required String projectJson,
+    String? soloPlateId,
+    String? stopPlateId,
+  }) async {
+    final res = await _call<Map<Object?, Object?>?>('re_render_filtered_preview', {
+      'projectJson': projectJson,
+      'soloPlateId': soloPlateId,
+      'stopPlateId': stopPlateId,
+    });
+    if (res == null) return null;
+    final ttd = res['rgba'] as TransferableTypedData?;
+    if (ttd == null) return null;
+    return RgbaFrame(
+      width: res['w'] as int,
+      height: res['h'] as int,
+      bytes: ttd.materialize().asUint8List(),
+    );
+  }
+
+  Future<RgbaFrame?> reRenderPlateThumbnail({
+    required String plateId,
+    int size = 72,
+  }) async {
+    final res = await _call<Map<Object?, Object?>?>('re_render_plate_thumbnail', {
+      'plateId': plateId,
+      'size': size,
+    });
+    if (res == null) return null;
+    final ttd = res['rgba'] as TransferableTypedData?;
+    if (ttd == null) return null;
+    return RgbaFrame(
+      width: res['w'] as int,
+      height: res['h'] as int,
+      bytes: ttd.materialize().asUint8List(),
+    );
+  }
+
+  Future<RgbaFrame?> reRenderMainPreview(String projectJson) async {
+    final res = await _call<Map<Object?, Object?>?>('re_render_main_preview', {
+      'projectJson': projectJson,
+    });
+    if (res == null) return null;
+    final ttd = res['rgba'] as TransferableTypedData?;
+    if (ttd == null) return null;
+    return RgbaFrame(
+      width: res['w'] as int,
+      height: res['h'] as int,
+      bytes: ttd.materialize().asUint8List(),
+    );
+  }
+
+  Future<RgbaFrame?> reRenderPlateCurveRaw({
+    required String projectJson,
+    required String plateId,
+    required String curveJson,
+  }) async {
+    final res = await _call<Map<Object?, Object?>?>('re_render_plate_curve_raw', {
+      'projectJson': projectJson,
+      'plateId': plateId,
+      'curveJson': curveJson,
+    });
+    if (res == null) return null;
+    final ttd = res['rgba'] as TransferableTypedData?;
+    if (ttd == null) return null;
+    return RgbaFrame(
+      width: res['w'] as int,
+      height: res['h'] as int,
+      bytes: ttd.materialize().asUint8List(),
+    );
+  }
+
+  Future<RgbaFrame?> reRenderGroupIsolated({
+    required String projectJson,
+    required String groupId,
+    bool applyMasks = true,
+  }) async {
+    final res = await _call<Map<Object?, Object?>?>('re_render_group_isolated', {
+      'projectJson': projectJson,
+      'groupId': groupId,
+      'applyMasks': applyMasks,
+    });
+    if (res == null) return null;
+    final ttd = res['rgba'] as TransferableTypedData?;
+    if (ttd == null) return null;
+    return RgbaFrame(
+      width: res['w'] as int,
+      height: res['h'] as int,
+      bytes: ttd.materialize().asUint8List(),
+    );
+  }
+
+  Future<RgbaFrame?> reRenderGroupFilterRaw({
+    required String projectJson,
+    required String groupId,
+    required String curveJson,
+  }) async {
+    final res = await _call<Map<Object?, Object?>?>('re_render_group_filter_raw', {
+      'projectJson': projectJson,
+      'groupId': groupId,
+      'curveJson': curveJson,
+    });
+    if (res == null) return null;
+    final ttd = res['rgba'] as TransferableTypedData?;
+    if (ttd == null) return null;
+    return RgbaFrame(
+      width: res['w'] as int,
+      height: res['h'] as int,
+      bytes: ttd.materialize().asUint8List(),
+    );
+  }
+
+  Future<Map<String, dynamic>> reExportToPmdng({
+    required String projectJson,
+    required String outputPath,
+  }) async {
+    final res = await _call<Map<Object?, Object?>>('re_export_pmdng', {
+      'projectJson': projectJson,
+      'outputPath': outputPath,
+    });
+    return Map<String, dynamic>.from(res);
+  }
+
+
   Future<Map<String, dynamic>> exportPhoto({
     required String srcPath,
     required String docJson,
@@ -1359,6 +2044,153 @@ void _photonWorkerEntry(SendPort mainPort) {
                 ?.whereType<num>()
                 .map((e) => e.toDouble())
                 .toList(),
+          );
+          break;
+        case 'merge_hdr_jpeg_burst_to_pmdng':
+          result = PhotonBridge.instance.mergeHdrJpegBurstToPmdng(
+            framePaths: (args['framePaths'] as List<dynamic>).map((e) => e.toString()).toList(),
+            outDngPath: args['outDngPath'] as String,
+            maxExtendStops: (args['maxExtendStops'] as num?)?.toDouble() ?? 3.0,
+            exposureProducts: (args['exposureProducts'] as List<dynamic>?)
+                ?.whereType<num>()
+                .map((e) => e.toDouble())
+                .toList(),
+          );
+          break;
+        case 'de_open':
+          result = PhotonBridge.instance.doubleExposureOpen(
+            primaryPath: args['primaryPath'] as String,
+            secondaryPath: args['secondaryPath'] as String,
+            previewLongEdge: args['previewLongEdge'] as int? ?? 1280,
+            primaryQuarterTurns: args['primaryQuarterTurns'] as int? ?? 0,
+            secondaryQuarterTurns: args['secondaryQuarterTurns'] as int? ?? 0,
+          );
+          break;
+        case 'de_close':
+          PhotonBridge.instance.doubleExposureClose();
+          result = true;
+          break;
+        case 'de_render_preview':
+          final deFrame = PhotonBridge.instance.doubleExposureRenderPreview(
+            args['paramsJson'] as String,
+          );
+          result = deFrame == null
+              ? null
+              : {
+                  'w': deFrame.width,
+                  'h': deFrame.height,
+                  'rgba': TransferableTypedData.fromList([deFrame.bytes]),
+                };
+          break;
+        case 'de_merge_pmdng':
+          result = PhotonBridge.instance.doubleExposureMergeToPmdng(
+            primaryPath: args['primaryPath'] as String,
+            secondaryPath: args['secondaryPath'] as String,
+            outputPath: args['outputPath'] as String,
+            paramsJson: args['paramsJson'] as String,
+          );
+          break;
+        case 're_open':
+          result = PhotonBridge.instance.reOpen(
+            projectJson: args['projectJson'] as String,
+            previewLongEdge: args['previewLongEdge'] as int? ?? 1280,
+          );
+          break;
+        case 're_close':
+          PhotonBridge.instance.reClose();
+          result = true;
+          break;
+        case 're_update_plate_curve':
+          result = PhotonBridge.instance.reUpdatePlateCurve(
+            plateId: args['plateId'] as String,
+            curveJson: args['curveJson'] as String,
+          );
+          break;
+        case 're_render_filtered_preview':
+          final reFiltFrame = PhotonBridge.instance.reRenderFilteredPreview(
+            projectJson: args['projectJson'] as String,
+            soloPlateId: args['soloPlateId'] as String?,
+            stopPlateId: args['stopPlateId'] as String?,
+          );
+          result = reFiltFrame == null
+              ? null
+              : {
+                  'w': reFiltFrame.width,
+                  'h': reFiltFrame.height,
+                  'rgba': TransferableTypedData.fromList([reFiltFrame.bytes]),
+                };
+          break;
+        case 're_render_plate_thumbnail':
+          final reThumbFrame = PhotonBridge.instance.reRenderPlateThumbnail(
+            plateId: args['plateId'] as String,
+            size: (args['size'] as int?) ?? 72,
+          );
+          result = reThumbFrame == null
+              ? null
+              : {
+                  'w': reThumbFrame.width,
+                  'h': reThumbFrame.height,
+                  'rgba': TransferableTypedData.fromList([reThumbFrame.bytes]),
+                };
+          break;
+        case 're_render_main_preview':
+          final reMainFrame = PhotonBridge.instance.reRenderMainPreview(
+            args['projectJson'] as String,
+          );
+          result = reMainFrame == null
+              ? null
+              : {
+                  'w': reMainFrame.width,
+                  'h': reMainFrame.height,
+                  'rgba': TransferableTypedData.fromList([reMainFrame.bytes]),
+                };
+          break;
+        case 're_render_plate_curve_raw':
+          final rePlateFrame = PhotonBridge.instance.reRenderPlateCurveRaw(
+            projectJson: args['projectJson'] as String,
+            plateId: args['plateId'] as String,
+            curveJson: args['curveJson'] as String,
+          );
+          result = rePlateFrame == null
+              ? null
+              : {
+                  'w': rePlateFrame.width,
+                  'h': rePlateFrame.height,
+                  'rgba': TransferableTypedData.fromList([rePlateFrame.bytes]),
+                };
+          break;
+        case 're_render_group_isolated':
+          final reIsoFrame = PhotonBridge.instance.reRenderGroupIsolated(
+            projectJson: args['projectJson'] as String,
+            groupId: args['groupId'] as String,
+            applyMasks: args['applyMasks'] as bool? ?? true,
+          );
+          result = reIsoFrame == null
+              ? null
+              : {
+                  'w': reIsoFrame.width,
+                  'h': reIsoFrame.height,
+                  'rgba': TransferableTypedData.fromList([reIsoFrame.bytes]),
+                };
+          break;
+        case 're_render_group_filter_raw':
+          final reGroupFrame = PhotonBridge.instance.reRenderGroupFilterRaw(
+            projectJson: args['projectJson'] as String,
+            groupId: args['groupId'] as String,
+            curveJson: args['curveJson'] as String,
+          );
+          result = reGroupFrame == null
+              ? null
+              : {
+                  'w': reGroupFrame.width,
+                  'h': reGroupFrame.height,
+                  'rgba': TransferableTypedData.fromList([reGroupFrame.bytes]),
+                };
+          break;
+        case 're_export_pmdng':
+          result = PhotonBridge.instance.reExportToPmdng(
+            projectJson: args['projectJson'] as String,
+            outputPath: args['outputPath'] as String,
           );
           break;
         case 'export':

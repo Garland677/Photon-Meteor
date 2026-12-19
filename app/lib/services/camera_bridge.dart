@@ -112,6 +112,7 @@ class CameraCaptureResult {
     required this.readablePath,
     required this.displayName,
     required this.isRaw,
+    this.isJpegHdrToRaw = false,
     required this.width,
     required this.height,
     this.deviceOrientation = 0,
@@ -129,6 +130,7 @@ class CameraCaptureResult {
   final String readablePath;
   final String displayName;
   final bool isRaw;
+  final bool isJpegHdrToRaw;
   final int width;
   final int height;
   final int deviceOrientation;
@@ -146,6 +148,7 @@ class CameraCaptureResult {
         readablePath: map['readablePath']?.toString() ?? '',
         displayName: map['displayName']?.toString() ?? '',
         isRaw: map['isRaw'] as bool? ?? false,
+        isJpegHdrToRaw: map['isJpegHdrToRaw'] as bool? ?? false,
         width: (map['width'] as num?)?.toInt() ?? 0,
         height: (map['height'] as num?)?.toInt() ?? 0,
         deviceOrientation: (map['deviceOrientation'] as num?)?.toInt() ?? 0,
@@ -376,6 +379,39 @@ class CameraBridge {
     } catch (_) {}
   }
 
+  Future<bool> canWriteSystemSettings() async {
+    if (!_isAndroid) return true;
+    try {
+      final ok = await _channel.invokeMethod<bool>('canWriteSystemSettings');
+      return ok ?? false;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  Future<bool> requestWriteSystemSettingsPermission() async {
+    if (!_isAndroid) return true;
+    try {
+      final ok = await _channel.invokeMethod<bool>('requestWriteSystemSettingsPermission');
+      return ok ?? false;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  Future<void> setScreenFillLightBrightness({
+    double? level,
+    bool restore = false,
+  }) async {
+    if (!_isAndroid) return;
+    try {
+      await _channel.invokeMethod('setScreenFillLightBrightness', {
+        'restore': restore,
+        if (level != null) 'level': level.clamp(0.0, 1.0),
+      });
+    } catch (_) {}
+  }
+
   Future<void> unlockAfAe() async {
     if (!Platform.isAndroid) return;
     try {
@@ -415,6 +451,48 @@ class CameraBridge {
       return ok ?? false;
     } catch (_) {
       return false;
+    }
+  }
+
+  /// Round 149: Commit a newly synthesized `.pmdng` (from a non-RAW JPEG HDR burst)
+  /// to `Documents/PMCamera/` via MediaStore and return its `content://` URI.
+  Future<String> commitMergedPmdngToMediaStore({
+    required String srcPath,
+    required String displayName,
+    int? captureTimestampMs,
+  }) async {
+    if (!_isAndroid || srcPath.isEmpty || displayName.isEmpty) return '';
+    try {
+      final uri = await _channel.invokeMethod<String>('commitMergedPmdngToMediaStore', {
+        'localPath': srcPath,
+        'fileName': displayName,
+        if (captureTimestampMs != null && captureTimestampMs > 0)
+          'captureTimestampMs': captureTimestampMs,
+      });
+      return uri ?? '';
+    } catch (_) {
+      return '';
+    }
+  }
+
+  /// Round 151: Commit the cached 0EV fallback `.jpg` to `Pictures/PMCamera/` via MediaStore
+  /// ONLY when multi-frame JPEG HDR -> `.pmdng` synthesis fails.
+  Future<String> commitFallbackJpegToMediaStore({
+    required String srcPath,
+    required String displayName,
+    int? captureTimestampMs,
+  }) async {
+    if (!_isAndroid || srcPath.isEmpty || displayName.isEmpty) return '';
+    try {
+      final uri = await _channel.invokeMethod<String>('commitFallbackJpegToMediaStore', {
+        'localPath': srcPath,
+        'fileName': displayName,
+        if (captureTimestampMs != null && captureTimestampMs > 0)
+          'captureTimestampMs': captureTimestampMs,
+      });
+      return uri ?? '';
+    } catch (_) {
+      return '';
     }
   }
 
@@ -478,10 +556,13 @@ class CameraBridge {
     } catch (_) {}
   }
 
-  Future<void> setSubpreviewFps(int fps) async {
+  Future<void> setSubpreviewFps(int fps, {int? targetShortSide}) async {
     if (!Platform.isAndroid) return;
     try {
-      await _channel.invokeMethod('setSubpreviewFps', {'fps': fps.clamp(5, 15)});
+      await _channel.invokeMethod('setSubpreviewFps', {
+        'fps': fps.clamp(5, 15),
+        if (targetShortSide != null) 'targetShortSide': targetShortSide,
+      });
     } catch (_) {}
   }
 
@@ -583,6 +664,27 @@ class CameraBridge {
     try {
       final raw = await _channel.invokeMethod<Map<dynamic, dynamic>>('saveDiagnosticsReport', {
         'report': report,
+        if (fileName != null) 'fileName': fileName,
+      });
+      if (raw == null) return null;
+      return raw.map((k, v) => MapEntry(k.toString(), v));
+    } catch (e) {
+      return {'ok': false, 'error': e.toString()};
+    }
+  }
+
+  Future<Map<String, dynamic>?> saveDebugBundleZip({
+    required List<String> filePaths,
+    required String reportText,
+    required String diagJson,
+    String? fileName,
+  }) async {
+    if (!Platform.isAndroid) return null;
+    try {
+      final raw = await _channel.invokeMethod<Map<dynamic, dynamic>>('saveDebugBundleZip', {
+        'filePaths': filePaths,
+        'reportText': reportText,
+        'diagJson': diagJson,
         if (fileName != null) 'fileName': fileName,
       });
       if (raw == null) return null;

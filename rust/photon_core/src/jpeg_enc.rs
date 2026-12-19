@@ -94,7 +94,21 @@ fn scale_qtable(base: &[u8; 64], quality: u8) -> [u8; 64] {
     let scale = if q < 50 { 5000 / q } else { 200 - q * 2 };
     let mut out = [0_u8; 64];
     for i in 0..64 {
-        let v = ((base[i] as u32 * scale + 50) / 100).clamp(1, 255) as u8;
+        let row = i / 8;
+        let col = i % 8;
+        let freq = row + col;
+        let base_scaled = (base[i] as f32 * scale as f32) / 100.0;
+        // Psychovisual high-frequency weighting (MozJPEG-inspired): keep DC & structural
+        // low/mid frequencies (u+v <= 3) untouched for razor-sharp edges, while gently
+        // increasing high-frequency diagonal steps (u+v >= 4) so high-Q (e.g. Q=97) exports
+        // do not waste 2-3x bitrate encoding invisible per-pixel RAW shot noise.
+        let psy_boost = if freq <= 3 || q >= 100 {
+            1.0_f32
+        } else {
+            let df = (freq - 3) as f32;
+            1.0 + 0.10 * df.powf(1.45)
+        };
+        let v = (base_scaled * psy_boost).round().clamp(1.0, 255.0) as u8;
         out[i] = v;
     }
     out
@@ -128,9 +142,23 @@ fn fdct_quant_zigzag(block: &[f32; 64], inv_q: &[f32; 64]) -> [i16; 64] {
         coeff[u * 8..u * 8 + 8].copy_from_slice(&t[u]);
     }
     let mut zz = [0_i16; 64];
-    for k in 0..64 {
+    zz[0] = (coeff[0] * inv_q[0]).round().clamp(-32767.0, 32767.0) as i16;
+    for k in 1..64 {
         let idx = ZIGZAG[k];
-        zz[k] = (coeff[idx] * inv_q[idx]).round().clamp(-32767.0, 32767.0) as i16;
+        let v = coeff[idx] * inv_q[idx];
+        // Gentle frequency-weighted dead-zone on mid/high AC coefficients (k > 5):
+        // suppresses sub-threshold +/-1 random sensor noise while leaving real edges intact.
+        let dz = if k <= 5 {
+            0.0_f32
+        } else {
+            ((k - 5) as f32 / 58.0) * 0.28
+        };
+        let qv = if v.abs() < 0.5 + dz {
+            0.0_f32
+        } else {
+            v.round()
+        };
+        zz[k] = qv.clamp(-32767.0, 32767.0) as i16;
     }
     zz
 }
@@ -1099,5 +1127,40 @@ mod tests {
         mse /= (w * h * 3) as f64;
         let psnr = 10.0 * (255.0_f64 * 255.0 / mse.max(1e-6)).log10();
         assert!(psnr > 34.0, "DRI parallel JPEG PSNR degraded: {psnr:.2} dB");
+    }
+
+    #[test]
+    fn round148_psychovisual_q97_tames_raw_shot_noise_while_keeping_high_psnr() {
+        let w = 256_u32;
+        let h = 256_u32;
+        let mut rgba = Vec::with_capacity((w * h * 4) as usize);
+        let mut rng: u32 = 0x1234_5678;
+        for y in 0..h {
+            for x in 0..w {
+                rng = rng.wrapping_mul(1664525).wrapping_add(1013904223);
+                let n = ((rng >> 24) as i32 % 7) - 3; // +/-3/255 realistic RAW shot noise
+                let base_r = ((x * 220) / w) as i32 + 15;
+                let base_g = ((y * 220) / h) as i32 + 15;
+                let base_b = 140;
+                rgba.push((base_r + n).clamp(0, 255) as u8);
+                rgba.push((base_g + n).clamp(0, 255) as u8);
+                rgba.push((base_b + n).clamp(0, 255) as u8);
+                rgba.push(255);
+            }
+        }
+        let jpg97 = encode_rgb8_420_optimized(w, h, &rgba, 97).unwrap();
+        let bpp = (jpg97.len() as f64 * 8.0) / (w as f64 * h as f64);
+        let dec = image::load_from_memory(&jpg97).expect("valid Q97 JPEG").to_rgb8();
+        let mut mse = 0.0_f64;
+        for (px, orig) in dec.pixels().zip(rgba.chunks_exact(4)) {
+            for c in 0..3 {
+                let d = px.0[c] as f64 - orig[c] as f64;
+                mse += d * d;
+            }
+        }
+        mse /= (w * h * 3) as f64;
+        let psnr = 10.0 * (255.0_f64 * 255.0 / mse.max(1e-6)).log10();
+        assert!(psnr > 40.0, "Q97 psychovisual PSNR must stay high (>40 dB), got {psnr:.2} dB");
+        assert!(bpp < 3.6, "Q97 noisy photo bitrate should stay compact (<3.6 bpp), got {bpp:.2} bpp");
     }
 }

@@ -4,6 +4,7 @@ import 'dart:math' as math;
 import 'dart:ui' as ui;
 
 import 'package:flutter/material.dart';
+import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
 
 import '../l10n/app_localizations.dart';
@@ -78,6 +79,7 @@ class CameraPage extends StatefulWidget {
     this.swapPreviews,
     this.onSubpreviewFpsChanged,
     this.onSwapPreviewsChanged,
+    this.doubleExposureOverlayImage,
   });
 
   final PhotoLibraryItem? latestItem;
@@ -91,6 +93,28 @@ class CameraPage extends StatefulWidget {
   final bool? swapPreviews;
   final ValueChanged<int>? onSubpreviewFpsChanged;
   final ValueChanged<bool>? onSwapPreviewsChanged;
+  /// Optional preview-resolution reference image overlaid at 50% opacity on main preview
+  /// for Double Exposure assist shooting. Ownership is transferred to CameraPage (disposed on exit).
+  final ui.Image? doubleExposureOverlayImage;
+
+  /// Resolves RotatedBox quarterTurns for Double Exposure assist overlay:
+  /// - Portrait photo stays portrait (0° upright when deg==0, 180° inverted when deg==180).
+  /// - Landscape photo stays landscape (270° CW when deg==90 right-edge-down, 90° CW when deg==270 left-edge-down).
+  @visibleForTesting
+  static int resolveDoubleExposureQuarterTurns({
+    required bool isLandscapePhoto,
+    required int deviceOrientationDeg,
+    required int lastQuarterTurns,
+  }) {
+    if (isLandscapePhoto) {
+      if (deviceOrientationDeg == 90) return 3;
+      if (deviceOrientationDeg == 270) return 1;
+      return lastQuarterTurns == 3 ? 3 : 1;
+    }
+    if (deviceOrientationDeg == 180) return 2;
+    if (deviceOrientationDeg == 0) return 0;
+    return lastQuarterTurns == 2 ? 2 : 0;
+  }
 
   /// Computes the Restore-stage exposure compensation (in EV) so that under
   /// `InputMeteringMode.sceneAverage` (which normalizes linear mean luminance to 0.184),
@@ -123,7 +147,7 @@ class CameraPage extends StatefulWidget {
   State<CameraPage> createState() => _CameraPageState();
 }
 
-class _CameraPageState extends State<CameraPage> with WidgetsBindingObserver, SingleTickerProviderStateMixin {
+class _CameraPageState extends State<CameraPage> with WidgetsBindingObserver, TickerProviderStateMixin {
   CameraSessionInfo? _session;
   String? _cameraError;
   bool _opening = false;
@@ -131,11 +155,21 @@ class _CameraPageState extends State<CameraPage> with WidgetsBindingObserver, Si
   bool _capturing = false;
   bool _shutterFlash = false;
 
-  static const double _paramBarHeight = 36.0;
+  static const double _paramBarHeight = 38.0;
 
   CameraAspectOption _aspect = CameraAspectOption.r3x4;
+  bool _hasUserSelectedAspect = false;
+
+  static CameraAspectOption _parseAspectOption(String raw) {
+    return CameraAspectOption.values.firstWhere(
+      (e) => e.name == raw,
+      orElse: () => CameraAspectOption.r3x4,
+    );
+  }
   _ActiveParamPanel _activeParamPanel = _ActiveParamPanel.none;
   int _deviceOrientationDeg = 0;
+  ui.Image? _deOverlayImage;
+  int _deOverlayQuarterTurns = 0;
   int? _manualShutterNs;
   int? _shutterAnchorNs;
   double _shutterOffsetStops = 0.0;
@@ -169,8 +203,18 @@ class _CameraPageState extends State<CameraPage> with WidgetsBindingObserver, Si
 
   // Configurable sub-preview state (5-15 fps)
   Timer? _subPreviewTimer;
+  int _subPreviewLoopToken = 0;
   bool _subPreviewBusy = false;
   ui.Image? _subPreviewImage;
+  String? _cachedSubDocJson;
+  FilmPreset? _cachedSubDocPreset;
+  SpectralInitConfig? _cachedSubDocSpectral;
+  List<LayerItem>? _cachedSubDocLayers;
+  CameraAspectOption? _cachedSubDocAspect;
+  int? _cachedSubDocDeg;
+  CustomLensSlot? _cachedSubDocCalib;
+  Size? _lastPreviewBoxSize;
+  bool _captureExposedHapticFired = false;
   late int _subpreviewFps = (widget.subpreviewFps ?? 10).clamp(5, 15);
   late bool _swapPreviews = widget.swapPreviews ?? false;
   bool _hdrEnabled = true;
@@ -182,10 +226,49 @@ class _CameraPageState extends State<CameraPage> with WidgetsBindingObserver, Si
   bool _pausedByLifecycle = false;
   bool _isLeftHanded = false;
   late final AnimationController _handedAnim;
-  String? _lastBackLensId;
+  late final AnimationController _screenFillAnim;
+  bool _screenFillLightActive = false;
+  int _screenFillOpSeq = 0;
+  int _lastScreenFillBrightnessSyncMs = 0;
   static bool _firstCalibPromptShownThisSession = false;
+  static bool _askedWriteSettingsThisSession = false;
 
   bool get _isFrontCamera => _session?.isFront ?? false;
+  bool get _useScreenFillLight => _isFrontCamera || (_session?.flashSource == 'screen');
+
+  int get _subpreviewTargetShortSide => _swapPreviews ? 240 : 180;
+
+  void _stopSubPreviewTimer() {
+    _subPreviewLoopToken++;
+    _subPreviewTimer?.cancel();
+    _subPreviewTimer = null;
+  }
+
+  /// Maps normalized coordinates in the rendered preview box (`[0..1, 0..1]`) to exact
+  /// normalized coordinates in the underlying preview texture, inverting `BoxFit.cover` cropping.
+  Offset _boxNormToTextureNorm(Offset boxNorm, Size? boxSize) {
+    final session = _session;
+    final tw = session?.previewWidth.toDouble() ?? 0.0;
+    final th = session?.previewHeight.toDouble() ?? 0.0;
+    final bw = boxSize?.width ?? 0.0;
+    final bh = boxSize?.height ?? 0.0;
+    if (tw <= 0.0 || th <= 0.0 || bw <= 0.0 || bh <= 0.0) {
+      return Offset(boxNorm.dx.clamp(0.01, 0.99), boxNorm.dy.clamp(0.01, 0.99));
+    }
+    final scale = math.max(bw / tw, bh / th);
+    final scaledW = tw * scale;
+    final scaledH = th * scale;
+    final cropX = (scaledW - bw) * 0.5;
+    final cropY = (scaledH - bh) * 0.5;
+    final tx = ((cropX + boxNorm.dx * bw) / scaledW).clamp(0.01, 0.99);
+    final ty = ((cropY + boxNorm.dy * bh) / scaledH).clamp(0.01, 0.99);
+    return Offset(tx, ty);
+  }
+
+  Offset _boxNormToNativePoint(Offset boxNorm, Size? boxSize) {
+    final tex = _boxNormToTextureNorm(boxNorm, boxSize);
+    return Offset(_isFrontCamera ? (1.0 - tex.dx) : tex.dx, tex.dy);
+  }
 
   @override
   void initState() {
@@ -194,9 +277,23 @@ class _CameraPageState extends State<CameraPage> with WidgetsBindingObserver, Si
       vsync: this,
       duration: const Duration(milliseconds: 280),
     );
+    _screenFillAnim = AnimationController(
+      vsync: this,
+      duration: const Duration(milliseconds: 1000),
+      reverseDuration: const Duration(milliseconds: 1000),
+    )..addListener(_onScreenFillAnimTick);
     WidgetsBinding.instance.addObserver(this);
     _latestItem = widget.latestItem;
     _deviceOrientationDeg = widget.initialDeviceOrientationDeg;
+    _deOverlayImage = widget.doubleExposureOverlayImage;
+    if (_deOverlayImage != null) {
+      final isLand = _deOverlayImage!.width > _deOverlayImage!.height;
+      _deOverlayQuarterTurns = CameraPage.resolveDoubleExposureQuarterTurns(
+        isLandscapePhoto: isLand,
+        deviceOrientationDeg: _deviceOrientationDeg,
+        lastQuarterTurns: isLand ? 1 : 0,
+      );
+    }
     ExportQueueService.instance.setCameraActive(true);
     CameraBridge.instance.onAfAeUnlocked = _handleNativeAfAeUnlocked;
     CameraBridge.instance.onCaptureExposed = _handleNativeCaptureExposed;
@@ -218,7 +315,12 @@ class _CameraPageState extends State<CameraPage> with WidgetsBindingObserver, Si
       if (nextFps != _subpreviewFps) {
         _subpreviewFps = nextFps;
         if (widget.enableNativeCamera && Platform.isAndroid) {
-          unawaited(CameraBridge.instance.setSubpreviewFps(_subpreviewFps));
+          unawaited(
+            CameraBridge.instance.setSubpreviewFps(
+              _subpreviewFps,
+              targetShortSide: _subpreviewTargetShortSide,
+            ),
+          );
           if (_subPreviewTimer != null) {
             _startSubPreviewTimer();
           }
@@ -227,6 +329,14 @@ class _CameraPageState extends State<CameraPage> with WidgetsBindingObserver, Si
     }
     if (widget.swapPreviews != null && widget.swapPreviews != _swapPreviews) {
       _swapPreviews = widget.swapPreviews!;
+      if (widget.enableNativeCamera && Platform.isAndroid) {
+        unawaited(
+          CameraBridge.instance.setSubpreviewFps(
+            _subpreviewFps,
+            targetShortSide: _subpreviewTargetShortSide,
+          ),
+        );
+      }
     }
   }
 
@@ -236,9 +346,9 @@ class _CameraPageState extends State<CameraPage> with WidgetsBindingObserver, Si
     if (CameraPage.shouldCloseCameraForLifecycle(state)) {
       if (!_pausedByLifecycle) {
         _pausedByLifecycle = true;
-        _subPreviewTimer?.cancel();
-        _subPreviewTimer = null;
+        _stopSubPreviewTimer();
         _subPreviewBusy = false;
+        unawaited(_endScreenFillLightIllumination(immediate: true));
         ExportQueueService.instance.setCameraActive(false, deferUnthrottle: widget.enableNativeCamera && Platform.isAndroid);
         unawaited(CameraBridge.instance.setVolumeShutterEnabled(false));
         unawaited(CameraBridge.instance.closeCamera());
@@ -260,7 +370,10 @@ class _CameraPageState extends State<CameraPage> with WidgetsBindingObserver, Si
     try {
       final customLenses = await CameraLensCalibrationStore.instance.load();
       await CameraBridge.instance.setCustomLenses(customLenses);
-      await CameraBridge.instance.setSubpreviewFps(_subpreviewFps);
+      await CameraBridge.instance.setSubpreviewFps(
+        _subpreviewFps,
+        targetShortSide: _subpreviewTargetShortSide,
+      );
       await CameraBridge.instance.setAntibandingMode(_antibandingMode);
       // If calibrated lenses changed and the previous lens ID is no longer present,
       // pass null so native opens the fresh primary 1x lens cleanly.
@@ -304,10 +417,17 @@ class _CameraPageState extends State<CameraPage> with WidgetsBindingObserver, Si
 
   @override
   void dispose() {
+    _screenFillOpSeq++;
+    _screenFillLightActive = false;
+    if (widget.enableNativeCamera && Platform.isAndroid) {
+      unawaited(CameraBridge.instance.setScreenFillLightBrightness(restore: true));
+    }
     _lightplateScrollCtrl.dispose();
     _handedAnim.dispose();
+    _screenFillAnim.removeListener(_onScreenFillAnimTick);
+    _screenFillAnim.dispose();
     WidgetsBinding.instance.removeObserver(this);
-    _subPreviewTimer?.cancel();
+    _stopSubPreviewTimer();
     _subPreviewImage?.dispose();
     if (CameraBridge.instance.onAfAeUnlocked == _handleNativeAfAeUnlocked) {
       CameraBridge.instance.onAfAeUnlocked = null;
@@ -340,12 +460,24 @@ class _CameraPageState extends State<CameraPage> with WidgetsBindingObserver, Si
         unawaited(CameraBridge.instance.closeCamera());
       }
     }
+    _deOverlayImage?.dispose();
+    _deOverlayImage = null;
+    _deOverlayQuarterTurns = 0;
     super.dispose();
   }
 
   void _handleNativeOrientationChanged(int deg) {
     if (!mounted || deg == _deviceOrientationDeg) return;
-    setState(() => _deviceOrientationDeg = deg);
+    setState(() {
+      _deviceOrientationDeg = deg;
+      if (_deOverlayImage != null) {
+        _deOverlayQuarterTurns = CameraPage.resolveDoubleExposureQuarterTurns(
+          isLandscapePhoto: _deOverlayImage!.width > _deOverlayImage!.height,
+          deviceOrientationDeg: deg,
+          lastQuarterTurns: _deOverlayQuarterTurns,
+        );
+      }
+    });
   }
 
   void _handleNativeExposureTelemetry(int exposureNs, int iso) {
@@ -362,10 +494,24 @@ class _CameraPageState extends State<CameraPage> with WidgetsBindingObserver, Si
     });
   }
 
+  void _fireCaptureCompleteHaptic() {
+    if (_captureExposedHapticFired) return;
+    _captureExposedHapticFired = true;
+    // Distinct capture-complete haptic cue for blind shooting, synchronized with shutter release.
+    HapticFeedback.mediumImpact();
+    Future<void>.delayed(const Duration(milliseconds: 65), () {
+      HapticFeedback.selectionClick();
+    });
+  }
+
   void _handleNativeCaptureExposed() {
     ExportQueueService.instance.setCaptureInProgress(false);
     if (!mounted) return;
+    if (_screenFillLightActive && _capturing) {
+      unawaited(_endScreenFillLightIllumination());
+    }
     if (_capturing) {
+      _fireCaptureCompleteHaptic();
       setState(() => _capturing = false);
     }
   }
@@ -412,6 +558,9 @@ class _CameraPageState extends State<CameraPage> with WidgetsBindingObserver, Si
       _hdrExtendStops = appSettings.cameraHdrStops.clamp(1, 10);
       _antibandingMode = appSettings.cameraAntibandingMode;
       _cameraExportPixels = appSettings.cameraExportPixels;
+      if (!_hasUserSelectedAspect) {
+        _aspect = _parseAspectOption(appSettings.cameraAspectRatio);
+      }
       _exportSettings = loadedSettings;
       _presets = loadedPresets;
       _defaultPresetId = initialPreset.id;
@@ -425,7 +574,12 @@ class _CameraPageState extends State<CameraPage> with WidgetsBindingObserver, Si
     });
     _scheduleCenterSelectedLightplate();
     if (fpsChanged && widget.enableNativeCamera && Platform.isAndroid) {
-      unawaited(CameraBridge.instance.setSubpreviewFps(_subpreviewFps));
+      unawaited(
+        CameraBridge.instance.setSubpreviewFps(
+          _subpreviewFps,
+          targetShortSide: _subpreviewTargetShortSide,
+        ),
+      );
       if (_subPreviewTimer != null) {
         _startSubPreviewTimer();
       }
@@ -449,7 +603,10 @@ class _CameraPageState extends State<CameraPage> with WidgetsBindingObserver, Si
     try {
       final customLenses = await customLensesFuture;
       await CameraBridge.instance.setCustomLenses(customLenses);
-      await CameraBridge.instance.setSubpreviewFps(_subpreviewFps);
+      await CameraBridge.instance.setSubpreviewFps(
+        _subpreviewFps,
+        targetShortSide: _subpreviewTargetShortSide,
+      );
       await CameraBridge.instance.setAntibandingMode(_antibandingMode);
       final info = await CameraBridge.instance.openCamera();
       if (!mounted) return;
@@ -514,8 +671,7 @@ class _CameraPageState extends State<CameraPage> with WidgetsBindingObserver, Si
     }
 
     // Pause live sub-preview timer during in-place calibration
-    _subPreviewTimer?.cancel();
-    _subPreviewTimer = null;
+    _stopSubPreviewTimer();
     _subPreviewBusy = false;
 
     var cancelRequested = false;
@@ -611,11 +767,60 @@ class _CameraPageState extends State<CameraPage> with WidgetsBindingObserver, Si
   }
 
   void _startSubPreviewTimer() {
+    _stopSubPreviewTimer();
+    final token = _subPreviewLoopToken;
+    _scheduleNextSubPreview(token, Duration.zero);
+  }
+
+  void _scheduleNextSubPreview(int token, Duration delay) {
+    if (!mounted || token != _subPreviewLoopToken) return;
     _subPreviewTimer?.cancel();
-    final intervalMs = (1000 / _subpreviewFps.clamp(5, 15)).round().clamp(50, 1000);
-    _subPreviewTimer = Timer.periodic(Duration(milliseconds: intervalMs), (_) {
-      unawaited(_tickSubPreview());
+    _subPreviewTimer = Timer(delay, () {
+      if (!mounted || token != _subPreviewLoopToken) return;
+      unawaited(_runSubPreviewIteration(token));
     });
+  }
+
+  Future<void> _runSubPreviewIteration(int token) async {
+    final targetMs = (1000 / _subpreviewFps.clamp(5, 15)).round().clamp(50, 1000);
+    final sw = Stopwatch()..start();
+    await _tickSubPreview();
+    sw.stop();
+    if (!mounted || token != _subPreviewLoopToken) return;
+    final remainMs = (targetMs - sw.elapsedMilliseconds).clamp(4, targetMs);
+    _scheduleNextSubPreview(token, Duration(milliseconds: remainMs));
+  }
+
+  String _getCachedSubPreviewDocJson() {
+    final calibSlot = _activeCalibSlot;
+    if (_cachedSubDocJson != null &&
+        identical(_cachedSubDocPreset, _selectedPreset) &&
+        identical(_cachedSubDocSpectral, _workingSpectralConfig) &&
+        identical(_cachedSubDocLayers, _workingLayers) &&
+        _cachedSubDocAspect == _aspect &&
+        _cachedSubDocDeg == _deviceOrientationDeg &&
+        identical(_cachedSubDocCalib, calibSlot)) {
+      return _cachedSubDocJson!;
+    }
+    var doc = _buildDocumentForCurrentSelection();
+    if (calibSlot != null && calibSlot.hasCalibrationOverrides) {
+      doc = doc.copyWith(
+        input: doc.input.copyWith(
+          exposureEv: (doc.input.exposureEv + calibSlot.exposureBiasEv).clamp(-3.0, 3.0),
+          highlights: (doc.input.highlights + calibSlot.highlightsBias).clamp(-1.0, 1.0),
+          shadows: (doc.input.shadows + calibSlot.shadowsBias).clamp(-1.0, 1.0),
+        ),
+      );
+    }
+    final json = doc.toJsonString();
+    _cachedSubDocJson = json;
+    _cachedSubDocPreset = _selectedPreset;
+    _cachedSubDocSpectral = _workingSpectralConfig;
+    _cachedSubDocLayers = _workingLayers;
+    _cachedSubDocAspect = _aspect;
+    _cachedSubDocDeg = _deviceOrientationDeg;
+    _cachedSubDocCalib = calibSlot;
+    return json;
   }
 
   Future<void> _tickSubPreview() async {
@@ -627,28 +832,16 @@ class _CameraPageState extends State<CameraPage> with WidgetsBindingObserver, Si
           .grabSubpreviewFrame()
           .timeout(const Duration(seconds: 2), onTimeout: () => null);
       if (raw == null || !mounted || _capturing) return;
-      if (raw.previewAvgLinY != null) {
-      }
       if (raw.exposureNs != null && raw.exposureNs! > 0 && raw.exposureNs != _liveExposureNs) {
         setState(() => _liveExposureNs = raw.exposureNs!);
       }
-      var doc = _buildDocumentForCurrentSelection();
-      final calibSlot = _activeCalibSlot;
-      if (calibSlot != null && calibSlot.hasCalibrationOverrides) {
-        doc = doc.copyWith(
-          input: doc.input.copyWith(
-            exposureEv: (doc.input.exposureEv + calibSlot.exposureBiasEv).clamp(-3.0, 3.0),
-            highlights: (doc.input.highlights + calibSlot.highlightsBias).clamp(-1.0, 1.0),
-            shadows: (doc.input.shadows + calibSlot.shadowsBias).clamp(-1.0, 1.0),
-          ),
-        );
-      }
+      final docJson = _getCachedSubPreviewDocJson();
       final rendered = await CameraSubpreviewWorker.instance
           .renderCameraSubpreviewRgba(
             rgba: raw.rgba,
             width: raw.width,
             height: raw.height,
-            docJson: doc.toJsonString(),
+            docJson: docJson,
           )
           .timeout(const Duration(seconds: 4), onTimeout: () => null);
       if (rendered == null || !mounted) return;
@@ -742,12 +935,11 @@ class _CameraPageState extends State<CameraPage> with WidgetsBindingObserver, Si
     });
     unawaited(
       AppSettingsStore.instance
-          .load(overrideFile: widget.appSettingsOverrideFile)
-          .then((s) => AppSettingsStore.instance.save(
-                s.copyWith(cameraDefaultPresetId: preset.id),
-                overrideFile: widget.appSettingsOverrideFile,
-              ))
-          .catchError((_) {}),
+          .update(
+            (s) => s.copyWith(cameraDefaultPresetId: preset.id),
+            overrideFile: widget.appSettingsOverrideFile,
+          )
+          .then<void>((_) {}, onError: (_) {}),
     );
   }
 
@@ -873,28 +1065,11 @@ class _CameraPageState extends State<CameraPage> with WidgetsBindingObserver, Si
     unawaited(_capturePhoto());
   }
 
-  Future<void> _toggleFrontBackCamera() async {
-    final lenses = _session?.lenses ?? const <CameraLensInfo>[];
-    final backLenses = lenses.where((l) => !l.isFront).toList();
-    final frontLenses = lenses.where((l) => l.isFront).toList();
-    if (backLenses.isEmpty || frontLenses.isEmpty) return;
-    if (_isFrontCamera) {
-      final target = backLenses.firstWhere(
-        (l) => l.id == _lastBackLensId,
-        orElse: () => backLenses.firstWhere(
-          (l) => l.label == '1x',
-          orElse: () => backLenses.first,
-        ),
-      );
-      await _switchLens(target);
-    } else {
-      _lastBackLensId = _session?.activeLensId;
-      await _switchLens(frontLenses.first);
-    }
-  }
-
   Future<void> _switchLens(CameraLensInfo lens) async {
     if (_session?.activeLensId == lens.id || _opening) return;
+    if (_screenFillLightActive || _screenFillAnim.value > 0.0) {
+      unawaited(_endScreenFillLightIllumination(immediate: true));
+    }
     setState(() => _opening = true);
     try {
       final info = await CameraBridge.instance.switchLens(lens.id);
@@ -913,6 +1088,147 @@ class _CameraPageState extends State<CameraPage> with WidgetsBindingObserver, Si
     }
   }
 
+  void _onScreenFillAnimTick() {
+    if (!widget.enableNativeCamera || !Platform.isAndroid) return;
+    final val = Curves.easeInOutCubic.transform(_screenFillAnim.value);
+    final nowMs = DateTime.now().millisecondsSinceEpoch;
+    if (val <= 0.001 && _screenFillAnim.status == AnimationStatus.dismissed) {
+      _lastScreenFillBrightnessSyncMs = nowMs;
+      unawaited(CameraBridge.instance.setScreenFillLightBrightness(restore: true));
+      return;
+    }
+    if (val >= 0.999 && _screenFillAnim.status == AnimationStatus.completed) {
+      _lastScreenFillBrightnessSyncMs = nowMs;
+      unawaited(CameraBridge.instance.setScreenFillLightBrightness(level: 1.0));
+      return;
+    }
+    if (nowMs - _lastScreenFillBrightnessSyncMs >= 36) {
+      _lastScreenFillBrightnessSyncMs = nowMs;
+      unawaited(CameraBridge.instance.setScreenFillLightBrightness(level: val));
+    }
+  }
+
+  Future<void> _ensureScreenFillBrightnessPermission() async {
+    if (!widget.enableNativeCamera || !Platform.isAndroid) return;
+    if (_askedWriteSettingsThisSession) return;
+    final canWrite = await CameraBridge.instance.canWriteSystemSettings();
+    if (canWrite || !mounted) return;
+    _askedWriteSettingsThisSession = true;
+    final l10n = AppLocalizations.of(context);
+    final title = l10n?.cameraScreenFillPermTitle ?? 'System Brightness Permission';
+    final body = l10n?.cameraScreenFillPermBody ??
+        'Front screen fill-light uses the Modify System Settings permission to boost display brightness to maximum while illuminating and restore it automatically afterward.';
+    final grantLabel = l10n?.cameraScreenFillPermGrant ?? 'Grant';
+    final skipLabel = l10n?.cameraScreenFillPermSkip ?? 'Skip';
+    final wantGrant = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: Text(title),
+        content: Text(body),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(ctx).pop(false),
+            child: Text(skipLabel),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.of(ctx).pop(true),
+            child: Text(grantLabel),
+          ),
+        ],
+      ),
+    );
+    if (wantGrant == true && mounted) {
+      await CameraBridge.instance.requestWriteSystemSettingsPermission();
+    }
+  }
+
+  Future<bool> _beginScreenFillLightIllumination() async {
+    final seq = ++_screenFillOpSeq;
+    _screenFillLightActive = true;
+    try {
+      await _screenFillAnim.forward().orCancel;
+    } on TickerCanceled {
+      return false;
+    }
+    if (!mounted || seq != _screenFillOpSeq || !_screenFillLightActive) {
+      return false;
+    }
+    if (widget.enableNativeCamera && Platform.isAndroid) {
+      await CameraBridge.instance.setScreenFillLightBrightness(level: 1.0);
+    }
+    return mounted && seq == _screenFillOpSeq && _screenFillLightActive;
+  }
+
+  Future<void> _endScreenFillLightIllumination({bool immediate = false}) async {
+    if (!immediate && _screenFillAnim.status == AnimationStatus.reverse) {
+      return;
+    }
+    final seq = ++_screenFillOpSeq;
+    if (immediate) {
+      _screenFillAnim.stop();
+      _screenFillAnim.value = 0.0;
+      _screenFillLightActive = false;
+      if (widget.enableNativeCamera && Platform.isAndroid) {
+        await CameraBridge.instance.setScreenFillLightBrightness(restore: true);
+      }
+      return;
+    }
+    if (_screenFillAnim.value <= 0.001) {
+      _screenFillLightActive = false;
+      if (widget.enableNativeCamera && Platform.isAndroid) {
+        await CameraBridge.instance.setScreenFillLightBrightness(restore: true);
+      }
+      return;
+    }
+    try {
+      await _screenFillAnim.reverse().orCancel;
+    } on TickerCanceled {
+      return;
+    }
+    if (!mounted || seq != _screenFillOpSeq) return;
+    _screenFillLightActive = false;
+    if (widget.enableNativeCamera && Platform.isAndroid) {
+      await CameraBridge.instance.setScreenFillLightBrightness(restore: true);
+    }
+  }
+
+  Future<void> _startScreenFillPrepare({
+    double? afNx,
+    double? afNy,
+    double? aeNx,
+    double? aeNy,
+    bool triggerAf = true,
+    bool checkPermission = false,
+  }) async {
+    if (checkPermission) {
+      await _ensureScreenFillBrightnessPermission();
+      if (!mounted) return;
+    }
+    setState(() {
+      _flashState = CameraFlashState.preparing;
+    });
+    final litOk = await _beginScreenFillLightIllumination();
+    if (!litOk || !mounted || _flashState != CameraFlashState.preparing) return;
+    if (widget.enableNativeCamera && Platform.isAndroid) {
+      final started = await CameraBridge.instance.startFlashPrepare(
+        afNx: afNx,
+        afNy: afNy,
+        aeNx: aeNx,
+        aeNy: aeNy,
+        triggerAf: triggerAf,
+      );
+      if (!mounted || started) return;
+      setState(() => _flashState = CameraFlashState.off);
+      unawaited(_endScreenFillLightIllumination());
+      final l10n = AppLocalizations.of(context);
+      if (l10n != null) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text(l10n.cameraFlashNoHardware)),
+        );
+      }
+    }
+  }
+
   void _handleFlashStateChanged(CameraFlashState state) {
     if (!mounted) return;
     setState(() {
@@ -924,6 +1240,11 @@ class _CameraPageState extends State<CameraPage> with WidgetsBindingObserver, Si
         _draggingAeRing = false;
       }
     });
+    if ((state == CameraFlashState.ready || state == CameraFlashState.off) &&
+        !_capturing &&
+        (_screenFillLightActive || _screenFillAnim.value > 0.001)) {
+      unawaited(_endScreenFillLightIllumination());
+    }
   }
 
   void _toggleFlashMode() {
@@ -936,6 +1257,9 @@ class _CameraPageState extends State<CameraPage> with WidgetsBindingObserver, Si
         _aeNorm = null;
         _draggingAeRing = false;
       });
+      if (_screenFillLightActive || _screenFillAnim.value > 0.001) {
+        unawaited(_endScreenFillLightIllumination());
+      }
       if (widget.enableNativeCamera && Platform.isAndroid) {
         unawaited(CameraBridge.instance.cancelFlashMode());
       }
@@ -944,7 +1268,8 @@ class _CameraPageState extends State<CameraPage> with WidgetsBindingObserver, Si
 
     if (widget.enableNativeCamera &&
         Platform.isAndroid &&
-        (_isFrontCamera || (_session != null && !_session!.hasFlash))) {
+        !_useScreenFillLight &&
+        (_session != null && !_session!.hasFlash)) {
       final l10n = AppLocalizations.of(context);
       if (l10n != null) {
         ScaffoldMessenger.of(context).showSnackBar(
@@ -954,19 +1279,36 @@ class _CameraPageState extends State<CameraPage> with WidgetsBindingObserver, Si
       return;
     }
 
+    final af = _afNorm;
+    final ae = _aeNorm ?? af;
+    final mappedAf = af != null ? _boxNormToNativePoint(af, _lastPreviewBoxSize) : null;
+    final mappedAe = ae != null ? _boxNormToNativePoint(ae, _lastPreviewBoxSize) : null;
+
+    if (_useScreenFillLight) {
+      unawaited(
+        _startScreenFillPrepare(
+          afNx: mappedAf?.dx,
+          afNy: mappedAf?.dy,
+          aeNx: mappedAe?.dx,
+          aeNy: mappedAe?.dy,
+          triggerAf: true,
+          checkPermission: true,
+        ),
+      );
+      return;
+    }
+
     setState(() {
       _flashState = CameraFlashState.preparing;
     });
     if (widget.enableNativeCamera && Platform.isAndroid) {
-      final af = _afNorm;
-      final ae = _aeNorm ?? af;
       unawaited(
         CameraBridge.instance
             .startFlashPrepare(
-              afNx: af != null ? (_isFrontCamera ? (1.0 - af.dx) : af.dx) : null,
-              afNy: af?.dy,
-              aeNx: ae != null ? (_isFrontCamera ? (1.0 - ae.dx) : ae.dx) : null,
-              aeNy: ae?.dy,
+              afNx: mappedAf?.dx,
+              afNy: mappedAf?.dy,
+              aeNx: mappedAe?.dx,
+              aeNy: mappedAe?.dy,
               triggerAf: true,
             )
             .then((started) {
@@ -983,8 +1325,9 @@ class _CameraPageState extends State<CameraPage> with WidgetsBindingObserver, Si
     }
   }
 
-  void _triggerFlashPointRemeter(double nx, double ny) {
-    final mappedX = _isFrontCamera ? (1.0 - nx) : nx;
+  void _triggerFlashPointRemeter(double nx, double ny, Size boxSize) {
+    _lastPreviewBoxSize = boxSize;
+    final mapped = _boxNormToNativePoint(Offset(nx, ny), boxSize);
     setState(() {
       _flashState = CameraFlashState.preparing;
       _afAeState = _AfAeLockState.permanent;
@@ -992,13 +1335,25 @@ class _CameraPageState extends State<CameraPage> with WidgetsBindingObserver, Si
       _aeNorm = null;
       _draggingAeRing = false;
     });
+    if (_useScreenFillLight) {
+      unawaited(
+        _startScreenFillPrepare(
+          afNx: mapped.dx,
+          afNy: mapped.dy,
+          aeNx: mapped.dx,
+          aeNy: mapped.dy,
+          triggerAf: true,
+        ),
+      );
+      return;
+    }
     if (widget.enableNativeCamera && Platform.isAndroid) {
       unawaited(
         CameraBridge.instance.startFlashPrepare(
-          afNx: mappedX,
-          afNy: ny,
-          aeNx: mappedX,
-          aeNy: ny,
+          afNx: mapped.dx,
+          afNy: mapped.dy,
+          aeNx: mapped.dx,
+          aeNy: mapped.dy,
           triggerAf: true,
         ),
       );
@@ -1006,13 +1361,14 @@ class _CameraPageState extends State<CameraPage> with WidgetsBindingObserver, Si
   }
 
   void _onPreviewTapUp(TapUpDetails details, Size boxSize) {
+    _lastPreviewBoxSize = boxSize;
     final nx = (details.localPosition.dx / boxSize.width).clamp(0.02, 0.98);
     final ny = (details.localPosition.dy / boxSize.height).clamp(0.02, 0.98);
     HapticFeedback.selectionClick();
     if (_flashState != CameraFlashState.off) {
       // In flash-ready mode, tapping preview immediately switches to auto metering and
       // re-runs flash AF/AE measurement at the tapped point, then re-locks.
-      _triggerFlashPointRemeter(nx, ny);
+      _triggerFlashPointRemeter(nx, ny, boxSize);
       return;
     }
     if (_afAeState == _AfAeLockState.permanent) {
@@ -1034,18 +1390,20 @@ class _CameraPageState extends State<CameraPage> with WidgetsBindingObserver, Si
       _aeNorm = null;
     });
     if (widget.enableNativeCamera && Platform.isAndroid) {
-      unawaited(CameraBridge.instance.tapFocusMeter(_isFrontCamera ? (1.0 - nx) : nx, ny));
+      final mapped = _boxNormToNativePoint(Offset(nx, ny), boxSize);
+      unawaited(CameraBridge.instance.tapFocusMeter(mapped.dx, mapped.dy));
     }
   }
 
   void _onPreviewLongPressStart(LongPressStartDetails details, Size boxSize) {
+    _lastPreviewBoxSize = boxSize;
     final nx = (details.localPosition.dx / boxSize.width).clamp(0.02, 0.98);
     final ny = (details.localPosition.dy / boxSize.height).clamp(0.02, 0.98);
     HapticFeedback.mediumImpact();
     if (_flashState != CameraFlashState.off) {
       // In flash mode, plain long-press behaves identically to tap (measuring + locking at point),
       // while allowing subsequent dragging of the AE ring for AF/AE-split flash metering.
-      _triggerFlashPointRemeter(nx, ny);
+      _triggerFlashPointRemeter(nx, ny, boxSize);
       return;
     }
     setState(() {
@@ -1055,7 +1413,8 @@ class _CameraPageState extends State<CameraPage> with WidgetsBindingObserver, Si
       _draggingAeRing = false;
     });
     if (widget.enableNativeCamera && Platform.isAndroid) {
-      unawaited(CameraBridge.instance.longPressLockAfAe(_isFrontCamera ? (1.0 - nx) : nx, ny));
+      final mapped = _boxNormToNativePoint(Offset(nx, ny), boxSize);
+      unawaited(CameraBridge.instance.longPressLockAfAe(mapped.dx, mapped.dy));
     }
   }
 
@@ -1086,27 +1445,41 @@ class _CameraPageState extends State<CameraPage> with WidgetsBindingObserver, Si
     if (now.difference(_lastSplitAeSend).inMilliseconds >= 160) {
       _lastSplitAeSend = now;
       if (widget.enableNativeCamera && Platform.isAndroid) {
-        unawaited(CameraBridge.instance.setSplitAeRegion(_isFrontCamera ? (1.0 - nx) : nx, ny));
+        final mapped = _boxNormToNativePoint(Offset(nx, ny), boxSize);
+        unawaited(CameraBridge.instance.setSplitAeRegion(mapped.dx, mapped.dy));
       }
     }
   }
 
-  void _onPreviewPanEnd(DragEndDetails details) {
+  void _onPreviewPanEnd(DragEndDetails details, Size boxSize) {
     if (!_draggingAeRing) return;
+    _lastPreviewBoxSize = boxSize;
     final ae = _aeNorm;
     final af = _afNorm;
     setState(() => _draggingAeRing = false);
     if (_flashState != CameraFlashState.off && ae != null) {
-      final mappedAeX = _isFrontCamera ? (1.0 - ae.dx) : ae.dx;
-      final mappedAfX = af != null ? (_isFrontCamera ? (1.0 - af.dx) : af.dx) : null;
+      final mappedAe = _boxNormToNativePoint(ae, boxSize);
+      final mappedAf = af != null ? _boxNormToNativePoint(af, boxSize) : null;
+      if (_useScreenFillLight) {
+        unawaited(
+          _startScreenFillPrepare(
+            afNx: mappedAf?.dx,
+            afNy: mappedAf?.dy,
+            aeNx: mappedAe.dx,
+            aeNy: mappedAe.dy,
+            triggerAf: false,
+          ),
+        );
+        return;
+      }
       setState(() => _flashState = CameraFlashState.preparing);
       if (widget.enableNativeCamera && Platform.isAndroid) {
         unawaited(
           CameraBridge.instance.startFlashPrepare(
-            afNx: mappedAfX,
-            afNy: af?.dy,
-            aeNx: mappedAeX,
-            aeNy: ae.dy,
+            afNx: mappedAf?.dx,
+            afNy: mappedAf?.dy,
+            aeNx: mappedAe.dx,
+            aeNy: mappedAe.dy,
             triggerAf: false,
           ),
         );
@@ -1114,23 +1487,39 @@ class _CameraPageState extends State<CameraPage> with WidgetsBindingObserver, Si
       return;
     }
     if (ae != null && widget.enableNativeCamera && Platform.isAndroid) {
-      unawaited(CameraBridge.instance.setSplitAeRegion(_isFrontCamera ? (1.0 - ae.dx) : ae.dx, ae.dy));
+      final mappedAe = _boxNormToNativePoint(ae, boxSize);
+      unawaited(CameraBridge.instance.setSplitAeRegion(mappedAe.dx, mappedAe.dy));
     }
   }
 
   Future<void> _capturePhoto() async {
     if (_capturing) return;
+    _captureExposedHapticFired = false;
+    final useScreenFill = _useScreenFillLight && _flashState != CameraFlashState.off;
     HapticFeedback.heavyImpact();
     setState(() {
       _capturing = true;
-      _shutterFlash = true;
+      _shutterFlash = !useScreenFill;
     });
-    Future<void>.delayed(const Duration(milliseconds: 110), () {
-      if (mounted) setState(() => _shutterFlash = false);
-    });
+    if (!useScreenFill) {
+      Future<void>.delayed(const Duration(milliseconds: 110), () {
+        if (mounted) setState(() => _shutterFlash = false);
+      });
+    }
+
+    if (useScreenFill) {
+      final litOk = await _beginScreenFillLightIllumination();
+      if (!litOk || !mounted) {
+        if (mounted) setState(() => _capturing = false);
+        return;
+      }
+    }
 
     if (!widget.enableNativeCamera || !Platform.isAndroid) {
-      setState(() => _capturing = false);
+      if (useScreenFill) {
+        unawaited(_endScreenFillLightIllumination());
+      }
+      if (mounted) setState(() => _capturing = false);
       return;
     }
 
@@ -1157,6 +1546,8 @@ class _CameraPageState extends State<CameraPage> with WidgetsBindingObserver, Si
         hdrEnabled: snapHdrEnabled,
         hdrExtendStops: snapHdrStops,
       );
+      // Fallback haptic if onCaptureExposed callback was not delivered for this shot.
+      _fireCaptureCompleteHaptic();
       unawaited(ExportQueueService.instance.requestNotificationPermission());
       ExportQueueService.instance.setCaptureInProgress(false);
       if (mounted) setState(() => _capturing = false);
@@ -1185,6 +1576,9 @@ class _CameraPageState extends State<CameraPage> with WidgetsBindingObserver, Si
         );
       }
     } finally {
+      if (useScreenFill && _screenFillLightActive) {
+        unawaited(_endScreenFillLightIllumination());
+      }
       if (mounted) setState(() => _capturing = false);
     }
   }
@@ -1208,8 +1602,9 @@ class _CameraPageState extends State<CameraPage> with WidgetsBindingObserver, Si
       final nowMs = (cap.capturedAtMs != null && cap.capturedAtMs! > 0)
           ? cap.capturedAtMs!
           : DateTime.now().millisecondsSinceEpoch;
-      final hasPendingMultiFrame =
-          cap.isRaw && cap.hdrFramePaths.length > 1 && cap.readablePath.isNotEmpty;
+      final hasPendingMultiFrame = (cap.isRaw || cap.isJpegHdrToRaw) &&
+          cap.hdrFramePaths.length > 1 &&
+          cap.readablePath.isNotEmpty;
       var item = PhotoLibraryItem(
         id: 'cam_${nowMs}_${cap.displayName.hashCode.abs()}',
         // While multi-frame merge is pending, point sourcePath to the local base DNG so
@@ -1246,6 +1641,7 @@ class _CameraPageState extends State<CameraPage> with WidgetsBindingObserver, Si
 
       Future<PhotoLibraryItem> prepareItemInQueue(PhotoLibraryItem queuedItem) async {
         if (cap.isRaw && cap.hdrFramePaths.length > 1 && cap.readablePath.isNotEmpty) {
+          bool mergedMultiFrameOk = false;
           try {
             final mergeRes = await PhotonWorker.instance.mergeHdrDngBurst(
               framePaths: cap.hdrFramePaths,
@@ -1255,32 +1651,117 @@ class _CameraPageState extends State<CameraPage> with WidgetsBindingObserver, Si
                   ? cap.hdrFrameExposureProducts
                   : null,
             );
+            final mergedFrames = (mergeRes['merged_frames'] as num?)?.toInt() ?? 0;
+            mergedMultiFrameOk = mergeRes['ok'] == true && mergedFrames > 1;
             debugPrint(
-              '[PhotonHDR] merge ok=${mergeRes['ok']} merged=${mergeRes['merged_frames']}/${mergeRes['input_frames']} '
+              '[PhotonHDR] merge ok=${mergeRes['ok']} merged=$mergedFrames/${mergeRes['input_frames']} '
               'dropped=${mergeRes['dropped_frames']} headroom=${mergeRes['headroom_stops']} '
               'timing=${mergeRes['elapsed_ms']}ms(dec=${mergeRes['decode_ms']},aln=${mergeRes['align_ms']},fus=${mergeRes['fusion_ms']},enc=${mergeRes['encode_ms']}) '
               'err=${mergeRes['error']}',
             );
-          } catch (_) {
+          } catch (e) {
+            debugPrint('[PhotonHDR] merge threw; preserving single-frame MediaStore DNG: $e');
           } finally {
-            // Always commit final DNG (merged or base fallback) to the reserved IS_PENDING URI
-            // so MediaStore never retains a 0-byte pending entry across any Android ROM.
+            // Round 113: MediaStore already holds the committed single-frame DNG from shutter time.
+            // Upgrade MediaStore ONLY when multi-frame merge genuinely succeeded (>1 frame).
             if (cap.uri.isNotEmpty && cap.uri != cap.readablePath) {
-              final synced = await CameraBridge.instance.syncMergedDngToMediaStore(
-                uri: cap.uri,
-                srcPath: cap.readablePath,
-                captureTimestampMs: nowMs,
-              );
-              if (synced) {
-                await StorageService.instance.invalidateCachedUri(cap.uri);
-                queuedItem = queuedItem.copyWith(sourcePath: cap.uri);
+              if (mergedMultiFrameOk) {
+                final synced = await CameraBridge.instance.syncMergedDngToMediaStore(
+                  uri: cap.uri,
+                  srcPath: cap.readablePath,
+                  captureTimestampMs: nowMs,
+                );
+                if (synced) {
+                  await StorageService.instance.invalidateCachedUri(cap.uri);
+                  queuedItem = queuedItem.copyWith(sourcePath: cap.uri);
+                } else {
+                  debugPrint('[PhotonHDR] mediaSync=false; keeping local merged readablePath for ${cap.displayName}');
+                }
               } else {
-                debugPrint('[PhotonHDR] mediaSync=false; keeping local readablePath for ${cap.displayName}');
+                // Keep the intact single-frame DNG already committed at cap.uri.
+                queuedItem = queuedItem.copyWith(sourcePath: cap.uri);
               }
             }
             for (final p in cap.hdrFramePaths) {
               if (p.isNotEmpty && p != cap.readablePath) {
                 StorageService.deleteCameraCaptureCacheFile(p);
+              }
+            }
+          }
+        } else if (cap.isJpegHdrToRaw &&
+            cap.hdrFramePaths.length > 1 &&
+            cap.readablePath.isNotEmpty) {
+          // Round 149: Synthesize standard Bayer Float32 `.pmdng` from non-RAW multi-frame JPEG burst.
+          final basePath = cap.readablePath;
+          final outPmdngPath = basePath.toLowerCase().endsWith('.jpg')
+              ? '${basePath.substring(0, basePath.length - 4)}.pmdng'
+              : '$basePath.pmdng';
+          final outDisplayName = cap.displayName.toLowerCase().endsWith('.jpg')
+              ? '${cap.displayName.substring(0, cap.displayName.length - 4)}.pmdng'
+              : '${cap.displayName}.pmdng';
+          bool mergedJpegHdrOk = false;
+          try {
+            final mergeRes = await PhotonWorker.instance.mergeHdrJpegBurstToPmdng(
+              framePaths: cap.hdrFramePaths,
+              outDngPath: outPmdngPath,
+              maxExtendStops: (cap.hdrExtendStops > 0 ? cap.hdrExtendStops : 3).toDouble(),
+              exposureProducts: cap.hdrFrameExposureProducts.length == cap.hdrFramePaths.length
+                  ? cap.hdrFrameExposureProducts
+                  : null,
+            );
+            final mergedFrames = (mergeRes['merged_frames'] as num?)?.toInt() ?? 0;
+            mergedJpegHdrOk = mergeRes['ok'] == true && mergedFrames > 1;
+            debugPrint(
+              '[PhotonHDR-JPEG] merge ok=${mergeRes['ok']} merged=$mergedFrames/${mergeRes['input_frames']} '
+              'dropped=${mergeRes['dropped_frames']} headroom=${mergeRes['headroom_stops']} '
+              'timing=${mergeRes['elapsed_ms']}ms(dec=${mergeRes['decode_ms']},aln=${mergeRes['align_ms']},fus=${mergeRes['fusion_ms']},enc=${mergeRes['encode_ms']}) '
+              'err=${mergeRes['error']}',
+            );
+          } catch (e) {
+            debugPrint('[PhotonHDR-JPEG] merge threw; preserving 0EV JPEG fallback: $e');
+          } finally {
+            if (mergedJpegHdrOk && File(outPmdngPath).existsSync()) {
+              final committedUri = await CameraBridge.instance.commitMergedPmdngToMediaStore(
+                srcPath: outPmdngPath,
+                displayName: outDisplayName,
+                captureTimestampMs: nowMs,
+              );
+              final resolvedSrc = committedUri.isNotEmpty ? committedUri : outPmdngPath;
+              if (committedUri.isNotEmpty) {
+                await StorageService.instance.invalidateCachedUri(committedUri);
+              }
+              queuedItem = queuedItem.copyWith(
+                isRaw: true,
+                displayName: outDisplayName,
+                sourcePath: resolvedSrc,
+                rawMediaUri: resolvedSrc,
+              );
+              // PMDNG succeeded: delete ALL cached JPEG burst frames (including 0EV base)
+              // so no stray .jpg remains anywhere.
+              for (final p in cap.hdrFramePaths) {
+                if (p.isNotEmpty) {
+                  StorageService.deleteCameraCaptureCacheFile(p);
+                }
+              }
+            } else {
+              // Merge failed or produced <2 frames: NOW commit the intact 0EV JPEG fallback
+              // to Pictures/PMCamera so the user never loses the shot.
+              final fallbackUri = cap.uri.isNotEmpty
+                  ? cap.uri
+                  : await CameraBridge.instance.commitFallbackJpegToMediaStore(
+                      srcPath: basePath,
+                      displayName: cap.displayName,
+                      captureTimestampMs: nowMs,
+                    );
+              if (fallbackUri.isNotEmpty) {
+                await StorageService.instance.invalidateCachedUri(fallbackUri);
+                queuedItem = queuedItem.copyWith(sourcePath: fallbackUri);
+              }
+              StorageService.deleteCameraCaptureCacheFile(outPmdngPath);
+              for (final p in cap.hdrFramePaths) {
+                if (p.isNotEmpty && p != cap.readablePath) {
+                  StorageService.deleteCameraCaptureCacheFile(p);
+                }
               }
             }
           }
@@ -1347,7 +1828,7 @@ class _CameraPageState extends State<CameraPage> with WidgetsBindingObserver, Si
           deleteOverrideAfterExport: canCleanTempCapture,
           prepareItem: prepareItemInQueue,
           refreshThumbnailAfter: true,
-          skipExport: exportPixels == CameraExportPixels.none,
+          skipExport: _deOverlayImage != null || exportPixels == CameraExportPixels.none,
           exportBinningOverride: exportPixels == CameraExportPixels.half ? PixelBinningMode.bin2x2 : null,
           onItemUpdated: (updated) {
             PhotoLibraryItem effective = updated;
@@ -1518,7 +1999,18 @@ class _CameraPageState extends State<CameraPage> with WidgetsBindingObserver, Si
                       key: ValueKey<String>('camera_aspect_opt_${opt.name}'),
                       onTap: () {
                         HapticFeedback.selectionClick();
-                        setState(() => _aspect = opt);
+                        setState(() {
+                          _hasUserSelectedAspect = true;
+                          _aspect = opt;
+                        });
+                        unawaited(
+                          AppSettingsStore.instance
+                              .update(
+                                (s) => s.copyWith(cameraAspectRatio: opt.name),
+                                overrideFile: widget.appSettingsOverrideFile,
+                              )
+                              .then<void>((_) {}, onError: (_) {}),
+                        );
                       },
                       borderRadius: BorderRadius.circular(6),
                       child: Container(
@@ -1686,8 +2178,7 @@ class _CameraPageState extends State<CameraPage> with WidgetsBindingObserver, Si
   }
 
   Future<void> _openLensCalibrationFromCamera() async {
-    _subPreviewTimer?.cancel();
-    _subPreviewTimer = null;
+    _stopSubPreviewTimer();
     _subPreviewBusy = false;
     if (widget.enableNativeCamera && Platform.isAndroid) {
       unawaited(CameraBridge.instance.setVolumeShutterEnabled(false));
@@ -1735,14 +2226,20 @@ class _CameraPageState extends State<CameraPage> with WidgetsBindingObserver, Si
             setSheetState(() {});
             widget.onSubpreviewFpsChanged?.call(clamped);
             unawaited(
-              AppSettingsStore.instance.load().then((s) {
-                return AppSettingsStore.instance.save(
-                  s.copyWith(cameraSubpreviewFps: clamped),
-                );
-              }).catchError((_) {}),
+              AppSettingsStore.instance
+                  .update(
+                    (s) => s.copyWith(cameraSubpreviewFps: clamped),
+                    overrideFile: widget.appSettingsOverrideFile,
+                  )
+                  .then<void>((_) {}, onError: (_) {}),
             );
             if (widget.enableNativeCamera && Platform.isAndroid) {
-              unawaited(CameraBridge.instance.setSubpreviewFps(clamped));
+              unawaited(
+                CameraBridge.instance.setSubpreviewFps(
+                  clamped,
+                  targetShortSide: _subpreviewTargetShortSide,
+                ),
+              );
               if (_subPreviewTimer != null) {
                 _startSubPreviewTimer();
               }
@@ -1753,12 +2250,21 @@ class _CameraPageState extends State<CameraPage> with WidgetsBindingObserver, Si
             setState(() => _swapPreviews = swap);
             setSheetState(() {});
             widget.onSwapPreviewsChanged?.call(swap);
+            if (widget.enableNativeCamera && Platform.isAndroid) {
+              unawaited(
+                CameraBridge.instance.setSubpreviewFps(
+                  _subpreviewFps,
+                  targetShortSide: swap ? 240 : 180,
+                ),
+              );
+            }
             unawaited(
-              AppSettingsStore.instance.load().then((s) {
-                return AppSettingsStore.instance.save(
-                  s.copyWith(swapCameraPreviews: swap),
-                );
-              }).catchError((_) {}),
+              AppSettingsStore.instance
+                  .update(
+                    (s) => s.copyWith(swapCameraPreviews: swap),
+                    overrideFile: widget.appSettingsOverrideFile,
+                  )
+                  .then<void>((_) {}, onError: (_) {}),
             );
           }
 
@@ -1766,11 +2272,12 @@ class _CameraPageState extends State<CameraPage> with WidgetsBindingObserver, Si
             setState(() => _hdrEnabled = enabled);
             setSheetState(() {});
             unawaited(
-              AppSettingsStore.instance.load().then((s) {
-                return AppSettingsStore.instance.save(
-                  s.copyWith(cameraHdrEnabled: enabled),
-                );
-              }).catchError((_) {}),
+              AppSettingsStore.instance
+                  .update(
+                    (s) => s.copyWith(cameraHdrEnabled: enabled),
+                    overrideFile: widget.appSettingsOverrideFile,
+                  )
+                  .then<void>((_) {}, onError: (_) {}),
             );
           }
 
@@ -1779,11 +2286,12 @@ class _CameraPageState extends State<CameraPage> with WidgetsBindingObserver, Si
             setState(() => _hdrExtendStops = clamped);
             setSheetState(() {});
             unawaited(
-              AppSettingsStore.instance.load().then((s) {
-                return AppSettingsStore.instance.save(
-                  s.copyWith(cameraHdrStops: clamped),
-                );
-              }).catchError((_) {}),
+              AppSettingsStore.instance
+                  .update(
+                    (s) => s.copyWith(cameraHdrStops: clamped),
+                    overrideFile: widget.appSettingsOverrideFile,
+                  )
+                  .then<void>((_) {}, onError: (_) {}),
             );
           }
 
@@ -1794,11 +2302,12 @@ class _CameraPageState extends State<CameraPage> with WidgetsBindingObserver, Si
               unawaited(CameraBridge.instance.setAntibandingMode(mode));
             }
             unawaited(
-              AppSettingsStore.instance.load().then((s) {
-                return AppSettingsStore.instance.save(
-                  s.copyWith(cameraAntibandingMode: mode),
-                );
-              }).catchError((_) {}),
+              AppSettingsStore.instance
+                  .update(
+                    (s) => s.copyWith(cameraAntibandingMode: mode),
+                    overrideFile: widget.appSettingsOverrideFile,
+                  )
+                  .then<void>((_) {}, onError: (_) {}),
             );
           }
 
@@ -1806,11 +2315,12 @@ class _CameraPageState extends State<CameraPage> with WidgetsBindingObserver, Si
             setState(() => _cameraExportPixels = mode);
             setSheetState(() {});
             unawaited(
-              AppSettingsStore.instance.load().then((s) {
-                return AppSettingsStore.instance.save(
-                  s.copyWith(cameraExportPixels: mode),
-                );
-              }).catchError((_) {}),
+              AppSettingsStore.instance
+                  .update(
+                    (s) => s.copyWith(cameraExportPixels: mode),
+                    overrideFile: widget.appSettingsOverrideFile,
+                  )
+                  .then<void>((_) {}, onError: (_) {}),
             );
           }
 
@@ -1824,6 +2334,8 @@ class _CameraPageState extends State<CameraPage> with WidgetsBindingObserver, Si
               _antibandingMode = 'auto';
               _subpreviewFps = 10;
               _swapPreviews = false;
+              _aspect = CameraAspectOption.r3x4;
+              _hasUserSelectedAspect = false;
               _defaultPresetId = _resolveDefaultPreset(null, _presets).id;
             });
             setSheetState(() {});
@@ -1831,7 +2343,7 @@ class _CameraPageState extends State<CameraPage> with WidgetsBindingObserver, Si
             widget.onSwapPreviewsChanged?.call(false);
             if (widget.enableNativeCamera && Platform.isAndroid) {
               unawaited(CameraBridge.instance.setAntibandingMode('auto'));
-              unawaited(CameraBridge.instance.setSubpreviewFps(10));
+              unawaited(CameraBridge.instance.setSubpreviewFps(10, targetShortSide: 180));
               if (!_opening && _session != null) {
                 _startSubPreviewTimer();
               }
@@ -1844,21 +2356,20 @@ class _CameraPageState extends State<CameraPage> with WidgetsBindingObserver, Si
             );
             unawaited(
               AppSettingsStore.instance
-                  .load(overrideFile: widget.appSettingsOverrideFile)
-                  .then((s) {
-                return AppSettingsStore.instance.save(
-                  s.copyWith(
-                    cameraExportPixels: CameraExportPixels.full,
-                    cameraHdrEnabled: true,
-                    cameraHdrStops: 6,
-                    cameraAntibandingMode: 'auto',
-                    cameraSubpreviewFps: 10,
-                    swapCameraPreviews: false,
-                    clearCameraDefaultPresetId: true,
-                  ),
-                  overrideFile: widget.appSettingsOverrideFile,
-                );
-              }).catchError((_) {}),
+                  .update(
+                    (s) => s.copyWith(
+                      cameraExportPixels: CameraExportPixels.full,
+                      cameraHdrEnabled: true,
+                      cameraHdrStops: 6,
+                      cameraAntibandingMode: 'auto',
+                      cameraSubpreviewFps: 10,
+                      swapCameraPreviews: false,
+                      cameraAspectRatio: CameraAspectOption.r3x4.name,
+                      clearCameraDefaultPresetId: true,
+                    ),
+                    overrideFile: widget.appSettingsOverrideFile,
+                  )
+                  .then<void>((_) {}, onError: (_) {}),
             );
           }
 
@@ -2130,6 +2641,7 @@ class _CameraPageState extends State<CameraPage> with WidgetsBindingObserver, Si
   Widget _buildPreviewBox(ThemeData theme, double boxW, double boxH) {
     final lenses = _session?.lenses ?? const <CameraLensInfo>[];
     final boxSize = Size(boxW, boxH);
+    _lastPreviewBoxSize = boxSize;
     return Center(
       child: SizedBox(
         key: const ValueKey<String>('camera_main_preview_box'),
@@ -2207,6 +2719,20 @@ class _CameraPageState extends State<CameraPage> with WidgetsBindingObserver, Si
                 ),
 
                 // AF/AE gesture overlay (tap / long-press / drag split AE ring)
+                if (_deOverlayImage != null)
+                  IgnorePointer(
+                    child: _AdditiveBlendLayer(
+                      key: const ValueKey<String>('camera_double_exposure_overlay'),
+                      opacity: 0.5,
+                      child: RotatedBox(
+                        quarterTurns: _deOverlayQuarterTurns,
+                        child: RawImage(
+                          image: _deOverlayImage,
+                          fit: BoxFit.contain,
+                        ),
+                      ),
+                    ),
+                  ),
                 GestureDetector(
                   key: const ValueKey<String>('camera_preview_gesture_layer'),
                   behavior: HitTestBehavior.translucent,
@@ -2214,7 +2740,7 @@ class _CameraPageState extends State<CameraPage> with WidgetsBindingObserver, Si
                   onLongPressStart: (d) => _onPreviewLongPressStart(d, boxSize),
                   onPanStart: (d) => _onPreviewPanStart(d, boxSize),
                   onPanUpdate: (d) => _onPreviewPanUpdate(d, boxSize),
-                  onPanEnd: _onPreviewPanEnd,
+                  onPanEnd: (d) => _onPreviewPanEnd(d, boxSize),
                   child: CustomPaint(
                     key: ValueKey<String>(
                       'camera_af_ae_${_afAeState.name}_${_aeNorm != null ? "split" : "merged"}',
@@ -2234,70 +2760,20 @@ class _CameraPageState extends State<CameraPage> with WidgetsBindingObserver, Si
                     child: ColoredBox(color: Colors.black.withValues(alpha: 0.45)),
                   ),
 
-                // Translucent lens switch buttons at bottom edge of preview (rear focal pills)
-                if (!_isFrontCamera && lenses.where((l) => !l.isFront).length > 1)
-                  Positioned(
-                    left: 0,
-                    right: 0,
-                    bottom: 8,
-                    child: Center(
-                      child: Container(
-                        padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 3),
-                        decoration: BoxDecoration(
-                          color: Colors.black.withValues(alpha: 0.42),
-                          borderRadius: BorderRadius.circular(18),
-                        ),
-                        child: Row(
-                          mainAxisSize: MainAxisSize.min,
-                          children: lenses.where((l) => !l.isFront).map((lens) {
-                            final sel = lens.id == _session?.activeLensId;
-                            return GestureDetector(
-                              onTap: () => _switchLens(lens),
-                              child: Container(
-                                margin: const EdgeInsets.symmetric(horizontal: 2),
-                                padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 4),
-                                decoration: BoxDecoration(
-                                  color: sel
-                                      ? Colors.white.withValues(alpha: 0.28)
-                                      : Colors.transparent,
-                                  borderRadius: BorderRadius.circular(14),
-                                ),
-                                child: Text(
-                                  lens.label,
-                                  style: TextStyle(
-                                    fontSize: 11.5,
-                                    fontWeight: sel ? FontWeight.w700 : FontWeight.w500,
-                                    color: sel ? Colors.white : Colors.white70,
-                                  ),
-                                ),
-                              ),
-                            );
-                          }).toList(),
-                        ),
-                      ),
-                    ),
-                  ),
-
-                // Front / Back camera toggle button (bottom-right of preview)
-                if (lenses.any((l) => l.isFront) && lenses.any((l) => !l.isFront))
-                  Positioned(
-                    right: 10,
-                    bottom: 8,
-                    child: GestureDetector(
-                      key: const ValueKey<String>('camera_flip_front_back_btn'),
-                      onTap: _toggleFrontBackCamera,
-                      child: Container(
-                        padding: const EdgeInsets.all(7),
-                        decoration: BoxDecoration(
-                          color: Colors.black.withValues(alpha: 0.46),
-                          shape: BoxShape.circle,
-                        ),
-                        child: Icon(
-                          Icons.cameraswitch_rounded,
-                          size: 18,
-                          color: _isFrontCamera ? const Color(0xFFFFD54F) : Colors.white,
-                        ),
-                      ),
+                // Edge-docked solid lens zoom tabs along bottom preview edge
+                // (rear lenses centered; front lens/group slides between bottom-right & bottom-left with handedness)
+                if (lenses.isNotEmpty)
+                  AnimatedBuilder(
+                    animation: _handedAnim,
+                    builder: (context, _) => CameraLensDockOverlay(
+                      lenses: lenses,
+                      activeLensId: _session?.activeLensId,
+                      previewWidth: boxW,
+                      handedProgress: Curves.easeInOutCubic.transform(_handedAnim.value),
+                      onSelectLens: (lens) {
+                        HapticFeedback.selectionClick();
+                        unawaited(_switchLens(lens));
+                      },
                     ),
                   ),
               ],
@@ -2321,8 +2797,11 @@ class _CameraPageState extends State<CameraPage> with WidgetsBindingObserver, Si
 
     return Scaffold(
       backgroundColor: theme.scaffoldBackgroundColor,
-      body: SafeArea(
-        child: LayoutBuilder(
+      body: Stack(
+        fit: StackFit.expand,
+        children: [
+          SafeArea(
+            child: LayoutBuilder(
           builder: (context, constraints) {
             final totalW = constraints.maxWidth;
             final totalH = constraints.maxHeight;
@@ -2890,6 +3369,86 @@ class _CameraPageState extends State<CameraPage> with WidgetsBindingObserver, Si
           },
         ),
       ),
+          AnimatedBuilder(
+            animation: _screenFillAnim,
+            builder: (context, _) {
+              final raw = _screenFillAnim.value;
+              if (raw <= 0.001) return const SizedBox.shrink();
+              final opacity = Curves.easeInOutCubic.transform(raw).clamp(0.0, 1.0);
+              final topInset = MediaQuery.paddingOf(context).top;
+              return Positioned.fill(
+                child: AbsorbPointer(
+                  absorbing: true,
+                  child: Opacity(
+                    key: const ValueKey<String>('camera_screen_fill_overlay'),
+                    opacity: opacity,
+                    child: Stack(
+                      fit: StackFit.expand,
+                      children: [
+                        const ColoredBox(color: Colors.white),
+                        Positioned(
+                          top: topInset + 28,
+                          left: 0,
+                          right: 0,
+                          child: Center(
+                            child: SizedBox(
+                              key: const ValueKey<String>('camera_screen_fill_gaze_dot'),
+                              width: 76,
+                              height: 76,
+                              child: Stack(
+                                alignment: Alignment.center,
+                                children: [
+                                  Container(
+                                    width: 76,
+                                    height: 76,
+                                    decoration: const BoxDecoration(
+                                      shape: BoxShape.circle,
+                                      gradient: RadialGradient(
+                                        colors: [
+                                          Color(0x99FF1744),
+                                          Color(0x44FF1744),
+                                          Color(0x00FF1744),
+                                        ],
+                                        stops: [0.22, 0.58, 1.0],
+                                      ),
+                                    ),
+                                  ),
+                                  Container(
+                                    width: 34,
+                                    height: 34,
+                                    decoration: const BoxDecoration(
+                                      shape: BoxShape.circle,
+                                      gradient: RadialGradient(
+                                        colors: [
+                                          Color(0xFFFF6E7A),
+                                          Color(0xFFFF1744),
+                                          Color(0xFFE5002B),
+                                        ],
+                                        stops: [0.0, 0.55, 1.0],
+                                      ),
+                                      boxShadow: [
+                                        BoxShadow(
+                                          color: Color(0xBBFF1744),
+                                          blurRadius: 18,
+                                          spreadRadius: 4,
+                                        ),
+                                      ],
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            ),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+              );
+            },
+          ),
+        ],
+      ),
     );
   }
 }
@@ -3250,29 +3809,21 @@ class _TactileShutterPainter extends CustomPainter {
 
     // Fluorescent white indicator light on the flash button when flash mode is active
     final ledCenter = Offset(fx, flashRect.top + math.max(8.5, flashRect.height * 0.16));
-    if (flashActive) {
-      canvas.drawCircle(
-        ledCenter,
-        6.2,
-        Paint()
-          ..color = const Color(0xFFFFFFFF).withValues(alpha: 0.72)
-          ..maskFilter = const MaskFilter.blur(BlurStyle.normal, 4.5),
-      );
-      canvas.drawCircle(
-        ledCenter,
-        2.7,
-        Paint()..color = const Color(0xFFFFFFFF),
-      );
-    } else {
-      canvas.drawCircle(
-        ledCenter,
-        2.2,
-        Paint()
-          ..color = isDark
-              ? Colors.black.withValues(alpha: 0.55)
-              : Colors.black.withValues(alpha: 0.22),
-      );
-    }
+    paintRadiantIndicatorLed(
+      canvas,
+      ledCenter,
+      active: flashActive,
+      glowColor: const Color(0xFFFFFFFF),
+      coreColor: const Color(0xFFFFFFFF),
+      offColor: isDark
+          ? Colors.black.withValues(alpha: 0.55)
+          : Colors.black.withValues(alpha: 0.22),
+      haloRadius: 6.2,
+      haloBlur: 4.5,
+      haloAlpha: 0.72,
+      coreRadius: 2.7,
+      offRadius: 2.2,
+    );
   }
 
   @override
@@ -3282,4 +3833,694 @@ class _TactileShutterPainter extends CustomPainter {
       oldDelegate.cornerRadius != cornerRadius ||
       oldDelegate.flashState != flashState ||
       oldDelegate.flashOnLeft != flashOnLeft;
+}
+
+class _AdditiveBlendLayer extends SingleChildRenderObjectWidget {
+  const _AdditiveBlendLayer({
+    super.key,
+    required this.opacity,
+    super.child,
+  });
+
+  final double opacity;
+
+  @override
+  RenderObject createRenderObject(BuildContext context) {
+    return _RenderAdditiveBlendLayer(opacity: opacity);
+  }
+
+  @override
+  void updateRenderObject(
+    BuildContext context,
+    covariant _RenderAdditiveBlendLayer renderObject,
+  ) {
+    renderObject.opacity = opacity;
+  }
+}
+
+class _RenderAdditiveBlendLayer extends RenderProxyBox {
+  _RenderAdditiveBlendLayer({required double opacity}) {
+    _opacity = opacity;
+  }
+
+  late double _opacity;
+  double get opacity => _opacity;
+  set opacity(double value) {
+    if (_opacity == value) return;
+    _opacity = value;
+    markNeedsPaint();
+  }
+
+  @override
+  void paint(PaintingContext context, Offset offset) {
+    if (child == null) return;
+    final alpha = (_opacity.clamp(0.0, 1.0) * 255).round();
+    final paint = Paint()
+      ..blendMode = BlendMode.plus
+      ..color = Color.fromARGB(alpha, 255, 255, 255);
+    context.canvas.saveLayer(offset & size, paint);
+    context.paintChild(child!, offset);
+    context.canvas.restore();
+  }
+}
+
+/// Formats a camera lens zoom label as a pure number (no `x` or text prefixes).
+/// A single front camera always displays as `'1'`.
+String formatCameraLensZoomNumber(
+  CameraLensInfo lens, {
+  required bool isSingleFront,
+}) {
+  if (isSingleFront) return '1';
+  double? val;
+  final match = RegExp(r'(\d+(?:\.\d+)?)').firstMatch(lens.label);
+  if (match != null) {
+    val = double.tryParse(match.group(1)!);
+  }
+  val ??= lens.zoomRatio;
+  if (!val.isFinite || val <= 0.0) {
+    val = 1.0;
+  }
+  final rounded = (val * 10.0).round() / 10.0;
+  if ((rounded - rounded.roundToDouble()).abs() < 1e-4) {
+    return rounded.round().toString();
+  }
+  return rounded.toStringAsFixed(1);
+}
+
+/// Solid, opaque edge-docked lens selector tabs seamlessly extending from the
+/// bottom preview bezel with concave outer fillets.
+///
+/// - Rear lenses sit inside a bottom-center horizontal rounded tab.
+/// - Front lens(es) sit inside a matching bottom-right horizontal rounded tab
+///   (never stacked vertically even on multi-front-camera devices).
+/// - Each lens is a rounded square button with a fluorescent green LED at
+///   top-center when active and a pure-number zoom label slightly below center.
+/// Shared radiant LED renderer used by both the flash indicator white LED
+/// and the camera lens zoom button fluorescent green LED.
+void paintRadiantIndicatorLed(
+  Canvas canvas,
+  Offset center, {
+  required bool active,
+  required Color glowColor,
+  required Color coreColor,
+  required Color offColor,
+  double haloRadius = 6.2,
+  double haloBlur = 4.5,
+  double haloAlpha = 0.72,
+  double outerBloomRadius = 0.0,
+  double outerBloomBlur = 0.0,
+  double outerBloomAlpha = 0.0,
+  double coreRadius = 2.7,
+  double offRadius = 2.2,
+}) {
+  if (active) {
+    if (outerBloomRadius > 0.0 && outerBloomAlpha > 0.0) {
+      canvas.drawCircle(
+        center,
+        outerBloomRadius,
+        Paint()
+          ..color = glowColor.withValues(alpha: outerBloomAlpha)
+          ..maskFilter = MaskFilter.blur(BlurStyle.normal, outerBloomBlur),
+      );
+    }
+    canvas.drawCircle(
+      center,
+      haloRadius,
+      Paint()
+        ..color = glowColor.withValues(alpha: haloAlpha)
+        ..maskFilter = MaskFilter.blur(BlurStyle.normal, haloBlur),
+    );
+    canvas.drawCircle(
+      center,
+      coreRadius,
+      Paint()..color = coreColor,
+    );
+  } else {
+    canvas.drawCircle(
+      center,
+      offRadius,
+      Paint()..color = offColor,
+    );
+  }
+}
+
+class _RadiantLedDot extends StatelessWidget {
+  const _RadiantLedDot({
+    super.key,
+    required this.active,
+    required this.glowColor,
+    required this.coreColor,
+    required this.offColor,
+    required this.isDark,
+  });
+
+  final bool active;
+  final Color glowColor;
+  final Color coreColor;
+  final Color offColor;
+  final bool isDark;
+
+  @override
+  Widget build(BuildContext context) {
+    return SizedBox(
+      width: 5.4,
+      height: 5.4,
+      child: CustomPaint(
+        painter: _RadiantLedDotPainter(
+          active: active,
+          glowColor: glowColor,
+          coreColor: coreColor,
+          offColor: offColor,
+          isDark: isDark,
+        ),
+      ),
+    );
+  }
+}
+
+class _RadiantLedDotPainter extends CustomPainter {
+  const _RadiantLedDotPainter({
+    required this.active,
+    required this.glowColor,
+    required this.coreColor,
+    required this.offColor,
+    required this.isDark,
+  });
+
+  final bool active;
+  final Color glowColor;
+  final Color coreColor;
+  final Color offColor;
+  final bool isDark;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    paintRadiantIndicatorLed(
+      canvas,
+      Offset(size.width * 0.5, size.height * 0.5),
+      active: active,
+      glowColor: glowColor,
+      coreColor: coreColor,
+      offColor: offColor,
+      haloRadius: 6.2,
+      haloBlur: 4.5,
+      haloAlpha: isDark ? 0.80 : 0.72,
+      outerBloomRadius: 9.2,
+      outerBloomBlur: 6.8,
+      outerBloomAlpha: isDark ? 0.34 : 0.26,
+      coreRadius: 2.3,
+      offRadius: 2.0,
+    );
+  }
+
+  @override
+  bool shouldRepaint(covariant _RadiantLedDotPainter oldDelegate) =>
+      oldDelegate.active != active ||
+      oldDelegate.glowColor != glowColor ||
+      oldDelegate.coreColor != coreColor ||
+      oldDelegate.offColor != offColor ||
+      oldDelegate.isDark != isDark;
+}
+
+class CameraLensDockOverlay extends StatelessWidget {
+  const CameraLensDockOverlay({
+    super.key,
+    required this.lenses,
+    required this.activeLensId,
+    required this.previewWidth,
+    required this.onSelectLens,
+    this.handedProgress = 0.0,
+  });
+
+  final List<CameraLensInfo> lenses;
+  final String? activeLensId;
+  final double previewWidth;
+  final ValueChanged<CameraLensInfo> onSelectLens;
+
+  /// `0.0` = right-handed (front dock at bottom-right),
+  /// `1.0` = left-handed (front dock at bottom-left).
+  final double handedProgress;
+
+  @override
+  Widget build(BuildContext context) {
+    final backLenses = lenses.where((l) => !l.isFront).toList();
+    final frontLenses = lenses.where((l) => l.isFront).toList();
+    final showBack =
+        backLenses.length > 1 || (backLenses.isNotEmpty && frontLenses.isNotEmpty);
+    final showFront = frontLenses.isNotEmpty;
+    if (!showBack && !showFront) {
+      return const SizedBox.shrink();
+    }
+
+    final theme = Theme.of(context);
+    final isDark = theme.brightness == Brightness.dark;
+    final shellColor = theme.scaffoldBackgroundColor;
+    final bezelBorderColor = theme.dividerColor.withValues(alpha: isDark ? 0.65 : 0.78);
+    // Solid opaque fill matching `_buildParamButton`'s visual surface color
+    // (`surfaceContainerHigh` @ 0.72 over `scaffoldBackgroundColor`).
+    final paramMatchedFill = Color.alphaBlend(
+      theme.colorScheme.surfaceContainerHigh.withValues(alpha: 0.72),
+      theme.scaffoldBackgroundColor,
+    );
+    final paramMatchedBorder = theme.dividerColor;
+
+    const double targetBtn = 38.0;
+    const double minBtn = 28.0;
+    const double gap = 4.0;
+    const double padH = 5.0;
+    const double padTop = 5.0;
+    const double padBot = 4.0;
+    const double rFillet = 9.0;
+    const double rTop = 9.0;
+    const double minGroupGap = 6.0;
+
+    double tabBodyW(int count, double btn) {
+      if (count <= 0) return 0.0;
+      return padH * 2 + count * btn + math.max(0, count - 1) * gap;
+    }
+
+    double btnSize = targetBtn;
+    if (showBack && showFront) {
+      final totalCount = backLenses.length + frontLenses.length;
+      final fixedOverhead = (padH * 4) +
+          math.max(0, backLenses.length - 1) * gap +
+          math.max(0, frontLenses.length - 1) * gap +
+          rFillet * 3 +
+          minGroupGap +
+          6.0;
+      final maxFitBtn = (previewWidth - fixedOverhead) / totalCount;
+      if (maxFitBtn < btnSize) {
+        btnSize = maxFitBtn.clamp(minBtn, targetBtn);
+      }
+    } else {
+      final count = showBack ? backLenses.length : frontLenses.length;
+      final fixedOverhead =
+          padH * 2 + math.max(0, count - 1) * gap + rFillet * 2 + 8.0;
+      final maxFitBtn = (previewWidth - fixedOverhead) / math.max(1, count);
+      if (maxFitBtn < btnSize) {
+        btnSize = maxFitBtn.clamp(minBtn, targetBtn);
+      }
+    }
+
+    final double tabH = padTop + btnSize + padBot;
+    final double backBodyW = showBack ? tabBodyW(backLenses.length, btnSize) : 0.0;
+    final double frontBodyW = showFront ? tabBodyW(frontLenses.length, btnSize) : 0.0;
+    final double backTotalW = showBack ? backBodyW + rFillet * 2 : 0.0;
+    final double frontTotalW = showFront ? frontBodyW + rFillet : 0.0;
+
+    final t = handedProgress.clamp(0.0, 1.0);
+    final centeredBackLeft = (previewWidth - backTotalW) * 0.5;
+    double backLeftRight = centeredBackLeft;
+    double backLeftLeft = centeredBackLeft;
+    if (showBack && showFront) {
+      final frontLeftWhenRight = previewWidth - frontTotalW;
+      if (backLeftRight + backTotalW + minGroupGap > frontLeftWhenRight) {
+        backLeftRight = math.max(2.0, frontLeftWhenRight - minGroupGap - backTotalW);
+      }
+      final frontRightWhenLeft = frontTotalW;
+      if (backLeftLeft < frontRightWhenLeft + minGroupGap) {
+        backLeftLeft = math.min(
+          math.max(2.0, previewWidth - backTotalW - 2.0),
+          frontRightWhenLeft + minGroupGap,
+        );
+      }
+    }
+    final double backLeft = backLeftRight + (backLeftLeft - backLeftRight) * t;
+
+    Widget buildLensButton(
+      CameraLensInfo lens, {
+      required bool isSingleFront,
+      required bool assignKeys,
+    }) {
+      final sel = lens.id == activeLensId;
+      final label = formatCameraLensZoomNumber(lens, isSingleFront: isSingleFront);
+      final textColor = sel
+          ? theme.colorScheme.onSurface
+          : theme.colorScheme.onSurface.withValues(alpha: 0.78);
+      final offLedColor = isDark
+          ? Colors.black.withValues(alpha: 0.50)
+          : Colors.black.withValues(alpha: 0.22);
+
+      return GestureDetector(
+        key: assignKeys
+            ? ValueKey<String>(
+                lens.isFront
+                    ? 'camera_lens_front_btn_${lens.id}'
+                    : 'camera_lens_back_btn_${lens.id}',
+              )
+            : null,
+        behavior: HitTestBehavior.opaque,
+        onTap: () => onSelectLens(lens),
+        child: Container(
+          width: btnSize,
+          height: btnSize,
+          decoration: BoxDecoration(
+            color: paramMatchedFill,
+            borderRadius: BorderRadius.circular(6),
+            border: Border.all(color: paramMatchedBorder, width: 1.0),
+          ),
+          child: Stack(
+            clipBehavior: Clip.none,
+            children: [
+              Positioned(
+                top: (btnSize * 0.14).clamp(4.0, 6.0),
+                left: 0,
+                right: 0,
+                child: Center(
+                  child: _RadiantLedDot(
+                    key: assignKeys
+                        ? ValueKey<String>(
+                            sel
+                                ? 'camera_lens_led_on_${lens.id}'
+                                : 'camera_lens_led_off_${lens.id}',
+                          )
+                        : null,
+                    active: sel,
+                    glowColor: const Color(0xFF00E676),
+                    coreColor: const Color(0xFFB4FFD8),
+                    offColor: offLedColor,
+                    isDark: isDark,
+                  ),
+                ),
+              ),
+              Positioned(
+                top: btnSize * 0.34,
+                left: 2,
+                right: 2,
+                bottom: 2,
+                child: Center(
+                  child: FittedBox(
+                    fit: BoxFit.scaleDown,
+                    child: Text(
+                      label,
+                      style: TextStyle(
+                        fontSize: 12.0,
+                        height: 1.0,
+                        fontWeight: FontWeight.w600,
+                        color: textColor,
+                        fontFeatures: const [FontFeature.tabularFigures()],
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ),
+      );
+    }
+
+    Widget buildLensRow(
+      List<CameraLensInfo> group, {
+      required bool isSingleFront,
+      required bool assignKeys,
+    }) {
+      return Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          for (int i = 0; i < group.length; i++) ...[
+            if (i > 0) const SizedBox(width: gap),
+            buildLensButton(
+              group[i],
+              isSingleFront: isSingleFront,
+              assignKeys: assignKeys,
+            ),
+          ],
+        ],
+      );
+    }
+
+    final rightFrontActive = t < 0.5;
+    final showRightFront = showFront && t < 0.999;
+    final showLeftFront = showFront && t > 0.001;
+
+    return ClipRect(
+      child: Stack(
+        fit: StackFit.expand,
+        children: [
+          if (showBack)
+            Positioned(
+              key: const ValueKey<String>('camera_lens_back_dock'),
+              left: backLeft,
+              bottom: 0,
+              width: backTotalW,
+              height: tabH,
+              child: CustomPaint(
+                painter: _EdgeDockedLensTabPainter(
+                  fillColor: shellColor,
+                  borderColor: bezelBorderColor,
+                  filletRadius: rFillet,
+                  cornerRadius: rTop,
+                  dockMode: _EdgeDockedTabMode.center,
+                ),
+                child: Padding(
+                  padding: const EdgeInsets.fromLTRB(
+                    rFillet + padH,
+                    padTop,
+                    rFillet + padH,
+                    padBot,
+                  ),
+                  child: GestureDetector(
+                    behavior: HitTestBehavior.opaque,
+                    onTap: () {},
+                    child: buildLensRow(
+                      backLenses,
+                      isSingleFront: false,
+                      assignKeys: true,
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          if (showRightFront)
+            Positioned(
+              key: rightFrontActive
+                  ? const ValueKey<String>('camera_lens_front_dock')
+                  : null,
+              right: -(frontTotalW + 12.0) * t,
+              bottom: 0,
+              width: frontTotalW,
+              height: tabH + rFillet,
+              child: IgnorePointer(
+                ignoring: !rightFrontActive,
+                child: CustomPaint(
+                  painter: _EdgeDockedLensTabPainter(
+                    fillColor: shellColor,
+                    borderColor: bezelBorderColor,
+                    filletRadius: rFillet,
+                    cornerRadius: rTop,
+                    dockMode: _EdgeDockedTabMode.rightCorner,
+                  ),
+                  child: Padding(
+                    padding: const EdgeInsets.fromLTRB(
+                      rFillet + padH,
+                      rFillet + padTop,
+                      padH,
+                      padBot,
+                    ),
+                    child: GestureDetector(
+                      behavior: HitTestBehavior.opaque,
+                      onTap: () {},
+                      child: buildLensRow(
+                        frontLenses,
+                        isSingleFront: frontLenses.length == 1,
+                        assignKeys: rightFrontActive,
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          if (showLeftFront)
+            Positioned(
+              key: !rightFrontActive
+                  ? const ValueKey<String>('camera_lens_front_dock')
+                  : null,
+              left: -(frontTotalW + 12.0) * (1.0 - t),
+              bottom: 0,
+              width: frontTotalW,
+              height: tabH + rFillet,
+              child: IgnorePointer(
+                ignoring: rightFrontActive,
+                child: CustomPaint(
+                  painter: _EdgeDockedLensTabPainter(
+                    fillColor: shellColor,
+                    borderColor: bezelBorderColor,
+                    filletRadius: rFillet,
+                    cornerRadius: rTop,
+                    dockMode: _EdgeDockedTabMode.leftCorner,
+                  ),
+                  child: Padding(
+                    padding: const EdgeInsets.fromLTRB(
+                      padH,
+                      rFillet + padTop,
+                      rFillet + padH,
+                      padBot,
+                    ),
+                    child: GestureDetector(
+                      behavior: HitTestBehavior.opaque,
+                      onTap: () {},
+                      child: buildLensRow(
+                        frontLenses,
+                        isSingleFront: frontLenses.length == 1,
+                        assignKeys: !rightFrontActive,
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+            ),
+        ],
+      ),
+    );
+  }
+}
+
+enum _EdgeDockedTabMode {
+  center,
+  rightCorner,
+  leftCorner,
+}
+
+class _EdgeDockedLensTabPainter extends CustomPainter {
+  const _EdgeDockedLensTabPainter({
+    required this.fillColor,
+    required this.borderColor,
+    required this.filletRadius,
+    required this.cornerRadius,
+    required this.dockMode,
+  });
+
+  final Color fillColor;
+  final Color borderColor;
+  final double filletRadius;
+  final double cornerRadius;
+  final _EdgeDockedTabMode dockMode;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final w = size.width;
+    final h = size.height;
+    final rf = filletRadius;
+    final rt = cornerRadius;
+
+    final fillPath = Path();
+    final strokePath = Path();
+
+    switch (dockMode) {
+      case _EdgeDockedTabMode.center:
+        // Bottom-center tab with concave outer fillets on both bottom-left and bottom-right
+        strokePath
+          ..moveTo(0, h)
+          ..arcToPoint(
+            Offset(rf, h - rf),
+            radius: Radius.circular(rf),
+            clockwise: false,
+          )
+          ..lineTo(rf, rt)
+          ..arcToPoint(
+            Offset(rf + rt, 0),
+            radius: Radius.circular(rt),
+            clockwise: true,
+          )
+          ..lineTo(w - rf - rt, 0)
+          ..arcToPoint(
+            Offset(w - rf, rt),
+            radius: Radius.circular(rt),
+            clockwise: true,
+          )
+          ..lineTo(w - rf, h - rf)
+          ..arcToPoint(
+            Offset(w, h),
+            radius: Radius.circular(rf),
+            clockwise: false,
+          );
+
+        fillPath
+          ..addPath(strokePath, Offset.zero)
+          ..lineTo(w, h + 1.5)
+          ..lineTo(0, h + 1.5)
+          ..close();
+
+      case _EdgeDockedTabMode.rightCorner:
+        // Bottom-right corner tab: concave fillet on bottom-left & top-right edge transition
+        strokePath
+          ..moveTo(0, h)
+          ..arcToPoint(
+            Offset(rf, h - rf),
+            radius: Radius.circular(rf),
+            clockwise: false,
+          )
+          ..lineTo(rf, rf + rt)
+          ..arcToPoint(
+            Offset(rf + rt, rf),
+            radius: Radius.circular(rt),
+            clockwise: true,
+          )
+          ..lineTo(w - rf, rf)
+          ..arcToPoint(
+            Offset(w, 0),
+            radius: Radius.circular(rf),
+            clockwise: false,
+          );
+
+        fillPath
+          ..addPath(strokePath, Offset.zero)
+          ..lineTo(w + 1.5, 0)
+          ..lineTo(w + 1.5, h + 1.5)
+          ..lineTo(0, h + 1.5)
+          ..close();
+
+      case _EdgeDockedTabMode.leftCorner:
+        // Bottom-left corner tab: mirrored concave fillet on top-left & bottom-right edge transition
+        strokePath
+          ..moveTo(0, 0)
+          ..arcToPoint(
+            Offset(rf, rf),
+            radius: Radius.circular(rf),
+            clockwise: false,
+          )
+          ..lineTo(w - rf - rt, rf)
+          ..arcToPoint(
+            Offset(w - rf, rf + rt),
+            radius: Radius.circular(rt),
+            clockwise: true,
+          )
+          ..lineTo(w - rf, h - rf)
+          ..arcToPoint(
+            Offset(w, h),
+            radius: Radius.circular(rf),
+            clockwise: false,
+          );
+
+        fillPath
+          ..addPath(strokePath, Offset.zero)
+          ..lineTo(w, h + 1.5)
+          ..lineTo(-1.5, h + 1.5)
+          ..lineTo(-1.5, 0)
+          ..close();
+    }
+
+    canvas.drawPath(
+      fillPath,
+      Paint()
+        ..color = fillColor
+        ..style = PaintingStyle.fill,
+    );
+    canvas.drawPath(
+      strokePath,
+      Paint()
+        ..color = borderColor
+        ..style = PaintingStyle.stroke
+        ..strokeWidth = 1.0,
+    );
+  }
+
+  @override
+  bool shouldRepaint(covariant _EdgeDockedLensTabPainter oldDelegate) =>
+      oldDelegate.fillColor != fillColor ||
+      oldDelegate.borderColor != borderColor ||
+      oldDelegate.filletRadius != filletRadius ||
+      oldDelegate.cornerRadius != cornerRadius ||
+      oldDelegate.dockMode != dockMode;
 }

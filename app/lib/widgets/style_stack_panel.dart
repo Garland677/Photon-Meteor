@@ -6,7 +6,7 @@ import '../models/curve_math.dart';
 import '../models/edit_document.dart';
 import '../models/spectral_init.dart';
 import '../models/style_stack.dart';
-import 'app_long_press.dart';
+import 'layer_visibility_eye_button.dart';
 import 'layer_reorder_list.dart';
 import 'curve_preview_button.dart';
 import 'tactile_ruler_slider.dart';
@@ -353,7 +353,6 @@ class _StyleStackPanelState extends State<StyleStackPanel> {
     bool isOverlay = false,
   }) {
     final theme = Theme.of(context);
-    final isDark = theme.brightness == Brightness.dark;
     final isExpanded = !isOverlay && _expandedCardId == card.id;
     final title = _cardTitle(zh, card);
 
@@ -362,48 +361,17 @@ class _StyleStackPanelState extends State<StyleStackPanel> {
       children: [
         Padding(
           padding: const EdgeInsets.fromLTRB(6, 5, 4, 5),
-          child: Tooltip(
-            message: zh ? '可见性（长按预览至本层）' : 'Visibility (hold to preview up to here)',
-            triggerMode: TooltipTriggerMode.manual,
-            child: AppLongPressDetector(
-              enabled: !isOverlay && widget.onLongPressStyleEyeStart != null,
-              onLongPressStart: (_) => widget.onLongPressStyleEyeStart?.call(index, card, title),
-              onLongPressEnd: () => widget.onLongPressStyleEyeEnd?.call(),
-              onLongPressCancel: () => widget.onLongPressStyleEyeEnd?.call(),
-              child: Material(
-                key: ValueKey<String>('style_vis_${card.id}'),
-                color: card.enabled
-                    ? (isDark ? const Color(0xFF2E2E2E) : const Color(0xFFE5E5E5))
-                    : (isDark ? const Color(0xFF1A1A1A) : const Color(0xFFD5D5D5)),
-                borderRadius: BorderRadius.circular(8),
-                child: InkWell(
-                  borderRadius: BorderRadius.circular(8),
-                  onTap: isOverlay
-                      ? null
-                      : () => _updateCard(index, card.copyWith(enabled: !card.enabled), commit: true),
-                  child: Container(
-                    width: 48,
-                    height: 24,
-                    alignment: Alignment.center,
-                    decoration: BoxDecoration(
-                      borderRadius: BorderRadius.circular(8),
-                      border: Border.all(
-                        color: card.enabled
-                            ? theme.colorScheme.primary.withValues(alpha: 0.45)
-                            : theme.dividerColor.withValues(alpha: 0.55),
-                      ),
-                    ),
-                    child: Icon(
-                      card.enabled ? Icons.visibility_outlined : Icons.visibility_off_outlined,
-                      size: 17,
-                      color: card.enabled
-                          ? theme.colorScheme.primary
-                          : theme.textTheme.bodySmall?.color?.withValues(alpha: 0.55),
-                    ),
-                  ),
-                ),
-              ),
-            ),
+          child: LayerVisibilityEyeButton(
+            key: ValueKey<String>('style_vis_${card.id}'),
+            visible: card.enabled,
+            tooltip: zh ? '可见性（长按预览至本层）' : 'Visibility (hold to preview up to here)',
+            enabled: !isOverlay,
+            onTap: () => _updateCard(index, card.copyWith(enabled: !card.enabled), commit: true),
+            onLongPressStart: widget.onLongPressStyleEyeStart != null
+                ? () => widget.onLongPressStyleEyeStart!(index, card, title)
+                : null,
+            onLongPressEnd: widget.onLongPressStyleEyeEnd,
+            onLongPressCancel: widget.onLongPressStyleEyeEnd,
           ),
         ),
         Expanded(

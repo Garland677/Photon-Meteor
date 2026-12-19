@@ -58,8 +58,9 @@ fn eval_curve_b_clamped(x: f32) -> f32 {
     return fract(h0 + dh * (pos - f32(i0)) + 1.0);
 }
 
-// Computes gain-scaled, band-normalized inhibitor release D_i = E_i / (E_i + 0.184) in [0, 1).
-// u.curve_info.w = ref_energy, u.extra.w = releaser.gain so gain amplifies inhibition capability.
+// Computes gain-scaled, band-normalized physical Michaelis-Menten inhibitor release
+// D_i = E_i / (E_i + 0.184) in [0, 1). Preserves natural optical highlight shoulder & crisp
+// shadow response when adjusting input exposure while keeping Round 100 lossless shadow floor.
 @compute @workgroup_size(8, 8, 1)
 fn compute_inhibitor(@builtin(global_invocation_id) gid: vec3<u32>) {
     let w = u32(u.dims_params.x);
@@ -67,7 +68,7 @@ fn compute_inhibitor(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (gid.x >= w || gid.y >= h) { return; }
     let idx = gid.y * w + gid.x;
     let spec_sum = bitcast<f32>(latent_spec[idx]);
-    let ref_e = max(u.curve_info.w, 1e-6);
+    let ref_e = max(u.curve_info.w, 1e-9);
     let rel_gain = max(u.extra.w, 0.0);
     let e_norm = (spec_sum / ref_e) * rel_gain;
     scalar_a[idx] = e_norm / (e_norm + 0.184);
@@ -245,18 +246,20 @@ fn chromogenic_emit_accumulate(@builtin(global_invocation_id) gid: vec3<u32>) {
     let idx = gid.y * w + gid.x;
     let spec_sum = bitcast<f32>(latent_spec[idx]);
 
-    let ref_e = max(u.curve_info.w, 1e-6);
+    let ref_e = max(u.curve_info.w, 1e-9);
     let e_norm = spec_sum / ref_e;
-    if (e_norm <= 1e-7) {
+    if (e_norm <= 1e-10) {
         return;
     }
+    let floor_t = clamp((e_norm - 1e-10) / (1e-8 - 1e-10), 0.0, 1.0);
+    let floor_fade = floor_t * floor_t * (3.0 - 2.0 * floor_t);
 
     // Apply multiplicative DIR suppression factor `remain = 1 - suppression` on emission intensity.
     let remain = clamp(1.0 - scalar_b[idx], 0.0, 1.0);
     if (remain <= 1e-5) {
         return;
     }
-    let log_e_eff = log2(max(e_norm, 1e-7) / 0.184);
+    let log_e_eff = log2(max(e_norm, 1e-10) / 0.184);
 
     let gain = max(u.dims_params.z, 0.0);
     let log_emit = eval_curve_a_tangent(log_e_eff);
@@ -276,7 +279,7 @@ fn chromogenic_emit_accumulate(@builtin(global_invocation_id) gid: vec3<u32>) {
         mix(hue_spec_lut[b0 + 1u], hue_spec_lut[b1 + 1u], ht),
         mix(hue_spec_lut[b0 + 2u], hue_spec_lut[b1 + 2u], ht),
     );
-    let emit_scale = 0.184 * exp2(clamp(log_emit, -16.0, 16.0)) * gain * remain;
+    let emit_scale = 0.184 * exp2(clamp(log_emit, -20.0, 20.0)) * gain * remain * floor_fade;
     let rec_emit = max(rec_unit * emit_scale, vec3<f32>(0.0));
     let prev = emitted_rec2020[idx].rgb;
     emitted_rec2020[idx] = vec4<f32>(prev + rec_emit, 1.0);

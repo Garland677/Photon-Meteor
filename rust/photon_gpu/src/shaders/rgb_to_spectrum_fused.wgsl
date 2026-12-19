@@ -25,7 +25,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let rgb = max(in_rgb[idx].rgb, vec3<f32>(0.0));
     let s_in = rgb.r + rgb.g + rgb.b;
 
-    if (s_in <= 1e-8) {
+    if (s_in <= 1e-11) {
         for (var c = 0u; c < n_layers; c = c + 1u) {
             out_latents[c * px_count + idx] = 0u;
         }
@@ -65,8 +65,8 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             + w10 * basis_table[i10 + b1]
             + w01 * basis_table[i01 + b1]
             + w11 * basis_table[i11 + b1];
-        let s0 = clamp(r0 * s_in * d65_spd[b0], 0.0, 65000.0);
-        let s1 = clamp(r1 * s_in * d65_spd[b1], 0.0, 65000.0);
+        let s0 = max(r0 * s_in * d65_spd[b0], 0.0);
+        let s1 = max(r1 * s_in * d65_spd[b1], 0.0);
         beam[p] = vec2<f32>(s0, s1);
     }
 

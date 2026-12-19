@@ -1,5 +1,5 @@
 struct SpectralUniforms {
-    // x: width, y: height, z: reserved, w: reserved
+    // x: width, y: height, z: spec_norm_scale (>0 => scale f16 beam to avoid underflow/overflow), w: reserved
     dims_lut: vec4<f32>,
 };
 
@@ -21,12 +21,13 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let s_in = rgb.r + rgb.g + rgb.b;
     let out_base = idx * 16u;
 
-    if (s_in <= 1e-8) {
+    if (s_in <= 1e-11) {
         for (var p = 0u; p < 16u; p = p + 1u) {
             out_spec[out_base + p] = 0u;
         }
         return;
     }
+    let spec_scale = select(1.0, u.dims_lut.z, u.dims_lut.z > 0.0);
 
     let rn = rgb.r / s_in;
     let gn = rgb.g / s_in;
@@ -60,8 +61,8 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             + w10 * basis_table[i10 + b1]
             + w01 * basis_table[i01 + b1]
             + w11 * basis_table[i11 + b1];
-        let s0 = clamp(r0 * s_in * d65_spd[b0], 0.0, 65000.0);
-        let s1 = clamp(r1 * s_in * d65_spd[b1], 0.0, 65000.0);
+        let s0 = clamp(r0 * s_in * d65_spd[b0] * spec_scale, 0.0, 65000.0);
+        let s1 = clamp(r1 * s_in * d65_spd[b1] * spec_scale, 0.0, 65000.0);
         out_spec[out_base + p] = pack2x16float(vec2<f32>(s0, s1));
     }
 }

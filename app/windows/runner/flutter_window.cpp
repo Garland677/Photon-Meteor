@@ -7,6 +7,8 @@
 
 #include <optional>
 #include <string>
+#include <utility>
+#include <vector>
 
 #include "flutter/generated_plugin_registrant.h"
 
@@ -219,6 +221,7 @@ bool FlutterWindow::OnCreate() {
         }
         result->NotImplemented();
       });
+
   SetChildContent(flutter_controller_->view()->GetNativeWindow());
 
   flutter_controller_->engine()->SetNextFrameCallback([&]() {

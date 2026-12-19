@@ -23,6 +23,7 @@ class ExportQueueTask {
     this.refreshThumbnailAfter = false,
     this.onItemUpdated,
     this.skipExport = false,
+    this.customRunner,
     this.exportBinningOverride,
   });
 
@@ -36,6 +37,7 @@ class ExportQueueTask {
   final bool refreshThumbnailAfter;
   final void Function(PhotoLibraryItem updated)? onItemUpdated;
   final bool skipExport;
+  final Future<void> Function()? customRunner;
   final PixelBinningMode? exportBinningOverride;
 }
 
@@ -149,16 +151,36 @@ class ExportQueueService {
   }
 
   Timer? _unthrottleTimer;
+  bool _appForeground = true;
+
+  void _syncUiYieldMode() {
+    if (_runnerOverride != null) return;
+    // Split GPU compute submissions into short chunks whenever the app UI is in foreground
+    // AND an export is running, so Flutter 60/120Hz animations stay smooth without shrinking
+    // spectral tiles or throttling CPU cores unnecessarily.
+    PhotonBridge.instance.setUiYieldMode(_appForeground && _running);
+  }
+
+  void setAppForeground(bool foreground) {
+    _appForeground = foreground;
+    _syncUiYieldMode();
+  }
 
   void setCameraActive(bool active, {bool deferUnthrottle = false}) {
     _cameraActive = active;
     _unthrottleTimer?.cancel();
     _unthrottleTimer = null;
+    if (_runnerOverride != null) return;
     if (active) {
       PhotonBridge.instance.setBackgroundThrottle(true);
+    } else if (deferUnthrottle) {
+      // Keep brief CPU/GPU throttle for 4s after leaving CameraPage so return transition is smooth.
+      _unthrottleTimer = Timer(const Duration(seconds: 4), () {
+        if (!_cameraActive && _runnerOverride == null) {
+          PhotonBridge.instance.setBackgroundThrottle(false);
+        }
+      });
     } else {
-      // Lift background throttling immediately once camera is no longer active so
-      // queued exports & merges run at full speed without artificial 600ms lag.
       PhotonBridge.instance.setBackgroundThrottle(false);
     }
   }
@@ -202,6 +224,7 @@ class ExportQueueService {
   Future<void> _drainLoop() async {
     if (_running) return;
     _running = true;
+    _syncUiYieldMode();
     try {
       while (_queue.isNotEmpty) {
         // Yield only during the brief hardware exposure window so capture never stalls.
@@ -221,11 +244,15 @@ class ExportQueueService {
         _syncPendingState();
         await _syncNotification(pendingCount.value);
 
+        var activeItem = current.item;
+        var effectiveReadableOverride = current.readableSourceOverride;
         try {
-          if (_runnerOverride != null) {
+          if (current.customRunner != null) {
+            await current.customRunner!();
+          } else if (_runnerOverride != null) {
             if (current.prepareItem != null) {
               try {
-                await current.prepareItem!(current.item);
+                activeItem = await current.prepareItem!(activeItem);
               } finally {
                 final c = _prepareCompleters.remove(current.item.id);
                 if (c != null && !c.isCompleted) {
@@ -237,10 +264,23 @@ class ExportQueueService {
               await _runnerOverride!(current);
             }
           } else {
-            var activeItem = current.item;
             if (current.prepareItem != null) {
               try {
                 activeItem = await current.prepareItem!(activeItem);
+                // Round 149: When a non-RAW multi-frame JPEG HDR burst upgrades into a
+                // Bayer Float32 `.pmdng`, switch export & thumbnail source to the `.pmdng`.
+                if (activeItem.isRaw &&
+                    !current.item.isRaw &&
+                    effectiveReadableOverride != null &&
+                    effectiveReadableOverride.toLowerCase().endsWith('.jpg')) {
+                  final pmdngPath =
+                      '${effectiveReadableOverride.substring(0, effectiveReadableOverride.length - 4)}.pmdng';
+                  if (File(pmdngPath).existsSync()) {
+                    effectiveReadableOverride = pmdngPath;
+                  } else {
+                    effectiveReadableOverride = null;
+                  }
+                }
                 await LibraryStore.instance.updateItem(activeItem.id, (_) => activeItem);
                 current.onItemUpdated?.call(activeItem);
               } finally {
@@ -267,7 +307,7 @@ class ExportQueueService {
               await ExportService.instance.exportSingle(
                 item: exportItem,
                 settings: current.settings,
-                readableSourceOverride: current.readableSourceOverride,
+                readableSourceOverride: effectiveReadableOverride,
                 thumbnailPath: fusedThumbPath,
                 thumbnailMaxEdge: fusedThumbPath != null ? 380 : null,
               );
@@ -285,14 +325,14 @@ class ExportQueueService {
                   }
                   refreshed = await LibraryStore.instance.refreshThumbnail(
                     activeItem,
-                    readableSourceOverride: current.readableSourceOverride,
+                    readableSourceOverride: effectiveReadableOverride,
                     deleteOldImmediately: false,
                   );
                 }
               } else {
                 refreshed = await LibraryStore.instance.refreshThumbnail(
                   activeItem,
-                  readableSourceOverride: current.readableSourceOverride,
+                  readableSourceOverride: effectiveReadableOverride,
                   deleteOldImmediately: false,
                 );
               }
@@ -331,8 +371,21 @@ class ExportQueueService {
               overridePath != null &&
               overridePath.isNotEmpty) {
             final stillQueued = _queue.any((t) => t.readableSourceOverride == overridePath);
-            if (!stillQueued) {
+            // Round 113: Never delete the local capture cache if the library item still
+            // relies on it (e.g. when MediaStore sync failed), preventing loss of the backup DNG.
+            final itemStillReliesOnOverride =
+                activeItem.sourcePath == overridePath || activeItem.rawMediaUri == overridePath;
+            if (!stillQueued && !itemStillReliesOnOverride) {
               StorageService.deleteCameraCaptureCacheFile(overridePath);
+            }
+            if (effectiveReadableOverride != null &&
+                effectiveReadableOverride.isNotEmpty &&
+                effectiveReadableOverride != overridePath) {
+              final effRelies = activeItem.sourcePath == effectiveReadableOverride ||
+                  activeItem.rawMediaUri == effectiveReadableOverride;
+              if (!effRelies) {
+                StorageService.deleteCameraCaptureCacheFile(effectiveReadableOverride);
+              }
             }
           }
         }
@@ -342,6 +395,7 @@ class ExportQueueService {
       }
     } finally {
       _running = false;
+      _syncUiYieldMode();
       _syncPendingState();
       if (_queue.isEmpty) {
         await _stopNotification();

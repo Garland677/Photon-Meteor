@@ -41,7 +41,7 @@ void main() {
 
       final winSvc = AppUpdateService(isAndroidOverride: false, isWindowsOverride: true);
       expect(winSvc.expectedAssetName('1.2.2'), 'Photon-Meteor-v1.2.2-windows-x64.zip');
-      expect(winSvc.currentVersion, '1.2.3');
+      expect(winSvc.currentVersion, '1.3.0');
 
       // 1. Newer release available -> updateAvailable + hasNewerVersion
       final svcUpdate = AppUpdateService(
@@ -189,8 +189,8 @@ void main() {
         resultDirOverride: tmpDir,
         releasesFetcher: () async => [
           {
-            'tag_name': '1.3.0',
-            'name': 'Photon Meteor 1.3.0',
+            'tag_name': '1.4.0',
+            'name': 'Photon Meteor 1.4.0',
             'body': '- 修复安卓端联网检查\n- 优化闪光预备对焦',
             'draft': false,
             'prerelease': false,
@@ -250,22 +250,22 @@ void main() {
       await tester.tap(find.byKey(const ValueKey<String>('settings_version_select_btn')));
       await tester.pumpAndSettle();
 
-      expect(find.byKey(const ValueKey<String>('version_newer_dot_1.3.0')), findsOneWidget);
+      expect(find.byKey(const ValueKey<String>('version_newer_dot_1.4.0')), findsOneWidget);
       expect(find.byKey(const ValueKey<String>('version_newer_dot_1.2.2')), findsNothing);
-      expect(find.byKey(const ValueKey<String>('version_item_1.3.0')), findsOneWidget);
+      expect(find.byKey(const ValueKey<String>('version_item_1.4.0')), findsOneWidget);
       expect(find.byKey(const ValueKey<String>('version_item_1.2.2')), findsOneWidget);
 
-      // 4. Tap version row 1.3.0 -> opens Release detail dialog with notes, download button & X cancel button
-      await tester.tap(find.byKey(const ValueKey<String>('version_item_1.3.0')));
+      // 4. Tap version row 1.4.0 -> opens Release detail dialog with notes, download button & X cancel button
+      await tester.tap(find.byKey(const ValueKey<String>('version_item_1.4.0')));
       await tester.pumpAndSettle();
 
-      expect(find.byKey(const ValueKey<String>('version_detail_dialog_1.3.0')), findsOneWidget);
+      expect(find.byKey(const ValueKey<String>('version_detail_dialog_1.4.0')), findsOneWidget);
       expect(find.textContaining('优化闪光预备对焦'), findsOneWidget);
-      expect(find.byKey(const ValueKey<String>('version_download_btn_1.3.0')), findsOneWidget);
+      expect(find.byKey(const ValueKey<String>('version_download_btn_1.4.0')), findsOneWidget);
       expect(find.byKey(const ValueKey<String>('version_detail_cancel_btn')), findsOneWidget);
 
       // 5. Tap download inside detail dialog -> bottom-to-top progress fill appears at 60%
-      await tester.tap(find.byKey(const ValueKey<String>('version_download_btn_1.3.0')));
+      await tester.tap(find.byKey(const ValueKey<String>('version_download_btn_1.4.0')));
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 50));
 
@@ -281,7 +281,7 @@ void main() {
       // 6. Tap X cancel button -> closes detail dialog, returning to version list
       await tester.tap(find.byKey(const ValueKey<String>('version_detail_cancel_btn')));
       await tester.pumpAndSettle();
-      expect(find.byKey(const ValueKey<String>('version_detail_dialog_1.3.0')), findsNothing);
+      expect(find.byKey(const ValueKey<String>('version_detail_dialog_1.4.0')), findsNothing);
       expect(find.byKey(const ValueKey<String>('version_item_1.2.2')), findsOneWidget);
     });
 

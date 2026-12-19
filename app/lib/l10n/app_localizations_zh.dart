@@ -257,7 +257,7 @@ class AppLocalizationsZh extends AppLocalizations {
   String get gain => '增益';
 
   @override
-  String get filterCurve => '滤色吸收曲线';
+  String get filterCurve => '滤色曲线';
 
   @override
   String get scattering => '散射';
@@ -273,6 +273,9 @@ class AppLocalizationsZh extends AppLocalizations {
 
   @override
   String get modeSceneAverage => '平均测光';
+
+  @override
+  String get modeLockOriginal => '锁定原始';
 
   @override
   String get printExposureEv => '投影曝光 (EV)';
@@ -354,6 +357,18 @@ class AppLocalizationsZh extends AppLocalizations {
 
   @override
   String get presetGlassRoomName => '玻璃房';
+
+  @override
+  String get presetShyName => '害羞';
+
+  @override
+  String get presetEveningBreezeName => '傍晚的风';
+
+  @override
+  String get presetColdWaterName => '冷水';
+
+  @override
+  String get presetGoldLeafName => '金箔';
 
   @override
   String get presetIndikaName => '印蒂卡';
@@ -738,6 +753,19 @@ class AppLocalizationsZh extends AppLocalizations {
   String get cameraFlashNoHardware => '当前镜头不支持闪光灯';
 
   @override
+  String get cameraScreenFillPermTitle => '需要修改系统设置权限';
+
+  @override
+  String get cameraScreenFillPermBody =>
+      '前置屏幕补光需要修改系统设置权限，以便在补光时将屏幕亮度拉至最高并在完成后自动恢复。未授权时仍会尽力调高窗口亮度。';
+
+  @override
+  String get cameraScreenFillPermGrant => '去授权';
+
+  @override
+  String get cameraScreenFillPermSkip => '暂不';
+
+  @override
   String get versionReleaseNotesEmpty => '暂无更新说明';
 
   @override
@@ -763,4 +791,110 @@ class AppLocalizationsZh extends AppLocalizations {
   String versionUpdateFailedBodyNoReason(String version) {
     return '更新至版本 $version 失败，请稍后重试。';
   }
+
+  @override
+  String get doubleExposure => '双重曝光';
+
+  @override
+  String get doubleExposureAssistCamera => '双重曝光辅助拍摄';
+
+  @override
+  String get doubleExposurePickSecondary => '点击选择要合并的第二张图（副图）';
+
+  @override
+  String get doubleExposurePrimaryCurve => '主图';
+
+  @override
+  String get doubleExposureSecondaryCurve => '副图';
+
+  @override
+  String get doubleExposureOffsetXY => 'XY 偏移';
+
+  @override
+  String get doubleExposureScaleFeather => '缩放 / 羽化';
+
+  @override
+  String get doubleExposureFlipHint => '拖动移动 · 双指/滚轮缩放 · 双击左右翻转';
+
+  @override
+  String get doubleExposureMerging => '正在合并双重曝光底片…';
+
+  @override
+  String get doubleExposureMergeFailed => '双重曝光合并失败';
+
+  @override
+  String get doubleExposureRotation => '旋转';
+
+  @override
+  String get rawEngineer => '底片工程';
+
+  @override
+  String get rawEngineerGroup => '成组';
+
+  @override
+  String get rawEngineerGroupPrefix => '编组';
+
+  @override
+  String get rawEngineerMaxDepthReached => '已达到最大成组嵌套层级（3层）';
+
+  @override
+  String get rawEngineerMaxPlatesReached => '每个底片工程最多支持 50 张底片';
+
+  @override
+  String get rawEngineerDuplicatePlate => '复制底片';
+
+  @override
+  String get rawEngineerMissingSource => '缺少源底片文件，无法打开工程';
+
+  @override
+  String get rawEngineerExportConfirmTitle => '导出底片工程';
+
+  @override
+  String get rawEngineerExportConfirmBody =>
+      '将当前底片工程状态在后台合并导出为 32-bit 浮点 .pmdng 底片至 PMCamera？';
+
+  @override
+  String get rawEngineerExportQueued => '底片工程已加入后台导出队列';
+
+  @override
+  String get rawEngineerEnergyCurve => '能量曲线';
+
+  @override
+  String get rawEngineerGroupFilter => '组滤镜';
+
+  @override
+  String get rawEngineerMaskEditor => '镂空';
+
+  @override
+  String get rawEngineerAddMask => '新增镂空';
+
+  @override
+  String get rawEngineerMaskPrefix => '镂空';
+
+  @override
+  String get rawEngineerMaskPositive => '正选 (+)';
+
+  @override
+  String get rawEngineerMaskNegative => '反选 (-)';
+
+  @override
+  String get rawEngineerMaskClearStrokes => '清除笔迹';
+
+  @override
+  String get rawEngineerMaskStrength => '遮光强度';
+
+  @override
+  String get rawEngineerMaskFeather => '羽化 (内 / 外)';
+
+  @override
+  String get rawEngineerMaskGradient => '渐变 (强度 / 角度)';
+
+  @override
+  String get rawEngineerMaskHint => '在预览图上涂抹笔迹以生成交互式镂空';
+
+  @override
+  String get rawEngineerUngroup => '解组';
+
+  @override
+  String get rawEngineerProjectSaved => '底片工程已保存';
 }

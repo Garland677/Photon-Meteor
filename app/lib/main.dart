@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 
 import 'package:flutter/material.dart';
@@ -22,10 +23,12 @@ class PhotonMeteorApp extends StatefulWidget {
     super.key,
     this.enableNativeProbe = true,
     this.initialSettings,
+    this.settingsOverrideFile,
   });
 
   final bool enableNativeProbe;
   final AppSettings? initialSettings;
+  final File? settingsOverrideFile;
 
   @override
   State<PhotonMeteorApp> createState() => _PhotonMeteorAppState();
@@ -51,7 +54,9 @@ class _PhotonMeteorAppState extends State<PhotonMeteorApp> {
   }
 
   Future<void> _loadSavedSettings() async {
-    final s = await AppSettingsStore.instance.load();
+    final s = await AppSettingsStore.instance.load(
+      overrideFile: widget.settingsOverrideFile,
+    );
     if (!mounted) return;
     setState(() {
       _themeMode = s.themeMode;
@@ -64,17 +69,20 @@ class _PhotonMeteorAppState extends State<PhotonMeteorApp> {
     });
   }
 
-  void _persistSettings() {
-    if (!widget.enableNativeProbe) return;
-    AppSettingsStore.instance.save(
-      AppSettings(
-        themeMode: _themeMode,
-        overrideLocale: _overrideLocale,
-        previewQuality: _previewQuality,
-        defaultBinning: _defaultBinning,
-        windowsLightplateDir: _windowsLightplateDir,
-        cameraSubpreviewFps: _cameraSubpreviewFps,
-        swapCameraPreviews: _swapCameraPreviews,
+  void _persistGlobalSettings() {
+    if (!widget.enableNativeProbe && widget.settingsOverrideFile == null) return;
+    unawaited(
+      AppSettingsStore.instance.update(
+        (current) => current.copyWith(
+          themeMode: _themeMode,
+          overrideLocale: _overrideLocale,
+          clearLocale: _overrideLocale == null,
+          previewQuality: _previewQuality,
+          defaultBinning: _defaultBinning,
+          windowsLightplateDir: _windowsLightplateDir,
+          clearWindowsLightplateDir: _windowsLightplateDir == null,
+        ),
+        overrideFile: widget.settingsOverrideFile,
       ),
     );
   }
@@ -116,31 +124,29 @@ class _PhotonMeteorAppState extends State<PhotonMeteorApp> {
         swapCameraPreviews: _swapCameraPreviews,
         onThemeChanged: (mode) {
           setState(() => _themeMode = mode);
-          _persistSettings();
+          _persistGlobalSettings();
         },
         onLocaleChanged: (locale) {
           setState(() => _overrideLocale = locale);
-          _persistSettings();
+          _persistGlobalSettings();
         },
         onPreviewQualityChanged: (quality) {
           setState(() => _previewQuality = quality);
-          _persistSettings();
+          _persistGlobalSettings();
         },
         onDefaultBinningChanged: (binning) {
           setState(() => _defaultBinning = binning);
-          _persistSettings();
+          _persistGlobalSettings();
         },
         onWindowsLightplateDirChanged: (dir) {
           setState(() => _windowsLightplateDir = dir);
-          _persistSettings();
+          _persistGlobalSettings();
         },
         onCameraSubpreviewFpsChanged: (fps) {
           setState(() => _cameraSubpreviewFps = fps.clamp(5, 15));
-          _persistSettings();
         },
         onSwapCameraPreviewsChanged: (swap) {
           setState(() => _swapCameraPreviews = swap);
-          _persistSettings();
         },
         enableNativeBridge: widget.enableNativeProbe,
       ),

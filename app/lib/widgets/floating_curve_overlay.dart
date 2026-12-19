@@ -46,12 +46,13 @@ class FloatingCurveOverlay extends StatefulWidget {
     this.defaultOutputSoftness = 0.04,
     this.onOutputSoftnessChanged,
     this.dynamicRangeStops,
-    this.defaultDynamicRangeStops = 11.0,
+    this.defaultDynamicRangeStops = 12.0,
     this.onDynamicRangeStopsChanged,
     required this.onLiveChanged,
     required this.onConfirm,
     required this.onCancel,
     this.isDualABMode = false,
+    this.dualBothExposureCurves = false,
     this.initialCurveA,
     this.defaultCurveA,
     this.curveAEnabled = true,
@@ -67,6 +68,8 @@ class FloatingCurveOverlay extends StatefulWidget {
     this.spectrumSoftness,
     this.accentColor,
     this.textureYGradientColors,
+    this.extraBottomControls,
+    this.extraBottomHeight = 0.0,
   });
 
   final String title;
@@ -85,6 +88,7 @@ class FloatingCurveOverlay extends StatefulWidget {
 
   // Dual A/B mode fields
   final bool isDualABMode;
+  final bool dualBothExposureCurves;
   final Curve1D? initialCurveA;
   final Curve1D? defaultCurveA;
   final bool curveAEnabled;
@@ -100,6 +104,8 @@ class FloatingCurveOverlay extends StatefulWidget {
   final double? spectrumSoftness;
   final Color? accentColor;
   final List<Color>? textureYGradientColors;
+  final WidgetBuilder? extraBottomControls;
+  final double extraBottomHeight;
 
   static const Key containerKey = ValueKey<String>('floating_curve_container');
   static const Key plotCanvasKey = ValueKey<String>('floating_curve_plot_canvas');
@@ -173,12 +179,12 @@ class _FloatingCurveOverlayState extends State<FloatingCurveOverlay> {
       : (_isUnitX ? 1.0 : 6.0);
 
   double _yMinFor(CurveBranch b) {
-    if (_isDual) return b == CurveBranch.a ? -6.0 : 0.0;
+    if (_isDual) return (widget.dualBothExposureCurves || b == CurveBranch.a) ? -6.0 : 0.0;
     return widget.axisKind == CurveAxisKind.exposureToExposure ? -6.0 : 0.0;
   }
 
   double _yMaxFor(CurveBranch b) {
-    if (_isDual) return b == CurveBranch.a ? 6.0 : 1.0;
+    if (_isDual) return (widget.dualBothExposureCurves || b == CurveBranch.a) ? 6.0 : 1.0;
     if (widget.axisKind == CurveAxisKind.exposureToExposure) return 6.0;
     if (_isUnitX) return 2.0;
     return 1.0;
@@ -186,7 +192,7 @@ class _FloatingCurveOverlayState extends State<FloatingCurveOverlay> {
 
   CurveExtrapolation _modeFor(CurveBranch b) {
     if (_isDual) {
-      return b == CurveBranch.a
+      return (widget.dualBothExposureCurves || b == CurveBranch.a)
           ? CurveExtrapolation.tangent
           : CurveExtrapolation.horizontalClamp;
     }
@@ -249,8 +255,8 @@ class _FloatingCurveOverlayState extends State<FloatingCurveOverlay> {
       _pointsB = _sanitizePoints(
         widget.initialCurve.points,
         widget.defaultCurve,
-        yMin: 0.0,
-        yMax: 1.0,
+        yMin: _yMinFor(CurveBranch.b),
+        yMax: _yMaxFor(CurveBranch.b),
       );
     } else {
       _pointsB = _sanitizePoints(
@@ -712,7 +718,7 @@ class _FloatingCurveOverlayState extends State<FloatingCurveOverlay> {
 
     const pad = FloatingCurveOverlay.outerHitPadding;
     final isTextureCurve = widget.axisKind == CurveAxisKind.textureActivation;
-    final hasLeftBar = _isDual ||
+    final hasLeftBar = (_isDual && !widget.dualBothExposureCurves) ||
         widget.axisKind == CurveAxisKind.exposureToVisibleColor ||
         isTextureCurve;
     final hasLeftSoftnessSlider =
@@ -722,12 +728,13 @@ class _FloatingCurveOverlayState extends State<FloatingCurveOverlay> {
         isTextureCurve;
     final hasDynamicRangeSlider = widget.onDynamicRangeStopsChanged != null;
     final chromeH = (_isDual
-            ? 268.0
+            ? (widget.dualBothExposureCurves ? 210.0 : 268.0)
             : (hasBottomBar
                 ? 174.0
                 : (hasLeftSoftnessSlider
                     ? 222.0
                     : (hasDynamicRangeSlider ? 226.0 : 150.0)))) +
+        widget.extraBottomHeight +
         pad * 2;
     final chromeW = (hasLeftBar ? 82.0 : 58.0) + pad * 2;
     final maxSideByScreen = math.min(mqSize.width - chromeW, mqSize.height - chromeH);
@@ -914,6 +921,7 @@ class _FloatingCurveOverlayState extends State<FloatingCurveOverlay> {
                               curve: _isDual ? _currentCurveB : _currentCurveB,
                               curveA: _isDual ? _currentCurveA : null,
                               isDualABMode: _isDual,
+                              dualBothExposureCurves: widget.dualBothExposureCurves,
                               activeBranch: _effectiveBranch,
                               activeEditable: _isActiveBranchEditable,
                               axisKind: widget.axisKind,
@@ -1044,34 +1052,49 @@ class _FloatingCurveOverlayState extends State<FloatingCurveOverlay> {
                     ),
                   ),
                 ),
-                const SizedBox(height: 6),
-                Padding(
-                  padding: EdgeInsets.only(
-                    left: outerPad + visibleLeft - sliderHitPad,
-                    right: outerPad + pad - sliderHitPad,
-                  ),
-                  child: SizedBox(
-                    width: visibleWidth + sliderHitPad * 2,
-                    child: TactileRulerSlider(
-                      key: FloatingCurveOverlay.outputSoftnessSliderKey,
-                      label: l10n.outputSoftness,
-                      value: _outputSoftness,
-                      min: 0.0,
-                      max: 1.0,
-                      defaultValue: widget.defaultOutputSoftness,
-                      horizontalPadding: sliderHitPad,
-                      showHeader: false,
-                      onChanged: (v) {
-                        setState(() => _outputSoftness = v);
-                        widget.onOutputSoftnessChanged?.call(v);
-                      },
-                      onChangeEnd: (v) {
-                        setState(() => _outputSoftness = v);
-                        widget.onOutputSoftnessChanged?.call(v);
-                      },
+                if (!widget.dualBothExposureCurves) ...[
+                  const SizedBox(height: 6),
+                  Padding(
+                    padding: EdgeInsets.only(
+                      left: outerPad + visibleLeft - sliderHitPad,
+                      right: outerPad + pad - sliderHitPad,
+                    ),
+                    child: SizedBox(
+                      width: visibleWidth + sliderHitPad * 2,
+                      child: TactileRulerSlider(
+                        key: FloatingCurveOverlay.outputSoftnessSliderKey,
+                        label: l10n.outputSoftness,
+                        value: _outputSoftness,
+                        min: 0.0,
+                        max: 1.0,
+                        defaultValue: widget.defaultOutputSoftness,
+                        horizontalPadding: sliderHitPad,
+                        showHeader: false,
+                        onChanged: (v) {
+                          setState(() => _outputSoftness = v);
+                          widget.onOutputSoftnessChanged?.call(v);
+                        },
+                        onChangeEnd: (v) {
+                          setState(() => _outputSoftness = v);
+                          widget.onOutputSoftnessChanged?.call(v);
+                        },
+                      ),
                     ),
                   ),
-                ),
+                ],
+                if (widget.extraBottomControls != null) ...[
+                  const SizedBox(height: 8),
+                  Padding(
+                    padding: EdgeInsets.only(
+                      left: outerPad + visibleLeft - sliderHitPad,
+                      right: outerPad + pad - sliderHitPad,
+                    ),
+                    child: SizedBox(
+                      width: visibleWidth + sliderHitPad * 2,
+                      child: widget.extraBottomControls!(context),
+                    ),
+                  ),
+                ],
               ] else if (hasLeftSoftnessSlider) ...[
                 Padding(
                   padding: EdgeInsets.only(
@@ -1547,6 +1570,7 @@ class _CurveCanvasPainter extends CustomPainter {
     required this.curve,
     this.curveA,
     this.isDualABMode = false,
+    this.dualBothExposureCurves = false,
     this.activeBranch = CurveBranch.b,
     this.activeEditable = true,
     required this.axisKind,
@@ -1564,6 +1588,7 @@ class _CurveCanvasPainter extends CustomPainter {
   final Curve1D curve;
   final Curve1D? curveA;
   final bool isDualABMode;
+  final bool dualBothExposureCurves;
   final CurveBranch activeBranch;
   final bool activeEditable;
   final CurveAxisKind axisKind;
@@ -1615,16 +1640,24 @@ class _CurveCanvasPainter extends CustomPainter {
     }
 
     if (isDualABMode && curveA != null) {
-      // Inactive curve rendered underneath at 100% line opacity with dimmed points;
-      // active curve rendered on top with crisp control points.
+      void paintCurveB() {
+        if (dualBothExposureCurves) {
+          _paintMonoCurve(canvas, size, curve, -6.0, 6.0, CurveExtrapolation.tangent);
+        } else {
+          _paintSpectralCurve(canvas, size, curve);
+        }
+      }
+      final bYMin = dualBothExposureCurves ? -6.0 : 0.0;
+      final bYMax = dualBothExposureCurves ? 6.0 : 1.0;
+      final bSpec = !dualBothExposureCurves;
       if (!activeEditable) {
         _paintWhiteCurveA(canvas, size, curveA!);
         _paintPoints(canvas, size, curveA!.points, -6.0, 6.0, isSpectral: false, dimAll: true);
-        _paintSpectralCurve(canvas, size, curve);
-        _paintPoints(canvas, size, curve.points, 0.0, 1.0, isSpectral: true, dimAll: true);
+        paintCurveB();
+        _paintPoints(canvas, size, curve.points, bYMin, bYMax, isSpectral: bSpec, dimAll: true);
       } else if (activeBranch == CurveBranch.a) {
-        _paintSpectralCurve(canvas, size, curve);
-        _paintPoints(canvas, size, curve.points, 0.0, 1.0, isSpectral: true, dimAll: true);
+        paintCurveB();
+        _paintPoints(canvas, size, curve.points, bYMin, bYMax, isSpectral: bSpec, dimAll: true);
         _paintSnapGuide(canvas, size);
         _paintWhiteCurveA(canvas, size, curveA!);
         _paintPoints(canvas, size, curveA!.points, -6.0, 6.0, isSpectral: false, dimAll: false);
@@ -1632,8 +1665,8 @@ class _CurveCanvasPainter extends CustomPainter {
         _paintWhiteCurveA(canvas, size, curveA!);
         _paintPoints(canvas, size, curveA!.points, -6.0, 6.0, isSpectral: false, dimAll: true);
         _paintSnapGuide(canvas, size);
-        _paintSpectralCurve(canvas, size, curve);
-        _paintPoints(canvas, size, curve.points, 0.0, 1.0, isSpectral: true, dimAll: false);
+        paintCurveB();
+        _paintPoints(canvas, size, curve.points, bYMin, bYMax, isSpectral: bSpec, dimAll: false);
       }
       return;
     }

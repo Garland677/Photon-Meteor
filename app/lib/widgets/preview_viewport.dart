@@ -113,6 +113,8 @@ class PreviewViewportState extends State<PreviewViewport> {
   Offset? _sessionOriginOffset;
   bool _sessionScaleCancelled = false;
   bool _isViewportDragging = false;
+  Size? _lastLayoutPaneSize;
+  Rect? _lastLayoutBaseRect;
 
   void _setViewportDragging(bool dragging) {
     if (_isViewportDragging == dragging) return;
@@ -312,12 +314,8 @@ class PreviewViewportState extends State<PreviewViewport> {
     return Rect.fromLTWH(offX, offY, drawW, drawH);
   }
 
-  Offset _clampOffset(Offset candidate, double scale, Size paneSize, {ui.Image? overrideImg}) {
+  Offset _clampOffsetForRect(Offset candidate, double scale, Size paneSize, Rect baseRect) {
     if (scale <= 1.001) return Offset.zero;
-    final activeImg = overrideImg ?? _activeImage;
-    final baseRect = activeImg != null
-        ? _fittedImageRect(paneSize, activeImg)
-        : Offset.zero & paneSize;
     final scaledW = baseRect.width * scale;
     final scaledH = baseRect.height * scale;
     final maxX = math.max(0.0, (scaledW - paneSize.width) * 0.5);
@@ -326,6 +324,54 @@ class PreviewViewportState extends State<PreviewViewport> {
       candidate.dx.clamp(-maxX, maxX),
       candidate.dy.clamp(-maxY, maxY),
     );
+  }
+
+  Offset _clampOffset(Offset candidate, double scale, Size paneSize, {ui.Image? overrideImg}) {
+    if (scale <= 1.001) return Offset.zero;
+    final activeImg = overrideImg ?? _activeImage;
+    final baseRect = activeImg != null
+        ? _fittedImageRect(paneSize, activeImg)
+        : Offset.zero & paneSize;
+    return _clampOffsetForRect(candidate, scale, paneSize, baseRect);
+  }
+
+  /// Round 118: Remap zoom scale & pixel offset synchronously whenever viewport layout
+  /// changes (e.g. toggling fullscreen preview <-> editor, opening/closing panels, or
+  /// rotating screen) so the exact image UV point at the viewport center stays locked
+  /// without jumping or 1-frame flicker, even at 800%-1600% magnification.
+  bool _syncZoomForLayoutChange(Size paneSize, ui.Image? img) {
+    if (img == null || paneSize.width <= 1.0 || paneSize.height <= 1.0) {
+      return false;
+    }
+    final newBase = _fittedImageRect(paneSize, img);
+    if (newBase.width <= 1.0 || newBase.height <= 1.0) {
+      return false;
+    }
+    final oldPane = _lastLayoutPaneSize;
+    final oldBase = _lastLayoutBaseRect;
+    _lastLayoutPaneSize = paneSize;
+    _lastLayoutBaseRect = newBase;
+    if (oldPane == null || oldBase == null || oldBase.width <= 1.0 || oldBase.height <= 1.0) {
+      return false;
+    }
+    final layoutChanged = (oldBase.width - newBase.width).abs() > 0.5 ||
+        (oldBase.height - newBase.height).abs() > 0.5 ||
+        (oldPane.width - paneSize.width).abs() > 0.5 ||
+        (oldPane.height - paneSize.height).abs() > 0.5;
+    if (!layoutChanged || _scale <= 1.001 || _isViewportDragging) {
+      return false;
+    }
+    final effOldOffset = _clampOffsetForRect(_offset, _scale, oldPane, oldBase);
+    final centerU = 0.5 - effOldOffset.dx / (oldBase.width * _scale);
+    final centerV = 0.5 - effOldOffset.dy / (oldBase.height * _scale);
+    final nextScale = (_scale * (oldBase.width / newBase.width)).clamp(1.0, 16.0);
+    final rawNextOffset = Offset(
+      (0.5 - centerU) * newBase.width * nextScale,
+      (0.5 - centerV) * newBase.height * nextScale,
+    );
+    _scale = nextScale;
+    _offset = _clampOffsetForRect(rawNextOffset, nextScale, paneSize, newBase);
+    return true;
   }
 
   void _zoomAround(Offset focalLocal, double targetScale, Size boxSize) {
@@ -479,8 +525,9 @@ class PreviewViewportState extends State<PreviewViewport> {
         final boxSize = Size(constraints.maxWidth, constraints.maxHeight);
         final verticalSbs = _useVerticalSbs(context);
         final paneSize = _activePaneSize(boxSize, verticalSbs: verticalSbs);
+        final layoutRemapped = _syncZoomForLayoutChange(paneSize, img);
         final dpr = MediaQuery.devicePixelRatioOf(context);
-        _notifyViewportSpec(boxSize, dpr, immediate: _lastViewportKey == null);
+        _notifyViewportSpec(boxSize, dpr, immediate: _lastViewportKey == null || layoutRemapped);
         final center = Offset(paneSize.width * 0.5, paneSize.height * 0.5);
         final isShowingResidual =
             widget.residualLightImage != null || widget.residualLightBadge != null;
@@ -935,6 +982,7 @@ class PreviewViewportState extends State<PreviewViewport> {
                                     final activeImg = widget.residualLightImage ??
                                         widget.gradedImage ??
                                         widget.originalImage;
+                                    Rect? nextLayoutBase;
                                     if (activeImg != null &&
                                         oldPane.width > 1.0 &&
                                         oldPane.height > 1.0 &&
@@ -942,6 +990,7 @@ class PreviewViewportState extends State<PreviewViewport> {
                                         newPane.height > 1.0) {
                                       final oldBase = _fittedImageRect(oldPane, activeImg);
                                       final newBase = _fittedImageRect(newPane, activeImg);
+                                      nextLayoutBase = newBase;
                                       final oldEffOffset = _clampOffset(
                                         _offset,
                                         _scale,
@@ -976,6 +1025,10 @@ class PreviewViewportState extends State<PreviewViewport> {
                                       _isSbsCompare = nextSbs;
                                       _scale = nextScale;
                                       _offset = nextOffset;
+                                      if (nextLayoutBase != null) {
+                                        _lastLayoutPaneSize = newPane;
+                                        _lastLayoutBaseRect = nextLayoutBase;
+                                      }
                                       if (_isSbsCompare && _holdingOriginal) {
                                         _holdingOriginal = false;
                                         widget.onCompareOriginalChanged?.call(false);

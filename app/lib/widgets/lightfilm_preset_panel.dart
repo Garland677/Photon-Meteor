@@ -299,7 +299,7 @@ class _LightfilmPresetPanelState extends State<LightfilmPresetPanel> {
                   lumaCurve: preset.inputLumaCurve ?? Curve1D.linearExposureIdentity(),
                 ),
             print: EditDocument.defaults().print.copyWith(
-                  dynamicRangeStops: preset.dynamicRangeStops ?? 11.0,
+                  dynamicRangeStops: preset.dynamicRangeStops ?? 12.0,
                 ),
             layers: refLayers,
             imagingInitialized: !isStylePreset,

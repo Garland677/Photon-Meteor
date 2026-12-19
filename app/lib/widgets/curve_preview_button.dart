@@ -7,6 +7,69 @@ import '../models/edit_document.dart';
 import 'floating_curve_overlay.dart';
 import 'glow_assets.dart';
 
+/// Compact square curve thumbnail reusing the exact smooth PCHIP + spectrum painter
+/// of [CurvePreviewButton], suitable for inline rows (e.g. Raw Engineer plate/group list).
+class CurvePreviewSquare extends StatelessWidget {
+  const CurvePreviewSquare({
+    super.key,
+    required this.curve,
+    required this.axisKind,
+    required this.onTap,
+    this.size = 36,
+    this.tooltip,
+    this.color,
+  });
+
+  final Curve1D curve;
+  final CurveAxisKind axisKind;
+  final VoidCallback onTap;
+  final double size;
+  final String? tooltip;
+  final Color? color;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final isDark = theme.brightness == Brightness.dark;
+    final lineColor = color ??
+        (axisKind == CurveAxisKind.exposureToVisibleColor
+            ? hueNormToColor(
+                evaluateCurvePchip(curve, 0.0, CurveExtrapolation.horizontalClamp, minY: 0.0, maxY: 1.0),
+              )
+            : theme.colorScheme.primary);
+
+    final box = InkWell(
+      onTap: onTap,
+      borderRadius: BorderRadius.circular(6),
+      child: Container(
+        width: size,
+        height: size,
+        padding: const EdgeInsets.all(2),
+        decoration: BoxDecoration(
+          color: isDark ? const Color(0xFF161616) : const Color(0xFFEEEEEE),
+          borderRadius: BorderRadius.circular(6),
+          border: Border.all(
+            color: theme.dividerColor.withValues(alpha: 0.9),
+          ),
+        ),
+        child: CustomPaint(
+          painter: _MiniCurvePainter(
+            curve: curve,
+            axisKind: axisKind,
+            color: lineColor,
+            borderColor: theme.dividerColor,
+            dimmed: false,
+          ),
+        ),
+      ),
+    );
+    if (tooltip != null && tooltip!.isNotEmpty) {
+      return Tooltip(message: tooltip!, child: box);
+    }
+    return box;
+  }
+}
+
 class CurvePreviewButton extends StatelessWidget {
   const CurvePreviewButton({
     super.key,

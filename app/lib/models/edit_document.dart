@@ -611,23 +611,32 @@ class FilterLayer {
   const FilterLayer({
     required this.filterCurve,
     this.scattering = 0.0,
+    this.scatteringThreshold = 0.50,
     this.reflection = 0.0,
   });
 
   final Curve1D filterCurve;
   final double scattering;
+  /// Relative-luminance threshold in `[0.0, 1.0]` spanning `[log_p05, log_p995]`.
+  /// Defaults to `0.50` so optical scattering naturally targets bright highlights with a soft knee.
+  final double scatteringThreshold;
   final double reflection;
 
-  factory FilterLayer.defaults() => FilterLayer(filterCurve: Curve1D.flatZeroWavelength());
+  factory FilterLayer.defaults() => FilterLayer(
+        filterCurve: Curve1D.flatZeroWavelength(),
+        scatteringThreshold: 0.50,
+      );
 
   FilterLayer copyWith({
     Curve1D? filterCurve,
     double? scattering,
+    double? scatteringThreshold,
     double? reflection,
   }) =>
       FilterLayer(
         filterCurve: filterCurve ?? this.filterCurve,
         scattering: scattering ?? this.scattering,
+        scatteringThreshold: scatteringThreshold ?? this.scatteringThreshold,
         reflection: reflection ?? this.reflection,
       );
 
@@ -635,6 +644,7 @@ class FilterLayer {
         'type': 'filter',
         'filter_curve': filterCurve.toJson(),
         'scattering': scattering,
+        'scattering_threshold': scatteringThreshold,
         'reflection': reflection,
       };
 
@@ -649,6 +659,8 @@ class FilterLayer {
           maxY: 1.0,
         ),
         scattering: (json['scattering'] as num?)?.toDouble() ?? 0.0,
+        scatteringThreshold:
+            ((json['scattering_threshold'] as num?)?.toDouble() ?? 0.50).clamp(0.0, 1.0).toDouble(),
         reflection: (json['reflection'] as num?)?.toDouble() ?? 0.0,
       );
 }
@@ -739,7 +751,7 @@ class PrintParams {
   const PrintParams({
     this.autoExposureMode = AutoExposureMode.sceneAverage,
     this.exposureEv = 0.0,
-    this.dynamicRangeStops = 11.0,
+    this.dynamicRangeStops = 12.0,
     this.resolutionScale = 1.0,
     this.sensorSize = 1.0,
     this.sensorOffsetX = 0.0,
@@ -886,7 +898,7 @@ class PrintParams {
     return PrintParams(
       autoExposureMode: AutoExposureMode.fromWire(json['auto_exposure_mode'] as String?),
       exposureEv: (json['exposure_ev'] as num?)?.toDouble() ?? 0.0,
-      dynamicRangeStops: (json['dynamic_range_stops'] as num?)?.toDouble() ?? 11.0,
+      dynamicRangeStops: (json['dynamic_range_stops'] as num?)?.toDouble() ?? 12.0,
       resolutionScale: (json['resolution_scale'] as num?)?.toDouble() ?? 1.0,
       sensorSize: sSize,
       sensorOffsetX: offX,

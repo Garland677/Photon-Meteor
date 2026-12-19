@@ -6,10 +6,13 @@ pub mod curve;
 pub mod decode;
 pub mod distortion;
 pub mod dng_ljpeg;
+pub mod double_exposure;
 pub mod export;
 pub mod hdr_merge;
 pub mod history;
 pub mod jpeg_enc;
+pub mod jpeg_hdr_merge;
+pub mod raw_engineer;
 pub mod schema;
 pub mod slider_viz;
 pub mod spectral;
@@ -51,6 +54,8 @@ impl Default for EngineInfo {
 
 static BACKGROUND_THROTTLE: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
+static UI_YIELD_MODE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
 static BG_RAYON_POOL: std::sync::OnceLock<rayon::ThreadPool> = std::sync::OnceLock::new();
 
 #[cfg(unix)]
@@ -67,6 +72,18 @@ pub fn set_background_throttle(enabled: bool) {
 #[inline]
 pub fn is_background_throttled() -> bool {
     BACKGROUND_THROTTLE.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Enables or disables fine-grained GPU command-buffer splitting so foreground Flutter UI
+/// animations stay smooth while background exports run (zero extra CPU throttling or halo cost).
+pub fn set_ui_yield_mode(enabled: bool) {
+    UI_YIELD_MODE.store(enabled, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Returns whether foreground UI GPU-yield command splitting is active.
+#[inline]
+pub fn is_ui_yield_mode() -> bool {
+    UI_YIELD_MODE.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 fn background_pool() -> &'static rayon::ThreadPool {

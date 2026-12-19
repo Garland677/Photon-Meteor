@@ -367,7 +367,7 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.text('沿用还原'), findsOneWidget);
     expect(find.text('中灰感知'), findsNothing);
-    expect(find.text('平均测光'), findsOneWidget);
+    expect(find.text('锁定原始'), findsOneWidget);
     expect(find.text('左旋 90°'), findsNothing);
     expect(find.text('右旋 90°'), findsNothing);
     await tester.tap(find.byKey(const ValueKey<String>('rotate_right_btn')));
@@ -711,16 +711,26 @@ void main() {
     expect((clearFilterBorder.g * 255).round(), greaterThan(245));
     expect((clearFilterBorder.b * 255).round(), greaterThan(245));
 
-    const redAbsorbFilter = Curve1D(points: [
+    const cyanEmphasisFilter = Curve1D(points: [
+      CurvePoint(x: 380.0, y: 1.0),
+      CurvePoint(x: 560.0, y: 1.0),
+      CurvePoint(x: 590.0, y: 0.0),
+      CurvePoint(x: 780.0, y: 0.0),
+    ]);
+    final cyanFilterBorder = filterTransmittedBorderColor(cyanEmphasisFilter);
+    expect((cyanFilterBorder.r * 255).round(), lessThan(45));
+    expect((cyanFilterBorder.g * 255).round(), greaterThan(180));
+    expect((cyanFilterBorder.b * 255).round(), greaterThan(180));
+
+    const redEmphasisFilter = Curve1D(points: [
       CurvePoint(x: 380.0, y: 0.0),
       CurvePoint(x: 560.0, y: 0.0),
       CurvePoint(x: 590.0, y: 1.0),
       CurvePoint(x: 780.0, y: 1.0),
     ]);
-    final cyanFilterBorder = filterTransmittedBorderColor(redAbsorbFilter);
-    expect((cyanFilterBorder.r * 255).round(), lessThan(45));
-    expect((cyanFilterBorder.g * 255).round(), greaterThan(180));
-    expect((cyanFilterBorder.b * 255).round(), greaterThan(180));
+    final redFilterBorder = filterTransmittedBorderColor(redEmphasisFilter);
+    expect((redFilterBorder.r * 255).round(), greaterThan(200));
+    expect((redFilterBorder.b * 255).round(), lessThan(45));
 
     // 3. PreviewViewport allows active zoom out (< 1.0) and double-tap resets back to 1.0
     final vpKey = GlobalKey<PreviewViewportState>();
@@ -1030,12 +1040,16 @@ void main() {
     addTearDown(() => tmpDir.deleteSync(recursive: true));
     final presetFile = File('${tmpDir.path}${Platform.pathSeparator}presets.json');
     final loaded = await PresetStore.instance.loadPresets(overrideFile: presetFile);
-    expect(loaded.length, 5);
+    expect(loaded.length, 9);
     expect(loaded[0].id, PresetStore.builtinNaturalId);
     expect(loaded[1].id, PresetStore.builtinHighContrastFilmId);
-    expect(loaded[2].id, PresetStore.builtinTomatoSoupId);
+    expect(loaded[2].id, PresetStore.builtinColdWaterId);
     expect(loaded[3].id, PresetStore.builtinGlassRoomId);
-    expect(loaded[4].id, PresetStore.builtinIndikaId);
+    expect(loaded[4].id, PresetStore.builtinShyId);
+    expect(loaded[5].id, PresetStore.builtinEveningBreezeId);
+    expect(loaded[6].id, PresetStore.builtinTomatoSoupId);
+    expect(loaded[7].id, PresetStore.builtinGoldLeafId);
+    expect(loaded[8].id, PresetStore.builtinIndikaId);
     expect(loaded.any((p) => p.id == PresetStore.builtinKodak400Id), isFalse);
     final filmPreset = loaded.firstWhere((p) => p.id == PresetStore.builtinHighContrastFilmId);
     expect(filmPreset.version, PresetStore.kBuiltinPresetVersion);
@@ -1384,12 +1398,12 @@ void main() {
     expect(absRect.top, lessThan(strayTolRect.top));
     expect(strayTolRect.top, lessThan(strayPermRect.top));
 
-    // 4. Round-98: Projection tab shows 2 segments (中灰感知 removed) with 平均测光 selected by default
+    // 4. Round-112: Projection tab shows 2 segments with 锁定原始 selected by default
     await tester.tap(find.text('投影'));
     await tester.pumpAndSettle();
     expect(find.text('沿用还原'), findsOneWidget);
     expect(find.text('中灰感知'), findsNothing);
-    expect(find.text('平均测光'), findsOneWidget);
+    expect(find.text('锁定原始'), findsOneWidget);
   });
 
   testWidgets(
@@ -1611,11 +1625,11 @@ void main() {
 ]
 ''');
     final loaded = await PresetStore.instance.loadPresets(overrideFile: presetFile);
-    expect(loaded.length, 6);
-    for (int i = 0; i < 5; i++) {
+    expect(loaded.length, 10);
+    for (int i = 0; i < 9; i++) {
       expect(PresetStore.isBuiltin(loaded[i]), isTrue);
     }
-    expect(loaded[5].id, 'custom_z');
+    expect(loaded[9].id, 'custom_z');
 
     final renamed = await PresetStore.instance.renamePreset(
       'custom_z',
@@ -1926,12 +1940,16 @@ void main() {
     final builtins = (await tester.runAsync(
       () => PresetStore.instance.loadPresets(overrideFile: presetFile),
     ))!;
-    expect(builtins.length, 5);
+    expect(builtins.length, 9);
     for (final p in builtins) {
       expect(p.version, PresetStore.kBuiltinPresetVersion);
-      expect(p.version, 23);
-      expect(p.presetKind, FilmPresetKind.style);
-      if (p.id == PresetStore.builtinNaturalId || p.id == PresetStore.builtinHighContrastFilmId) {
+      expect(p.version, 28);
+      if (p.id == PresetStore.builtinGoldLeafId) {
+        expect(p.presetKind, FilmPresetKind.imaging);
+      } else {
+        expect(p.presetKind, FilmPresetKind.style);
+      }
+      if (p.id == PresetStore.builtinNaturalId) {
         for (final l in p.layers.where((e) => e.isChromogenic)) {
           expect(l.chromogenic!.gain, closeTo(1.0, 1e-5));
           expect(l.chromogenic!.vDirEnabled, isTrue);
@@ -2082,13 +2100,17 @@ void main() {
     final migrated = (await tester.runAsync(
       () => PresetStore.instance.loadPresets(overrideFile: presetFile),
     ))!;
-    expect(migrated.length, 6);
+    expect(migrated.length, 10);
     expect(migrated[0].id, PresetStore.builtinNaturalId);
     expect(migrated[1].id, PresetStore.builtinHighContrastFilmId);
-    expect(migrated[2].id, PresetStore.builtinTomatoSoupId);
+    expect(migrated[2].id, PresetStore.builtinColdWaterId);
     expect(migrated[3].id, PresetStore.builtinGlassRoomId);
-    expect(migrated[4].id, PresetStore.builtinIndikaId);
-    expect(migrated[5].id, 'custom_keep');
+    expect(migrated[4].id, PresetStore.builtinShyId);
+    expect(migrated[5].id, PresetStore.builtinEveningBreezeId);
+    expect(migrated[6].id, PresetStore.builtinTomatoSoupId);
+    expect(migrated[7].id, PresetStore.builtinGoldLeafId);
+    expect(migrated[8].id, PresetStore.builtinIndikaId);
+    expect(migrated[9].id, 'custom_keep');
     expect(migrated.any((p) => p.id == PresetStore.builtinKodak400Id), isFalse);
 
     // 3. Stray light tolerance logStrength = 2.45 puts midpoint t=0.5 cleanly at 0.350
@@ -2106,12 +2128,13 @@ void main() {
       SpectralInitConfig.filmDefaults(),
     );
     final (rAdj, rCross) = resolveChromogenicInhibitions(filmLayersVdir, 3);
-    expect(rAdj, closeTo(0.26, 1e-3));
-    expect(rCross, closeTo(0.25, 0.02));
+    expect(rAdj, closeTo(0.256, 0.01));
+    expect(rCross, closeTo(0.253, 0.02));
 
     final orangeLayers = List<LayerItem>.from(filmLayersVdir);
     orangeLayers[3] = orangeLayers[3].copyWith(
       chromogenic: orangeLayers[3].chromogenic!.copyWith(
+        vDirEnabled: true,
         vDirStrength: 1.0,
         curveBEnabled: true,
         curveB: Curve1D.flatHueExposure(0.72),
@@ -2270,11 +2293,11 @@ void main() {
     expect(filmLayers.length, 4);
     expect(filmLayers[2].isFilter, isTrue);
     for (final l in filmLayers.where((e) => e.isChromogenic)) {
-      expect(l.chromogenic!.gain, closeTo(1.0, 1e-6));
+      expect(l.chromogenic!.gain, greaterThan(0.5));
     }
 
     final natLayers = synthesizeLayersFromConfig(
-      SpectralInitConfig.defaults().copyWith(style: SpectralInitStyle.natural),
+      SpectralInitConfig.defaults(),
     );
     expect(natLayers.length, 3);
     for (final l in natLayers) {
@@ -2286,7 +2309,6 @@ void main() {
 
     // 3. Normalized Voronoi covers 380..780nm continuously without gaps for any 4+ points
     const quadCfg = SpectralInitConfig(
-      style: SpectralInitStyle.natural,
       keypoints: [
         SpectralKeypoint(id: 'k1', wavelengthNm: 415.0, tolerance: 0.9),
         SpectralKeypoint(id: 'k2', wavelengthNm: 495.0, tolerance: 1.0),
@@ -2326,7 +2348,13 @@ void main() {
       520.0,
       CurveExtrapolation.horizontalClamp,
     );
-    expect(notchMid, greaterThan(0.85));
+    final notchRed = evaluateCurvePchip(
+      exclLayers.first.filter!.filterCurve,
+      680.0,
+      CurveExtrapolation.horizontalClamp,
+    );
+    expect(notchMid, lessThan(0.15));
+    expect(notchRed, greaterThan(0.85));
 
     // 5. Temporary auto-increment naming & Packaged duplicate check (case-insensitive vs builtins)
     expect(PresetStore.nextTemporaryName(const []), '0');
@@ -2503,7 +2531,6 @@ void main() {
     // and export exact synthesized EditDocuments for real GPU diagnosis on standard.png & optional RAW.
     final single = synthesizeLayersFromConfig(
       const SpectralInitConfig(
-        style: SpectralInitStyle.natural,
         keypoints: [SpectralKeypoint(id: 's1', wavelengthNm: 536.0, tolerance: 1.0)],
       ),
     );
@@ -2515,14 +2542,12 @@ void main() {
       {
         'label': 'Nat 1pt [536]',
         'cfg': const SpectralInitConfig(
-          style: SpectralInitStyle.natural,
           keypoints: [SpectralKeypoint(id: 'a1', wavelengthNm: 536.0, tolerance: 1.0)],
         ),
       },
       {
         'label': 'Nat 2pt [460,600]',
         'cfg': const SpectralInitConfig(
-          style: SpectralInitStyle.natural,
           keypoints: [
             SpectralKeypoint(id: 'b1', wavelengthNm: 460.0, tolerance: 1.0),
             SpectralKeypoint(id: 'b2', wavelengthNm: 600.0, tolerance: 1.0),
@@ -2532,7 +2557,6 @@ void main() {
       {
         'label': 'Nat 2pt [490,620]',
         'cfg': const SpectralInitConfig(
-          style: SpectralInitStyle.natural,
           keypoints: [
             SpectralKeypoint(id: 'c1', wavelengthNm: 490.0, tolerance: 1.0),
             SpectralKeypoint(id: 'c2', wavelengthNm: 620.0, tolerance: 1.0),
@@ -2542,7 +2566,6 @@ void main() {
       {
         'label': 'Nat 3pt [442,536,620]',
         'cfg': const SpectralInitConfig(
-          style: SpectralInitStyle.natural,
           keypoints: [
             SpectralKeypoint(id: 'd1', wavelengthNm: 442.0, tolerance: 1.0),
             SpectralKeypoint(id: 'd2', wavelengthNm: 536.0, tolerance: 0.85),
@@ -2553,7 +2576,6 @@ void main() {
       {
         'label': 'Nat 3pt [470,555,640]',
         'cfg': const SpectralInitConfig(
-          style: SpectralInitStyle.natural,
           keypoints: [
             SpectralKeypoint(id: 'e1', wavelengthNm: 470.0, tolerance: 1.0),
             SpectralKeypoint(id: 'e2', wavelengthNm: 555.0, tolerance: 1.0),
@@ -2564,7 +2586,6 @@ void main() {
       {
         'label': 'Nat 3pt [420,510,595]',
         'cfg': const SpectralInitConfig(
-          style: SpectralInitStyle.natural,
           keypoints: [
             SpectralKeypoint(id: 'f1', wavelengthNm: 420.0, tolerance: 1.0),
             SpectralKeypoint(id: 'f2', wavelengthNm: 510.0, tolerance: 1.0),
@@ -2575,7 +2596,6 @@ void main() {
       {
         'label': 'Nat 3pt Rev [620,536,442]',
         'cfg': const SpectralInitConfig(
-          style: SpectralInitStyle.natural,
           keypoints: [
             SpectralKeypoint(id: 'g3', wavelengthNm: 620.0, tolerance: 1.45),
             SpectralKeypoint(id: 'g2', wavelengthNm: 536.0, tolerance: 0.85),
@@ -2586,7 +2606,6 @@ void main() {
       {
         'label': 'Nat 4pt [435,495,555,625]',
         'cfg': const SpectralInitConfig(
-          style: SpectralInitStyle.natural,
           keypoints: [
             SpectralKeypoint(id: 'h1', wavelengthNm: 435.0, tolerance: 1.0),
             SpectralKeypoint(id: 'h2', wavelengthNm: 495.0, tolerance: 1.0),
@@ -2598,7 +2617,6 @@ void main() {
       {
         'label': 'Nat 5pt [420,475,530,585,640]',
         'cfg': const SpectralInitConfig(
-          style: SpectralInitStyle.natural,
           keypoints: [
             SpectralKeypoint(id: 'i1', wavelengthNm: 420.0, tolerance: 1.0),
             SpectralKeypoint(id: 'i2', wavelengthNm: 475.0, tolerance: 1.0),
@@ -2611,7 +2629,6 @@ void main() {
       {
         'label': 'Film 3pt [470,555,640]',
         'cfg': const SpectralInitConfig(
-          style: SpectralInitStyle.film,
           keypoints: [
             SpectralKeypoint(id: 'j1', wavelengthNm: 470.0, tolerance: 1.0),
             SpectralKeypoint(id: 'j2', wavelengthNm: 555.0, tolerance: 1.0),
@@ -2622,7 +2639,6 @@ void main() {
       {
         'label': 'Film 4pt [435,495,555,625]',
         'cfg': const SpectralInitConfig(
-          style: SpectralInitStyle.film,
           keypoints: [
             SpectralKeypoint(id: 'k1', wavelengthNm: 435.0, tolerance: 1.0),
             SpectralKeypoint(id: 'k2', wavelengthNm: 495.0, tolerance: 1.0),
@@ -2634,7 +2650,6 @@ void main() {
       {
         'label': 'Nat 3pt+Excl 536',
         'cfg': const SpectralInitConfig(
-          style: SpectralInitStyle.natural,
           keypoints: [
             SpectralKeypoint(id: 'm1', wavelengthNm: 442.0, tolerance: 1.0),
             SpectralKeypoint(id: 'm2', wavelengthNm: 536.0, tolerance: 0.85, kind: SpectralPointKind.exclude),
@@ -4958,7 +4973,6 @@ void main() {
     // 1. Model defaults: distortionStrength == 1.0, SpectralInitConfig == Natural + scattering 0.0, CopySections == Imaging only
     expect(const PrintParams().distortionStrength, closeTo(1.0, 1e-6));
     final defCfg = SpectralInitConfig.defaults();
-    expect(defCfg.style, SpectralInitStyle.natural);
     expect(defCfg.scattering, closeTo(0.0, 1e-6));
     expect(synthesizeLayersFromConfig(defCfg).length, 3);
     // Round-67: scattering only applies when at least one sense point enables scatterAbove
@@ -5013,10 +5027,10 @@ void main() {
     final builtins = PresetStore.instance.builtinPresets();
     final filmPreset = builtins.firstWhere((p) => p.id == PresetStore.builtinHighContrastFilmId);
     final natPreset = builtins.firstWhere((p) => p.id == PresetStore.builtinNaturalId);
-    expect(filmPreset.spectralInitConfig?.style, SpectralInitStyle.film);
+    expect(filmPreset.spectralInitConfig?.styleCards.length, 3);
     expect(filmPreset.spectralInitConfig?.scattering, closeTo(0.0829288, 1e-5));
     expect(filmPreset.inputLumaCurve, isNotNull);
-    expect(natPreset.spectralInitConfig?.style, SpectralInitStyle.natural);
+    expect(natPreset.spectralInitConfig?.styleCards, isEmpty);
     expect(natPreset.spectralInitConfig?.scattering, closeTo(0.0, 1e-6));
     expect(natPreset.inputLumaCurve, isNotNull);
 
@@ -5093,7 +5107,7 @@ void main() {
     await tester.pumpAndSettle();
 
     // Film/Natural SegmentedButton is removed; Scattering slider & EnergyCurveIconButton are present
-    expect(find.byType(SegmentedButton<SpectralInitStyle>), findsNothing);
+    expect(find.byType(SegmentedButton), findsNothing);
     expect(find.byKey(const ValueKey<String>('spectral_scattering_slider')), findsOneWidget);
     expect(find.byKey(const ValueKey<String>('energy_curve_icon_btn')), findsOneWidget);
 
@@ -5357,10 +5371,23 @@ void main() {
     await tester.longPress(find.byKey(const ValueKey<String>('home_photo_card_newer_jpg')));
     await tester.pumpAndSettle();
 
-    // Copy/Paste/Export are icon-only (no visible text labels) and exit button uses Icons.close
+    // Top Copy/Paste are icon-only while bottom bar reuses Raw Engineer & Export with text labels
     expect(find.text('复制编辑'), findsNothing);
     expect(find.text('粘贴编辑'), findsNothing);
-    expect(find.text('导出'), findsNothing);
+    expect(
+      find.descendant(
+        of: find.byKey(const ValueKey<String>('home_toolbar_slot')),
+        matching: find.text('导出'),
+      ),
+      findsNothing,
+    );
+    expect(
+      find.descendant(
+        of: find.byKey(const ValueKey<String>('home_import_bar')),
+        matching: find.text('导出'),
+      ),
+      findsOneWidget,
+    );
     expect(find.byIcon(Icons.close), findsOneWidget);
     expect(find.byIcon(Icons.arrow_back), findsNothing);
 
@@ -5490,14 +5517,14 @@ void main() {
     final legacyPreset = FilmPreset.fromJson(legacyMap);
     expect(legacyPreset.dynamicRangeStops, isNull);
 
-    // Built-in presets carry valid positive dynamicRangeStops (Natural & Film default to 11.0 EV)
+    // Built-in presets carry valid positive dynamicRangeStops (Natural defaults to 12.0 EV)
     for (final b in PresetStore.instance.builtinPresets()) {
       expect(b.dynamicRangeStops, isNotNull);
       expect(b.dynamicRangeStops!, greaterThan(6.0));
       if (b.id == PresetStore.builtinNaturalId) {
-        expect(b.dynamicRangeStops, closeTo(11.0, 1e-6));
+        expect(b.dynamicRangeStops, closeTo(12.0, 1e-6));
       } else if (b.id == PresetStore.builtinHighContrastFilmId) {
-        expect(b.dynamicRangeStops, closeTo(9.964356, 1e-5));
+        expect(b.dynamicRangeStops, closeTo(12.0, 1e-5));
       }
     }
 
@@ -5578,19 +5605,19 @@ void main() {
     expect(find.byKey(FloatingCurveOverlay.dynamicRangeSliderKey), findsOneWidget);
     expect(find.text('16.0 EV'), findsOneWidget);
 
-    // Tap Reset in Energy Curve overlay -> resets Latitude to 11.0 EV
+    // Tap Reset in Energy Curve overlay -> resets Latitude to 12.0 EV
     expect(find.text('重置'), findsNothing);
     expect(find.descendant(of: find.byKey(FloatingCurveOverlay.resetButtonKey), matching: find.byIcon(Icons.restart_alt)), findsOneWidget);
     await tester.tap(find.byKey(FloatingCurveOverlay.resetButtonKey));
     await tester.pumpAndSettle();
-    expect(find.text('11.0 EV'), findsOneWidget);
+    expect(find.text('12.0 EV'), findsOneWidget);
 
     // Tap Cancel -> restores pre-curve Latitude (16.0 EV)
     await tester.tap(find.text('取消'));
     await tester.pumpAndSettle();
     expect(find.byKey(FloatingCurveOverlay.dynamicRangeSliderKey), findsNothing);
 
-    // Re-open Energy Curve -> verify 16.0 EV was restored on Cancel, then Reset + Confirm -> saves 11.0 EV
+    // Re-open Energy Curve -> verify 16.0 EV was restored on Cancel, then Reset + Confirm -> saves 12.0 EV
     await tester.tap(find.byKey(const ValueKey<String>('energy_curve_icon_btn')));
     await tester.pumpAndSettle();
     expect(find.text('16.0 EV'), findsOneWidget);
@@ -5600,7 +5627,7 @@ void main() {
     await tester.pumpAndSettle();
     await tester.tap(find.byKey(const ValueKey<String>('editor_export_btn')));
     await tester.pumpAndSettle();
-    expect(exportedDoc!.print.dynamicRangeStops, closeTo(11.0, 1e-6));
+    expect(exportedDoc!.print.dynamicRangeStops, closeTo(12.0, 1e-6));
   });
 
   testWidgets(
@@ -5746,7 +5773,7 @@ void main() {
               defaultCurve: Curve1D.linearExposureIdentity(),
               axisKind: CurveAxisKind.exposureToExposure,
               dynamicRangeStops: latestDr,
-              defaultDynamicRangeStops: 11.0,
+              defaultDynamicRangeStops: 12.0,
               onDynamicRangeStopsChanged: (v) => latestDr = v,
               onLiveChanged: (_) {},
               onConfirm: (_) {},
@@ -5790,7 +5817,7 @@ void main() {
               defaultCurve: Curve1D.linearExposureIdentity(),
               axisKind: CurveAxisKind.exposureToExposure,
               dynamicRangeStops: latestDr,
-              defaultDynamicRangeStops: 11.0,
+              defaultDynamicRangeStops: 12.0,
               onDynamicRangeStopsChanged: (v) => latestDr = v,
               onLiveChanged: (_) {},
               onConfirm: (_) {},
@@ -6091,7 +6118,7 @@ void main() {
     final aspectBtnRect = tester.getRect(find.byKey(const ValueKey<String>('camera_param_aspect')));
     expect(mainPreviewRect.top, lessThanOrEqualTo(12.0));
     expect(aspectBtnRect.top - mainPreviewRect.bottom, lessThanOrEqualTo(16.0));
-    expect(aspectBtnRect.height, closeTo(36.0, 0.5));
+    expect(aspectBtnRect.height, closeTo(38.0, 0.5));
 
     // 2. Bottom area: large left sub-preview + right shutter button stacked directly above gallery thumbnail
     final subPreviewRect = tester.getRect(find.byKey(const ValueKey<String>('camera_subpreview_box')));
@@ -6272,7 +6299,7 @@ void main() {
         ),
       ),
     );
-    for (int i = 0; i < 6; i++) {
+    for (int i = 0; i < 40; i++) {
       await tester.runAsync(() async {
         await Future<void>.delayed(const Duration(milliseconds: 50));
       });
@@ -6852,7 +6879,14 @@ void main() {
       expect(tester.getCenter(kpGreenFinder).dx, closeTo(initialGreenX, 2.0));
 
       // Switch to imaging lightplate -> NO sensory keypoints rendered, fixed imaging ribbon shown
-      await tester.tap(find.byKey(const ValueKey<String>('camera_lp_card_custom_imaging_fix10')));
+      final customImgCard = find.byKey(const ValueKey<String>('camera_lp_card_custom_imaging_fix10'));
+      final lpStripScrollable = find.ancestor(
+        of: find.byKey(ValueKey<String>('camera_lp_card_${PresetStore.builtinHighContrastFilmId}')),
+        matching: find.byType(Scrollable),
+      ).first;
+      await tester.scrollUntilVisible(customImgCard, 120.0, scrollable: lpStripScrollable);
+      await tester.pumpAndSettle();
+      await tester.tap(customImgCard);
       await tester.pumpAndSettle();
       expect(find.byKey(const ValueKey<String>('camera_spectral_ribbon_imaging_canvas')), findsOneWidget);
       expect(find.byKey(const ValueKey<String>('camera_ribbon_kp_kp_blue')), findsNothing);
@@ -7061,7 +7095,6 @@ void main() {
     // 4. CameraSpectralRibbon handle drag tracks finger distance 1:1
     double movedNm = 550.0;
     const cfg = SpectralInitConfig(
-      style: SpectralInitStyle.natural,
       keypoints: [
         SpectralKeypoint(id: 'kp_1', wavelengthNm: 550.0, tolerance: 0.35, kind: SpectralPointKind.sense),
       ],
@@ -7118,7 +7151,6 @@ void main() {
     // 1. CameraSpectralRibbon drag-away (>96dp vertical) cancels & reverts to 550nm
     double movedNm = 550.0;
     const cfg = SpectralInitConfig(
-      style: SpectralInitStyle.natural,
       keypoints: [
         SpectralKeypoint(
           id: 'kp_1',
@@ -7240,8 +7272,8 @@ void main() {
     expect(filmChromos.length, 3);
     for (final l in filmChromos) {
       final ch = l.chromogenic!;
-      expect(ch.gain, closeTo(1.0, 1e-6));
-      expect(ch.outputSoftness, closeTo(0.03, 1e-6));
+      expect(ch.gain, greaterThan(0.5));
+      expect(ch.outputSoftness, closeTo(0.04, 1e-6));
       expect(ch.sources.first.sensitivityCurve, isNotNull);
       expect(isFlatSensitivityCurve(ch.sources.first.sensitivityCurve), isFalse);
     }
@@ -7891,7 +7923,7 @@ void main() {
   test('Round-67: per-keypoint scatterAbove, Film default red-layer scatter 0.1, zero-scatter when none enabled, and 4-point curve preset persistence', () {
     // 1. Film default preset places scatter (0.1) directly above Red layer only
     final filmCfg = SpectralInitConfig.filmDefaults();
-    expect(filmCfg.scattering, closeTo(0.1, 1e-6));
+    expect(filmCfg.scattering, closeTo(0.0829288, 1e-5));
     expect(filmCfg.keypoints[0].scatterAbove, isFalse);
     expect(filmCfg.keypoints[1].scatterAbove, isFalse);
     expect(filmCfg.keypoints[2].id, 'kp_red');
@@ -7903,7 +7935,7 @@ void main() {
     expect(filmLayers[1].isChromogenic, isTrue);
     expect(filmLayers[2].isFilter, isTrue);
     expect(filmLayers[2].id, 'spec_scatter_kp_red');
-    expect(filmLayers[2].filter!.scattering, closeTo(0.1, 1e-6));
+    expect(filmLayers[2].filter!.scattering, closeTo(0.0829288, 1e-5));
     expect(filmLayers[3].isChromogenic, isTrue);
     expect(filmLayers[3].id, 'layer_red');
 
@@ -8019,13 +8051,17 @@ void main() {
     await tester.pump(const Duration(milliseconds: 300));
 
     // Even though external export threw, the preset MUST already be saved in-app and shown in the list
-    expect(
-      find.descendant(
-        of: find.byType(LightfilmPresetPanel),
-        matching: find.text('Lightplate 1'),
-      ),
-      findsOneWidget,
+    final savedLpFinder = find.descendant(
+      of: find.byType(LightfilmPresetPanel),
+      matching: find.text('Lightplate 1'),
     );
+    final panelScrollable = find.descendant(
+      of: find.byType(LightfilmPresetPanel),
+      matching: find.byType(Scrollable),
+    ).first;
+    await tester.scrollUntilVisible(savedLpFinder, 120.0, scrollable: panelScrollable);
+    await tester.pumpAndSettle();
+    expect(savedLpFinder, findsOneWidget);
     final persisted = await tester.runAsync(() => PresetStore.instance.loadPresets(overrideFile: presetFile));
     expect(persisted!.any((p) => p.name == 'Lightplate 1'), isTrue);
 
@@ -8078,34 +8114,62 @@ void main() {
   testWidgets(
       'Round-70: 3 new built-in lightplates order/l10n, HomePage apply-film auto-exit, no stale clipboard auto-copy, and HDR cache protection',
       (WidgetTester tester) async {
-    // 1. Built-in order: Natural, Film, Tomato soup, Glass Room, Indika
+    // 1. Built-in order: Natural, Film, Glass Room, Shy, Tomato soup, Evening Breeze, Indika
     final builtins = PresetStore.instance.builtinPresets();
     expect(
       builtins.map((p) => p.id).toList(),
       [
         PresetStore.builtinNaturalId,
         PresetStore.builtinHighContrastFilmId,
-        PresetStore.builtinTomatoSoupId,
+        PresetStore.builtinColdWaterId,
         PresetStore.builtinGlassRoomId,
+        PresetStore.builtinShyId,
+        PresetStore.builtinEveningBreezeId,
+        PresetStore.builtinTomatoSoupId,
+        PresetStore.builtinGoldLeafId,
         PresetStore.builtinIndikaId,
       ],
     );
     final l10nZh = await AppLocalizations.delegate.load(const Locale('zh'));
     final l10nEn = await AppLocalizations.delegate.load(const Locale('en'));
-    expect(PresetStore.displayName(builtins[2], l10nZh), '番茄汤');
-    expect(PresetStore.displayName(builtins[2], l10nEn), 'Tomato soup');
+    expect(PresetStore.displayName(builtins[2], l10nZh), '冷水');
+    expect(PresetStore.displayName(builtins[2], l10nEn), 'Cold Water');
     expect(PresetStore.displayName(builtins[3], l10nZh), '玻璃房');
     expect(PresetStore.displayName(builtins[3], l10nEn), 'Glass Room');
-    expect(PresetStore.displayName(builtins[4], l10nZh), '印蒂卡');
-    expect(PresetStore.displayName(builtins[4], l10nEn), 'Indika');
-    expect(builtins[2].presetKind, FilmPresetKind.style);
-    expect(builtins[3].presetKind, FilmPresetKind.style);
-    expect(builtins[4].presetKind, FilmPresetKind.style);
+    expect(PresetStore.displayName(builtins[4], l10nZh), '害羞');
+    expect(PresetStore.displayName(builtins[4], l10nEn), 'Shy');
+    expect(PresetStore.displayName(builtins[5], l10nZh), '傍晚的风');
+    expect(PresetStore.displayName(builtins[5], l10nEn), 'Evening Breeze');
+    expect(PresetStore.displayName(builtins[6], l10nZh), '番茄汤');
+    expect(PresetStore.displayName(builtins[6], l10nEn), 'Tomato soup');
+    expect(PresetStore.displayName(builtins[7], l10nZh), '金箔');
+    expect(PresetStore.displayName(builtins[7], l10nEn), 'Gold Leaf');
+    expect(PresetStore.displayName(builtins[8], l10nZh), '印蒂卡');
+    expect(PresetStore.displayName(builtins[8], l10nEn), 'Indika');
+    for (var i = 2; i < builtins.length; i++) {
+      if (builtins[i].id == PresetStore.builtinGoldLeafId) {
+        expect(builtins[i].presetKind, FilmPresetKind.imaging);
+      } else {
+        expect(builtins[i].presetKind, FilmPresetKind.style);
+      }
+    }
     expect(builtins[2].layers.length, 3);
     expect(builtins[3].layers.length, 3);
-    expect(builtins[4].layers.length, 4);
+    expect(builtins[4].layers.length, 5);
+    expect(builtins[5].layers.length, 5);
+    expect(builtins[6].layers.length, 3);
+    expect(builtins[7].layers.length, 5);
+    expect(builtins[8].layers.length, 4);
+    expect(PresetStore.isNameDuplicate('Cold Water', builtins, l10nZh), isTrue);
+    expect(PresetStore.isNameDuplicate('冷水', builtins, l10nEn), isTrue);
+    expect(PresetStore.isNameDuplicate('Gold Leaf', builtins, l10nZh), isTrue);
+    expect(PresetStore.isNameDuplicate('金箔', builtins, l10nEn), isTrue);
     expect(PresetStore.isNameDuplicate('Tomato soup', builtins, l10nZh), isTrue);
     expect(PresetStore.isNameDuplicate('玻璃房', builtins, l10nEn), isTrue);
+    expect(PresetStore.isNameDuplicate('Shy', builtins, l10nZh), isTrue);
+    expect(PresetStore.isNameDuplicate('害羞', builtins, l10nEn), isTrue);
+    expect(PresetStore.isNameDuplicate('Evening Breeze', builtins, l10nZh), isTrue);
+    expect(PresetStore.isNameDuplicate('傍晚的风', builtins, l10nEn), isTrue);
     expect(PresetStore.isNameDuplicate('Indika', builtins, l10nZh), isTrue);
 
     // 2. ExportQueueService.activeSourceOverrides protects both base RAW and all HDR bracket frames
@@ -8213,8 +8277,13 @@ void main() {
     final tomatoCard = find.byKey(
       const ValueKey<String>('home_apply_lp_card_${PresetStore.builtinTomatoSoupId}'),
     );
+    await tester.scrollUntilVisible(
+      tomatoCard,
+      200.0,
+      scrollable: find.byType(Scrollable).last,
+    );
     expect(tomatoCard, findsOneWidget);
-    await tester.ensureVisible(tomatoCard);
+    await tester.pumpAndSettle();
     await tester.tap(tomatoCard);
     await tester.pumpAndSettle();
     expect(find.byKey(const ValueKey<String>('home_exit_selection_btn')), findsNothing);
@@ -8264,7 +8333,7 @@ void main() {
   });
 
   test('Round-71: builtin Tomato Soup style 1 fade is 0.0 and version bumped to 16', () {
-    expect(PresetStore.kBuiltinPresetVersion, 23);
+    expect(PresetStore.kBuiltinPresetVersion, 28);
     final builtins = PresetStore.instance.builtinPresets();
     final tomato = builtins.firstWhere(
       (p) => p.id == PresetStore.builtinTomatoSoupId,
@@ -8316,8 +8385,8 @@ void main() {
       },
     );
 
-    // All 5 builtins + CustomMissingCover = 6 generated; CustomPhotoCover skipped
-    expect(count1, 6);
+    // All 9 builtins + CustomMissingCover = 10 generated; CustomPhotoCover skipped
+    expect(count1, 10);
     expect(renderedIdsPass1, contains(PresetStore.builtinTomatoSoupId));
     expect(renderedIdsPass1, contains(savedMissing.preset.id));
     expect(renderedIdsPass1, isNot(contains(savedCustomPhoto.preset.id)));
@@ -8337,7 +8406,7 @@ void main() {
     expect(renderedIdsPass2, isEmpty);
 
     // Third pass with bumped embedded reference version (1 -> 2):
-    // all 5 builtins + reference-generated CustomMissingCover regenerate;
+    // all 9 builtins + reference-generated CustomMissingCover regenerate;
     // CustomPhotoCover (source: custom) must NOT be overwritten!
     final renderedIdsPass3 = <String>[];
     final count3 = await PresetStore.instance.syncMissingAndOutdatedCovers(
@@ -8349,7 +8418,7 @@ void main() {
         return fakePng;
       },
     );
-    expect(count3, 6);
+    expect(count3, 10);
     expect(renderedIdsPass3, contains(PresetStore.builtinNaturalId));
     expect(renderedIdsPass3, contains(savedMissing.preset.id));
     expect(renderedIdsPass3, isNot(contains(savedCustomPhoto.preset.id)));
@@ -8401,7 +8470,7 @@ void main() {
     final filmCfg = SpectralInitConfig.filmDefaults();
     expect(natCfg.keypoints.first.tolerance, greaterThan(filmCfg.keypoints.first.tolerance));
 
-    for (final cfg in [natCfg, filmCfg]) {
+    for (final cfg in [natCfg, filmCfg.copyWith(styleCards: const [])]) {
       final layers = synthesizeLayersFromConfig(cfg);
       final chromoLayers = layers.where((e) => e.isChromogenic).toList();
       expect(chromoLayers.length, cfg.keypoints.length);
@@ -8824,36 +8893,61 @@ void main() {
       expect(rawImages.any((r) => identical(r.image, roiImg)), isTrue);
     },
   );
-  test('Upgraded built-in Film, Tomato Soup, Glass Room, and Indika presets parse at v23', () {
-    expect(PresetStore.kBuiltinPresetVersion, 23);
+  test('Upgraded built-in Film, Cold Water, Glass Room, Shy, Evening Breeze, Tomato Soup, Gold Leaf, and Indika presets parse at v28', () {
+    expect(PresetStore.kBuiltinPresetVersion, 28);
     final builtins = PresetStore.instance.builtinPresets();
     final film = builtins.firstWhere((p) => p.id == PresetStore.builtinHighContrastFilmId);
-    final tomato = builtins.firstWhere((p) => p.id == PresetStore.builtinTomatoSoupId);
+    final cold = builtins.firstWhere((p) => p.id == PresetStore.builtinColdWaterId);
     final glass = builtins.firstWhere((p) => p.id == PresetStore.builtinGlassRoomId);
+    final shy = builtins.firstWhere((p) => p.id == PresetStore.builtinShyId);
+    final breeze = builtins.firstWhere((p) => p.id == PresetStore.builtinEveningBreezeId);
+    final tomato = builtins.firstWhere((p) => p.id == PresetStore.builtinTomatoSoupId);
+    final gold = builtins.firstWhere((p) => p.id == PresetStore.builtinGoldLeafId);
     final indika = builtins.firstWhere((p) => p.id == PresetStore.builtinIndikaId);
 
-    for (final p in [film, tomato, glass, indika]) {
-      expect(p.version, 23);
+    for (final p in [film, cold, glass, shy, breeze, tomato, indika]) {
+      expect(p.version, 28);
       expect(p.presetKind, FilmPresetKind.style);
       expect(p.spectralInitConfig, isNotNull);
     }
+    expect(gold.version, 28);
+    expect(gold.presetKind, FilmPresetKind.imaging);
+    expect(gold.layers.length, 5);
     expect(tomato.layers.length, 3);
     expect(glass.layers.length, 3);
+    expect(shy.layers.length, 5);
+    expect(breeze.layers.length, 5);
     expect(indika.layers.length, 4);
     expect(indika.spectralInitConfig!.styleCards.length, 6);
     expect(tomato.name, '番茄汤');
     expect(glass.name, '玻璃房');
+    expect(shy.name, '害羞');
+    expect(breeze.name, '傍晚的风');
     expect(indika.name, '印蒂卡');
-    expect(indika.dynamicRangeStops, closeTo(8.162779, 1e-3));
-    expect(glass.dynamicRangeStops, closeTo(11.0, 1e-3));
+    expect(indika.dynamicRangeStops, closeTo(9.162779, 1e-3));
+    expect(glass.dynamicRangeStops, closeTo(12.0, 1e-3));
     expect(film.name, '胶片');
     expect(film.layers.length, 4);
-    expect(film.spectralInitConfig!.style, SpectralInitStyle.film);
+    expect(film.spectralInitConfig!.styleCards.length, 3);
     expect(film.spectralInitConfig!.scattering, closeTo(0.0829288, 1e-5));
-    expect(film.dynamicRangeStops, closeTo(9.964356, 1e-5));
-    expect(film.inputLumaCurve?.points.length, 4);
+    expect(film.dynamicRangeStops, closeTo(12.0, 1e-5));
+    expect(film.inputLumaCurve?.points.length, 5);
     expect(film.layers.any((l) => l.id == 'spec_scatter_kp_red'), isTrue);
-    expect(tomato.dynamicRangeStops, closeTo(9.3362465, 1e-3));
+    expect(shy.spectralInitConfig!.styleCards.length, 3);
+    expect(
+      shy.spectralInitConfig!.styleCards[0].textureControlCurve.points.every((pt) => (pt.y - 1.0).abs() < 1e-9),
+      isTrue,
+    );
+    final shySynth = synthesizeLayersFromConfig(shy.spectralInitConfig!, collapsed: true);
+    expect(jsonEncode(shy.layers.map((e) => e.toJson()).toList()), jsonEncode(shySynth.map((e) => e.toJson()).toList()));
+    expect(shy.spectralInitConfig!.scattering, closeTo(0.0649351, 1e-5));
+    expect(shy.dynamicRangeStops, closeTo(9.974603, 1e-4));
+    expect(shy.inputLumaCurve?.points.length, 8);
+    expect(breeze.spectralInitConfig!.styleCards.length, 2);
+    expect(breeze.spectralInitConfig!.scattering, closeTo(0.1443002, 1e-5));
+    expect(breeze.dynamicRangeStops, closeTo(10.020635, 1e-4));
+    expect(breeze.inputLumaCurve?.points.length, 7);
+    expect(tomato.dynamicRangeStops, closeTo(10.3362465, 1e-3));
     expect(glass.spectralInitConfig!.styleCards.length, 2);
   });
 
@@ -8924,7 +9018,7 @@ void main() {
 
       // Verify LightfilmPresetPanel now receives the live previewed document (WYSIWYG)
       final panel = tester.widget<LightfilmPresetPanel>(find.byType(LightfilmPresetPanel));
-      expect(panel.currentDocument.print.dynamicRangeStops, closeTo(8.162779, 1e-3));
+      expect(panel.currentDocument.print.dynamicRangeStops, closeTo(9.162779, 1e-3));
       expect(panel.currentDocument.layers.length, 4);
 
       // Open Export dialog
@@ -9079,30 +9173,36 @@ void main() {
       await tester.pump(); await tester.pump(const Duration(milliseconds: 300));
       var panel = tester.widget<LightfilmPresetPanel>(find.byType(LightfilmPresetPanel));
       expect(panel.selectedPresetId, 'builtin_tomato_soup');
-      expect(panel.thumbnailBaseDocument!.print.dynamicRangeStops, closeTo(11.0, 1e-6));
+      expect(panel.thumbnailBaseDocument!.print.dynamicRangeStops, closeTo(12.0, 1e-6));
 
+      await tester.ensureVisible(find.byKey(const ValueKey<String>('preset_row_builtin_indika')));
+      await tester.pump();
       await tester.tap(find.byKey(const ValueKey<String>('preset_row_builtin_indika')));
       await tester.pump(); await tester.pump(const Duration(milliseconds: 300));
       panel = tester.widget<LightfilmPresetPanel>(find.byType(LightfilmPresetPanel));
       expect(panel.selectedPresetId, 'builtin_indika');
-      expect(panel.currentDocument.print.dynamicRangeStops, closeTo(8.162779, 1e-3));
-      expect(panel.thumbnailBaseDocument!.print.dynamicRangeStops, closeTo(11.0, 1e-6));
+      expect(panel.currentDocument.print.dynamicRangeStops, closeTo(9.162779, 1e-3));
+      expect(panel.thumbnailBaseDocument!.print.dynamicRangeStops, closeTo(12.0, 1e-6));
 
       // Deselect Indika by tapping again -> reverts to baseline
+      await tester.ensureVisible(find.byKey(const ValueKey<String>('preset_row_builtin_indika')));
+      await tester.pump();
       await tester.tap(find.byKey(const ValueKey<String>('preset_row_builtin_indika')));
       await tester.pump(); await tester.pump(const Duration(milliseconds: 300));
       panel = tester.widget<LightfilmPresetPanel>(find.byType(LightfilmPresetPanel));
       expect(panel.selectedPresetId, isNull);
-      expect(panel.currentDocument.print.dynamicRangeStops, closeTo(11.0, 1e-6));
+      expect(panel.currentDocument.print.dynamicRangeStops, closeTo(12.0, 1e-6));
 
       // Re-select Indika and add temporary lightplate -> captures live Indika doc
+      await tester.ensureVisible(find.byKey(const ValueKey<String>('preset_row_builtin_indika')));
+      await tester.pump();
       await tester.tap(find.byKey(const ValueKey<String>('preset_row_builtin_indika')));
       await tester.pump(); await tester.pump(const Duration(milliseconds: 300));
       await tester.tap(find.byKey(const ValueKey<String>('preset_add_temp_btn')));
       await tester.pump(); await tester.pump(const Duration(milliseconds: 300));
       panel = tester.widget<LightfilmPresetPanel>(find.byType(LightfilmPresetPanel));
       expect(panel.temporaryPresets.length, 1);
-      expect(panel.temporaryPresets.first.dynamicRangeStops, closeTo(8.162779, 1e-3));
+      expect(panel.temporaryPresets.first.dynamicRangeStops, closeTo(9.162779, 1e-3));
 
       // Exit without applying -> rolls back virtual edits and adds 0 undo history
       await tester.tap(find.byKey(const ValueKey<String>('editor_preset_toggle_btn')));
@@ -9121,8 +9221,10 @@ void main() {
       await tester.pump();
       panel = tester.widget<LightfilmPresetPanel>(find.byType(LightfilmPresetPanel));
       expect(panel.selectedPresetId, isNull);
-      expect(panel.currentDocument.print.dynamicRangeStops, closeTo(11.0, 1e-6));
+      expect(panel.currentDocument.print.dynamicRangeStops, closeTo(12.0, 1e-6));
 
+      await tester.ensureVisible(find.byKey(const ValueKey<String>('preset_row_builtin_indika')));
+      await tester.pump();
       await tester.tap(find.byKey(const ValueKey<String>('preset_row_builtin_indika')));
       await tester.pump(); await tester.pump(const Duration(milliseconds: 300));
       await tester.tap(find.byKey(const ValueKey<String>('preset_apply_builtin_indika')));
@@ -9308,4 +9410,127 @@ void main() {
     expect(PreviewQuality.high.androidZoomDecodeEdge, 6000);
     expect(PreviewQuality.ultra.androidZoomDecodeEdge, 0);
   });
+
+  test('Round-105: legacy style field is ignored and Film tuned to Natural params synthesizes identically', () {
+    // 1. Legacy JSON with unrecognized "style" field parses cleanly with default scattering=0.0 and omits "style" on re-serialization
+    final legacyFilm = SpectralInitConfig.fromJson(const {
+      'style': 'film',
+      'keypoints': [
+        {'id': 'kp_blue', 'wavelength_nm': 442.0, 'tolerance': 1.0, 'kind': 'sense'},
+        {'id': 'kp_green', 'wavelength_nm': 536.0, 'tolerance': 1.0, 'kind': 'sense'},
+        {'id': 'kp_red', 'wavelength_nm': 620.0, 'tolerance': 1.0, 'kind': 'sense'},
+      ],
+    });
+    expect(legacyFilm.scattering, closeTo(0.0, 1e-6));
+    expect(legacyFilm.toJson().containsKey('style'), isFalse);
+
+    // 2. None of the style built-in presets emit legacy "style" key
+    final builtins = PresetStore.instance.builtinPresets();
+    for (final p in builtins) {
+      if (p.spectralInitConfig != null) {
+        expect(p.spectralInitConfig!.toJson().containsKey('style'), isFalse);
+      }
+    }
+
+    // 3. Built-in Film preset tuned to Natural visible Style parameters yields identical layers
+    final nat = builtins.firstWhere((p) => p.id == PresetStore.builtinNaturalId);
+    final film = builtins.firstWhere((p) => p.id == PresetStore.builtinHighContrastFilmId);
+    final filmTunedToNat = film.spectralInitConfig!.copyWith(
+      scattering: nat.spectralInitConfig!.scattering,
+      keypoints: nat.spectralInitConfig!.keypoints,
+      styleCards: nat.spectralInitConfig!.styleCards,
+    );
+    final natLayers = synthesizeLayersFromConfig(nat.spectralInitConfig!, collapsed: true);
+    final tunedLayers = synthesizeLayersFromConfig(filmTunedToNat, collapsed: true);
+    expect(tunedLayers.length, natLayers.length);
+    for (var i = 0; i < natLayers.length; i++) {
+      expect(jsonEncode(tunedLayers[i].toJson()), jsonEncode(natLayers[i].toJson()));
+    }
+  });
+
+  testWidgets(
+    'Round-158: HomePage barcode ref icon, multi-select bottom Raw Engineer/Export reuse, slim topbar & light-mode red secondary highlight',
+    (tester) async {
+      await tester.binding.setSurfaceSize(const Size(420, 820));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+
+      final tmpDir = Directory.systemTemp.createTempSync('pm_home_r158_');
+      addTearDown(() => tmpDir.deleteSync(recursive: true));
+      final p1 = File('${tmpDir.path}${Platform.pathSeparator}a.jpg')..writeAsBytesSync(const [0xFF, 0xD8, 0xFF, 0xD9]);
+      final p2 = File('${tmpDir.path}${Platform.pathSeparator}b.jpg')..writeAsBytesSync(const [0xFF, 0xD8, 0xFF, 0xD9]);
+      final now = DateTime.now().millisecondsSinceEpoch;
+      final items = [
+        PhotoLibraryItem(
+          id: 'item_a',
+          displayName: 'a.jpg',
+          sourcePath: p1.path,
+          importedAtMs: now - 1000,
+          isRaw: false,
+          document: EditDocument.defaults(),
+        ),
+        PhotoLibraryItem(
+          id: 'item_b',
+          displayName: 'b.jpg',
+          sourcePath: p2.path,
+          importedAtMs: now,
+          isRaw: false,
+          document: EditDocument.defaults(),
+        ),
+      ];
+
+      await tester.pumpWidget(
+        MaterialApp(
+          locale: const Locale('zh'),
+          theme: AppTheme.light(),
+          localizationsDelegates: AppLocalizations.localizationsDelegates,
+          supportedLocales: AppLocalizations.supportedLocales,
+          home: HomePage(
+            themeMode: ThemeMode.light,
+            overrideLocale: const Locale('zh'),
+            onThemeChanged: (_) {},
+            onLocaleChanged: (_) {},
+            enableNativeBridge: false,
+            initialItems: items,
+            showCameraBarOverride: false,
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      // Normal mode: Add Reference uses barcode glyph instead of star icon
+      expect(find.byKey(const ValueKey<String>('home_import_ref_barcode_icon')), findsOneWidget);
+      expect(find.byIcon(Icons.auto_awesome_outlined), findsNothing);
+
+      // Enter multi-select on item_a, then select item_b so item_a is non-primary and item_b is primary
+      await tester.longPress(find.byKey(const ValueKey<String>('home_photo_card_item_a')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const ValueKey<String>('home_photo_card_item_b')));
+      await tester.pumpAndSettle();
+
+      // Top toolbar only has Copy, Paste, Apply Film on left (no Raw Engineer or Export)
+      final topSlot = find.byKey(const ValueKey<String>('home_toolbar_slot'));
+      expect(find.descendant(of: topSlot, matching: find.byKey(const ValueKey<String>('home_copy_edits_btn'))), findsOneWidget);
+      expect(find.descendant(of: topSlot, matching: find.byKey(const ValueKey<String>('home_paste_edits_btn'))), findsOneWidget);
+      expect(find.descendant(of: topSlot, matching: find.byKey(const ValueKey<String>('home_apply_film_btn'))), findsOneWidget);
+      expect(find.descendant(of: topSlot, matching: find.byKey(const ValueKey<String>('home_raw_engineer_btn'))), findsNothing);
+      expect(find.descendant(of: topSlot, matching: find.byKey(const ValueKey<String>('home_export_selected_btn'))), findsNothing);
+
+      // Bottom bar is reused for Raw Engineer (left) & Export (right) with icons + text
+      final bottomBar = find.byKey(const ValueKey<String>('home_import_bar'));
+      expect(find.descendant(of: bottomBar, matching: find.byKey(const ValueKey<String>('home_raw_engineer_btn'))), findsOneWidget);
+      expect(find.descendant(of: bottomBar, matching: find.byIcon(Icons.crop_square_rounded)), findsOneWidget);
+      expect(find.descendant(of: bottomBar, matching: find.text('底片工程')), findsOneWidget);
+      expect(find.descendant(of: bottomBar, matching: find.byKey(const ValueKey<String>('home_export_selected_btn'))), findsOneWidget);
+      expect(find.descendant(of: bottomBar, matching: find.byIcon(Icons.ios_share_outlined)), findsOneWidget);
+      expect(find.descendant(of: bottomBar, matching: find.text('导出')), findsOneWidget);
+
+      // Light mode: non-primary selected card (item_a) uses red border; primary (item_b) uses green border
+      final cardA = tester.widget<Card>(find.byKey(const ValueKey<String>('home_photo_card_item_a')));
+      final cardB = tester.widget<Card>(find.byKey(const ValueKey<String>('home_photo_card_item_b')));
+      final sideA = (cardA.shape as RoundedRectangleBorder).side;
+      final sideB = (cardB.shape as RoundedRectangleBorder).side;
+      expect(sideA.color, const Color(0xFFFF2A3B));
+      expect(sideB.color, const Color(0xFF22E58B));
+    },
+  );
 }

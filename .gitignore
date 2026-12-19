@@ -4,6 +4,9 @@ dist/
 *.aab
 *.exe
 *.dll
+*.tflite
+*.onnx
+app/windows/models/
 *.so
 *.dylib
 *.pdb
@@ -45,6 +48,8 @@ Reference/*.NEF
 Reference/*.ORF
 Reference/*.RAF
 Reference/*.RW2
+Reference/*.pmdng
+Reference/*.PMDNG
 
 # IDE & OS
 .idea/

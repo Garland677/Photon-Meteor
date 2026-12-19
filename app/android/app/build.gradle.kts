@@ -28,7 +28,7 @@ android {
 
     defaultConfig {
         applicationId = "com.photonmeteor.photon_meteor"
-        minSdk = 26
+        minSdk = 28
         targetSdk = 35
         versionCode = flutter.versionCode
         versionName = flutter.versionName
@@ -51,6 +51,10 @@ android {
 
     buildTypes {
         release {
+            proguardFiles(
+                getDefaultProguardFile("proguard-android-optimize.txt"),
+                "proguard-rules.pro"
+            )
             signingConfig = if (keystorePropertiesFile.exists()) {
                 signingConfigs.getByName("release")
             } else if (allowDebugReleaseSigning) {

@@ -19,6 +19,10 @@ class TwoTapConfirmIconButton extends StatefulWidget {
     this.warnColor = const Color(0xFFE5534B),
     this.size = 34,
     this.iconSize = 18,
+    this.borderRadius = 8,
+    this.backgroundColor,
+    this.borderColor,
+    this.iconColor,
     this.matchOutlinedButton = false,
   });
 
@@ -32,6 +36,10 @@ class TwoTapConfirmIconButton extends StatefulWidget {
   final Color warnColor;
   final double size;
   final double iconSize;
+  final double borderRadius;
+  final Color? backgroundColor;
+  final Color? borderColor;
+  final Color? iconColor;
   final bool matchOutlinedButton;
 
   @override
@@ -94,18 +102,18 @@ class _TwoTapConfirmIconButtonState extends State<TwoTapConfirmIconButton>
       builder: (context, _) {
         final t = _armed ? _pulseCtrl.value : 0.0;
         final borderColor = !widget.enabled
-            ? theme.disabledColor.withValues(alpha: 0.28)
+            ? (widget.borderColor?.withValues(alpha: 0.45) ?? theme.disabledColor.withValues(alpha: 0.28))
             : _armed
                 ? widget.warnColor.withValues(alpha: 0.50 + 0.50 * t)
-                : theme.dividerColor.withValues(alpha: 0.85);
+                : (widget.borderColor ?? theme.dividerColor.withValues(alpha: 0.85));
         final bgColor = _armed
             ? widget.warnColor.withValues(alpha: 0.14 + 0.22 * t)
-            : Colors.transparent;
+            : (widget.backgroundColor ?? Colors.transparent);
         final fgColor = !widget.enabled
             ? theme.disabledColor
             : _armed
                 ? widget.warnColor
-                : theme.iconTheme.color;
+                : (widget.iconColor ?? theme.iconTheme.color);
 
         if (widget.matchOutlinedButton) {
           return Tooltip(
@@ -138,7 +146,7 @@ class _TwoTapConfirmIconButtonState extends State<TwoTapConfirmIconButton>
           child: Material(
             color: Colors.transparent,
             child: InkWell(
-              borderRadius: BorderRadius.circular(8),
+              borderRadius: BorderRadius.circular(widget.borderRadius),
               onTap: widget.enabled ? _handleTap : null,
               child: Container(
                 width: widget.size,
@@ -146,7 +154,7 @@ class _TwoTapConfirmIconButtonState extends State<TwoTapConfirmIconButton>
                 alignment: Alignment.center,
                 decoration: BoxDecoration(
                   color: bgColor,
-                  borderRadius: BorderRadius.circular(8),
+                  borderRadius: BorderRadius.circular(widget.borderRadius),
                   border: Border.all(
                     color: borderColor,
                     width: _armed ? 1.4 : 1.0,

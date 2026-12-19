@@ -11,7 +11,7 @@ struct SensorUniforms {
     dist_info: vec4<f32>,
     // x: sub_x0, y: sub_y0, z: sub_w, w: sub_h (source UV sub-rect, [0,0,1,1] for full frame)
     roi_xform: vec4<f32>,
-    // x: full_sw (0 => use sw), y: full_sh (0 => use sh), z: dist_inscribe_zoom (<=0 => 1.0), w: reserved
+    // x: full_sw (0 => use sw), y: full_sh (0 => use sh), z: dist_inscribe_zoom (<=0 => 1.0), w: target_mean_y (>0 => GPU Lock-Original auto-exposure)
     full_dims: vec4<f32>,
 };
 
@@ -119,7 +119,7 @@ fn eval_distortion_uv(uv: vec2<f32>, sw: u32, sh: u32) -> vec2<f32> {
 // - >1.0 RAW HDR highlights roll off smoothly to 1.0 controlled by dynamic_range_stops
 fn neutral_drt_channel(x_in: f32, dr_stops: f32) -> f32 {
     let x = max(x_in, 0.0);
-    if (x <= 1e-7) {
+    if (x <= 1e-9) {
         return 0.0;
     }
     let dr = clamp(dr_stops, 3.0, 32.0);
@@ -130,15 +130,25 @@ fn neutral_drt_channel(x_in: f32, dr_stops: f32) -> f32 {
     if (dr <= 11.0) {
         gamma = 1.04 + (11.0 - dr) * 0.095; // 1.04 at 11 EV -> 1.80 at 3 EV
     } else {
-        gamma = clamp(1.04 - (dr - 11.0) * 0.029, 0.42, 1.04); // 1.04 at 11 EV -> 0.43 at 32 EV
+        // Gentle midtone anchor (1.04 -> 0.90 across 11..32 EV) keeps midtones crisp & unwashed.
+        gamma = clamp(1.04 - (dr - 11.0) * 0.0065, 0.90, 1.04);
     }
     if (x <= mid) {
-        return mid * pow(x / mid, gamma);
+        // Symmetric C1 log-latitude toe dual to the highlight shoulder:
+        // - dr <= 11 EV: k_lo = 0 -> exact classic pow(x / mid, gamma)
+        // - dr > 11 EV: smoothly opens deep-shadow latitude while keeping x=0 -> 0 (pure black)
+        //   and exact C1 slope `gamma` at x = mid (unified feel across 3..32 EV, zero grey wash).
+        let w = max(-log(x / mid), 0.0);
+        let k_lo = max(dr - 11.0, 0.0) * 0.032;
+        let w_eff = select(w, log(1.0 + k_lo * w) / k_lo, k_lo > 1e-4);
+        return mid * exp(-gamma * w_eff);
     }
-    let p = clamp(3.4 - (dr - 11.0) * 0.34, 1.15, 8.0);
+    // C1-continuous physical sensor highlight shoulder: slope at x = mid equals `gamma`,
+    // expanding highlight latitude smoothly up to 32 EV without washing out midtones.
+    let p = clamp(3.4 - (dr - 11.0) * 0.11, 1.35, 8.0);
     let u_raw = (gamma * (x - mid)) / head;
-    let k = max(dr - 11.0, 0.0) * 0.18;
-    let u_val = select(u_raw, log(1.0 + k * u_raw) / k, k > 1e-4);
+    let k_hi = max(dr - 11.0, 0.0) * 0.24;
+    let u_val = select(u_raw, log(1.0 + k_hi * u_raw) / k_hi, k_hi > 1e-4);
     let shoulder = u_val / pow(1.0 + pow(u_val, p), 1.0 / p);
     return mid + head * shoulder;
 }
@@ -300,14 +310,15 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
 
     var total_gain = max(u.exposure_dr.x, 1e-6);
-    if (u.full_dims.w > 0.5) {
-        var sum_y = 0.0;
+    if (u.full_dims.w > 0.0) {
+        var sum_p = 0.0;
         let total_px = max(out_hdr_rec2020[0].y, 1.0);
         for (var k = 0u; k < 64u; k = k + 1u) {
-            sum_y = sum_y + out_hdr_rec2020[k].x;
+            sum_p = sum_p + out_hdr_rec2020[k].x;
         }
-        let mean_y = sum_y / total_px;
-        let auto_g = select(1.0, clamp(0.184 / mean_y, 1e-3, 1e3), mean_y > 1e-5);
+        let mean_p = sum_p / total_px;
+        let mean_y = select(pow(mean_p, 1.0 / 0.6), 0.0, mean_p <= 0.0);
+        let auto_g = select(1.0, clamp(u.full_dims.w / mean_y, 1e-6, 1e6), mean_y > 1e-9);
         total_gain = max(total_gain * auto_g, 1e-6);
     }
     let hdr_rec2020 = rec2020 * total_gain;
@@ -403,8 +414,44 @@ fn gain_map_reduce(@builtin(global_invocation_id) gid: vec3<u32>) {
     out_rgba16[gid.y * sub_gw + gid.x] = vec2<u32>(bitcast<u32>(sum_h * inv), bitcast<u32>(sum_s * inv));
 }
 
+var<workgroup> wg_hist_atomic: array<atomic<u32>, 256>;
+var<workgroup> wg_hist_sum: array<u32, 256>;
+var<workgroup> wg_cap_y: f32;
 var<workgroup> wg_luma_acc: array<f32, 256>;
 
+// Pass A of scale-invariant P98-Winsorized power-mean (p=0.6) metering:
+// Builds a 256-bin log2(Y) histogram over [-24, +24] EV per workgroup (zero global atomics)
+// and writes the 64 x 256 partial counts into `out_rgba8` (bound to `luma_hist_buf`).
+@compute @workgroup_size(256, 1, 1)
+fn luma_hist_reduce(
+    @builtin(global_invocation_id) gid: vec3<u32>,
+    @builtin(local_invocation_id) lid: vec3<u32>,
+    @builtin(workgroup_id) wid: vec3<u32>,
+    @builtin(num_workgroups) nwg: vec3<u32>,
+) {
+    atomicStore(&wg_hist_atomic[lid.x], 0u);
+    workgroupBarrier();
+
+    let total_px = u32(max(u.dims.x * u.dims.y, 0.0));
+    let stride = max(nwg.x * 256u, 256u);
+    var i = gid.x;
+    loop {
+        if (i >= total_px) { break; }
+        let p = emitted_rec2020[i].rgb;
+        let y = max(0.26270021 * p.r + 0.67799807 * p.g + 0.05930172 * p.b, 0.0);
+        let ev = select(clamp(log2(y), -24.0, 23.9999), -24.0, y <= 5.9604645e-8);
+        let bin = min(u32(floor((ev + 24.0) * (256.0 / 48.0))), 255u);
+        atomicAdd(&wg_hist_atomic[bin], 1u);
+        i = i + stride;
+    }
+    workgroupBarrier();
+
+    out_rgba8[wid.x * 256u + lid.x] = atomicLoad(&wg_hist_atomic[lid.x]);
+}
+
+// Pass B of scale-invariant P98-Winsorized power-mean (p=0.6) metering:
+// Merges the 64 partial histograms from `out_rgba8`, computes linearly interpolated P98 cap `cap_y`,
+// and reduces `pow(min(y, cap_y), 0.6)` into `out_hdr_rec2020[wid.x]`.
 @compute @workgroup_size(256, 1, 1)
 fn luma_reduce(
     @builtin(global_invocation_id) gid: vec3<u32>,
@@ -413,16 +460,47 @@ fn luma_reduce(
     @builtin(num_workgroups) nwg: vec3<u32>,
 ) {
     let total_px = u32(max(u.dims.x * u.dims.y, 0.0));
+    var bin_cnt = 0u;
+    for (var w = 0u; w < 64u; w = w + 1u) {
+        bin_cnt = bin_cnt + out_rgba8[w * 256u + lid.x];
+    }
+    wg_hist_sum[lid.x] = bin_cnt;
+    workgroupBarrier();
+
+    if (lid.x == 0u) {
+        var cap_y = 1.0;
+        if (total_px > 0u) {
+            let p98_target = max(f32(total_px) * 0.98, 1.0);
+            var cum = 0.0;
+            for (var b = 0u; b < 256u; b = b + 1u) {
+                let c = f32(wg_hist_sum[b]);
+                let next_cum = cum + c;
+                if (next_cum >= p98_target || b == 255u) {
+                    let frac = clamp((p98_target - cum) / max(c, 1.0), 0.0, 1.0);
+                    let ev_p98 = -24.0 + (f32(b) + frac) * (48.0 / 256.0);
+                    cap_y = exp2(ev_p98);
+                    break;
+                }
+                cum = next_cum;
+            }
+        }
+        wg_cap_y = max(cap_y, 1e-9);
+    }
+    workgroupBarrier();
+
+    let cap_y = wg_cap_y;
     let stride = max(nwg.x * 256u, 256u);
-    var sum_y = 0.0;
+    var sum_p = 0.0;
     var i = gid.x;
     loop {
         if (i >= total_px) { break; }
         let p = emitted_rec2020[i].rgb;
-        sum_y = sum_y + (0.26270021 * p.r + 0.67799807 * p.g + 0.05930172 * p.b);
+        let y = max(0.26270021 * p.r + 0.67799807 * p.g + 0.05930172 * p.b, 0.0);
+        let y_c = min(y, cap_y);
+        sum_p = sum_p + select(pow(y_c, 0.6), 0.0, y_c <= 0.0);
         i = i + stride;
     }
-    wg_luma_acc[lid.x] = sum_y;
+    wg_luma_acc[lid.x] = sum_p;
     workgroupBarrier();
 
     var s = 128u;

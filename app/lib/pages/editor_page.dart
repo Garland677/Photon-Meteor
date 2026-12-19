@@ -42,7 +42,7 @@ class _ActiveCurveSession {
     this.defaultOutputSoftness = 0.04,
     this.onApplyOutputSoftness,
     this.dynamicRangeStops,
-    this.defaultDynamicRangeStops = 11.0,
+    this.defaultDynamicRangeStops = 12.0,
     this.onApplyDynamicRangeStops,
     required this.applyCurve,
     this.isDualABMode = false,
@@ -649,7 +649,7 @@ class _EditorPageState extends State<EditorPage>
         isStaticZoom ? eff.androidZoomDecodeEdge : eff.androidFullDecodeEdge;
     final spec = baseSpec.copyWith(
       viewportShortPx: cappedShort,
-      qualityLevel: baseQuality.gpuQualityLevel,
+      qualityLevel: useFastInteractive ? 0 : baseQuality.gpuQualityLevel,
       maxWorkPx: eff.roiMaxWorkPx,
       fullDecodeEdge: Platform.isAndroid ? androidDecodeEdge : 0,
     );
@@ -1438,6 +1438,46 @@ class _EditorPageState extends State<EditorPage>
     );
   }
 
+  Future<void> _openDoubleExposureCamera() async {
+    final preview = _previewImage;
+    if (preview == null || !mounted) return;
+    if (_hasUnsavedChanges) {
+      final l10n = AppLocalizations.of(context)!;
+      final choice = await showDialog<String>(
+        context: context,
+        builder: (ctx) => AlertDialog(
+          title: Text(l10n.finishEditingTitle),
+          content: Text(l10n.finishEditingPrompt),
+          actions: [
+            TextButton(
+              key: const ValueKey<String>('finish_dialog_cancel'),
+              onPressed: () => Navigator.of(ctx).pop('cancel'),
+              child: Text(l10n.finishCancel),
+            ),
+            TextButton(
+              key: const ValueKey<String>('finish_dialog_no'),
+              onPressed: () => Navigator.of(ctx).pop('no'),
+              child: Text(l10n.finishDiscardNo),
+            ),
+            FilledButton(
+              key: const ValueKey<String>('finish_dialog_yes'),
+              onPressed: () => Navigator.of(ctx).pop('yes'),
+              child: Text(l10n.finishSaveYes),
+            ),
+          ],
+        ),
+      );
+      if (!mounted || (choice != 'yes' && choice != 'no')) return;
+      if (choice == 'yes') {
+        _persistCurrentDocument();
+      }
+    }
+    final currentPreview = _previewImage;
+    if (currentPreview == null || !mounted) return;
+    final ui.Image overlayClone = currentPreview.clone();
+    Navigator.of(context).pop<ui.Image>(overlayClone);
+  }
+
   void _togglePresetPanel() {
     if (_showPresetPanel) {
       _closePresetPanel(restoreOriginal: true);
@@ -2195,6 +2235,20 @@ class _EditorPageState extends State<EditorPage>
             ),
           ),
           const SizedBox(width: 4),
+          if (!Platform.isWindows)
+            Visibility(
+              visible: !_showPresetPanel,
+              maintainSize: true,
+              maintainAnimation: true,
+              maintainState: true,
+              child: IconButton(
+                key: const ValueKey<String>('editor_double_exposure_camera_btn'),
+                tooltip: l10n.doubleExposureAssistCamera,
+                visualDensity: VisualDensity.compact,
+                icon: const Icon(Icons.photo_camera_outlined, size: 19),
+                onPressed: _previewImage != null ? _openDoubleExposureCamera : null,
+              ),
+            ),
           IconButton(
             key: const ValueKey<String>('editor_preset_toggle_btn'),
             tooltip: l10n.filmPresets,
@@ -2319,6 +2373,20 @@ class _EditorPageState extends State<EditorPage>
             ),
           ),
           const SizedBox(height: 4),
+          if (!Platform.isWindows)
+            Visibility(
+              visible: !_showPresetPanel,
+              maintainSize: true,
+              maintainAnimation: true,
+              maintainState: true,
+              child: IconButton(
+                key: const ValueKey<String>('editor_double_exposure_camera_btn'),
+                tooltip: l10n.doubleExposureAssistCamera,
+                visualDensity: VisualDensity.compact,
+                icon: const Icon(Icons.photo_camera_outlined, size: 19),
+                onPressed: _previewImage != null ? _openDoubleExposureCamera : null,
+              ),
+            ),
           IconButton(
             key: const ValueKey<String>('editor_preset_toggle_btn'),
             tooltip: l10n.filmPresets,
@@ -2653,7 +2721,7 @@ class _EditorPageState extends State<EditorPage>
           initialCurve: doc.input.lumaCurve,
           defaultCurve: Curve1D.linearExposureIdentity(),
           dynamicRangeStops: doc.print.dynamicRangeStops,
-          defaultDynamicRangeStops: 11.0,
+          defaultDynamicRangeStops: 12.0,
           onApplyDynamicRangeStops: (d, stops) =>
               d.copyWith(print: d.print.copyWith(dynamicRangeStops: stops)),
           applyCurve: (d, c) => d.copyWith(input: d.input.copyWith(lumaCurve: c)),
@@ -2671,7 +2739,7 @@ class _EditorPageState extends State<EditorPage>
       _history.commitSnapshot(
         doc.copyWith(
           input: doc.input.copyWith(lumaCurve: Curve1D.linearExposureIdentity()),
-          print: doc.print.copyWith(dynamicRangeStops: 11.0),
+          print: doc.print.copyWith(dynamicRangeStops: 12.0),
           imagingInitialized: false,
           spectralInit: defCfg,
           layers: synthesizeLayersFromConfig(defCfg, collapsed: true),
@@ -4084,14 +4152,35 @@ class _EditorPageState extends State<EditorPage>
             ),
           ),
         ),
-        TactileRulerSlider(
+        TactileDualRulerSlider(
           label: l10n.scattering,
           value: fl.scattering,
-          min: 0,
-          max: 1,
+          topValue: fl.scatteringThreshold,
+          min: 0.0,
+          max: 1.0,
           defaultValue: 0.0,
-          onChanged: (v) => updateLayer(layer.copyWith(filter: fl.copyWith(scattering: v)), commit: false),
-          onChangeEnd: (v) => updateLayer(layer.copyWith(filter: fl.copyWith(scattering: v)), commit: true),
+          topMin: 0.0,
+          topMax: 1.0,
+          defaultTopValue: 0.50,
+          precision: 2,
+          onChanged: (r) => updateLayer(
+            layer.copyWith(
+              filter: fl.copyWith(
+                scattering: r.value,
+                scatteringThreshold: r.topValue,
+              ),
+            ),
+            commit: false,
+          ),
+          onChangeEnd: (r) => updateLayer(
+            layer.copyWith(
+              filter: fl.copyWith(
+                scattering: r.value,
+                scatteringThreshold: r.topValue,
+              ),
+            ),
+            commit: true,
+          ),
         ),
         TactileRulerSlider(
           label: l10n.reflection,
@@ -4160,7 +4249,7 @@ class _EditorPageState extends State<EditorPage>
             ButtonSegment(
               value: AutoExposureMode.sceneAverage,
               label: Text(
-                l10n.modeSceneAverage,
+                l10n.modeLockOriginal,
                 style: const TextStyle(fontSize: 11.5),
                 overflow: TextOverflow.ellipsis,
                 maxLines: 1,

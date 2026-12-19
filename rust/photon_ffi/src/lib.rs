@@ -279,6 +279,9 @@ fn hash_imaging_key(doc: &EditDocument) -> u64 {
 }
 
 fn ensure_engine(state: &mut SessionState) -> Result<&SpectralGpuEngine, String> {
+    if state.engine.as_ref().is_some_and(|e| e.is_faulted()) {
+        state.engine = None;
+    }
     if state.engine.is_none() {
         let eng = SpectralGpuEngine::new().map_err(|e| e.to_string())?;
         state.engine = Some(eng);
@@ -322,9 +325,14 @@ pub extern "C" fn photon_set_background_throttle(enabled: bool) {
 }
 
 #[no_mangle]
+pub extern "C" fn photon_set_ui_yield_mode(enabled: bool) {
+    photon_core::set_ui_yield_mode(enabled);
+}
+
+#[no_mangle]
 pub extern "C" fn photon_engine_version() -> *mut c_char {
     into_raw_c_string(format!(
-        "{} v{}",
+        "{} {}",
         photon_core::ENGINE_NAME,
         photon_core::ENGINE_VERSION
     ))
@@ -788,7 +796,56 @@ unsafe fn render_viewport_quality_impl(
         }
     }
 
-    match res {
+    let final_res = match res {
+        Ok(out) => Ok(out),
+        Err(_) => {
+            // Round-98 Fix2: On transient mobile Vulkan OOM/DeviceLost, tear down the faulted
+            // GPU device, recreate a clean SpectralGpuEngine, and retry once at half working cap.
+            guard.engine = None;
+            if let Ok(recovered) = ensure_engine(&mut guard) {
+                let short_px = if viewport_short_px == 0 {
+                    base_img.width.min(base_img.height)
+                } else {
+                    viewport_short_px
+                };
+                let retry_spec = ViewportRoiSpec {
+                    roi_left,
+                    roi_top,
+                    roi_w,
+                    roi_h,
+                    viewport_short_px: short_px,
+                    is_zoomed: zoom_roi,
+                    quality_level: q_level.min(1),
+                    max_work_px: (work_cap / 2).max(120_000),
+                };
+                if bypass_imaging {
+                    recovered.render_bypass_viewport_roi(
+                        &base_img,
+                        img_id,
+                        full_img_opt.as_deref(),
+                        &doc,
+                        &retry_spec,
+                        global_in_gain,
+                        scene_avg_override,
+                    )
+                } else {
+                    recovered.render_viewport_roi(
+                        &base_img,
+                        img_id,
+                        full_img_opt.as_deref(),
+                        &doc,
+                        &retry_spec,
+                        global_in_gain,
+                        scene_avg_override,
+                    )
+                }
+            } else {
+                Err(photon_gpu::GpuError::ReadbackFailed)
+            }
+        }
+    };
+
+    match final_res {
         Ok(out) => {
             if !out_w.is_null() {
                 unsafe { *out_w = out.width };
@@ -1665,30 +1722,57 @@ fn photon_render_camera_subpreview_rgba_inner(
     let Some(doc_str) = (unsafe { from_c_str(doc_json_utf8) }) else {
         return std::ptr::null_mut();
     };
-    let Ok(doc) = serde_json::from_str::<EditDocument>(&doc_str) else {
-        return std::ptr::null_mut();
+    static SUBPREVIEW_DOC_CACHE: OnceLock<Mutex<Option<(String, EditDocument)>>> = OnceLock::new();
+    let doc = {
+        let cache = SUBPREVIEW_DOC_CACHE.get_or_init(|| Mutex::new(None));
+        if let Ok(mut guard) = cache.lock() {
+            if let Some((cached_json, cached_doc)) = guard.as_ref() {
+                if cached_json == &doc_str {
+                    cached_doc.clone()
+                } else {
+                    let Ok(parsed) = serde_json::from_str::<EditDocument>(&doc_str) else {
+                        return std::ptr::null_mut();
+                    };
+                    *guard = Some((doc_str, parsed.clone()));
+                    parsed
+                }
+            } else {
+                let Ok(parsed) = serde_json::from_str::<EditDocument>(&doc_str) else {
+                    return std::ptr::null_mut();
+                };
+                *guard = Some((doc_str, parsed.clone()));
+                parsed
+            }
+        } else {
+            let Ok(parsed) = serde_json::from_str::<EditDocument>(&doc_str) else {
+                return std::ptr::null_mut();
+            };
+            parsed
+        }
     };
     let px_count = (src_w as usize) * (src_h as usize);
     let rgba_slice = unsafe { std::slice::from_raw_parts(rgba_ptr, px_count * 4) };
 
-    #[inline]
-    fn srgb_u8_to_lin(v: u8) -> f32 {
-        let s = (v as f32) / 255.0;
-        if s <= 0.04045 {
-            s / 12.92
-        } else {
-            ((s + 0.055) / 1.055).powf(2.4)
+    static SRGB_U8_LIN_LUT: OnceLock<[f32; 256]> = OnceLock::new();
+    let srgb_lut = SRGB_U8_LIN_LUT.get_or_init(|| {
+        let mut lut = [0.0_f32; 256];
+        for i in 0..256 {
+            let s = (i as f32) / 255.0;
+            lut[i] = if s <= 0.04045 {
+                s / 12.92
+            } else {
+                ((s + 0.055) / 1.055).powf(2.4)
+            };
         }
-    }
+        lut
+    });
 
-    // Exact sRGB EOTF: Android pre-normalizes live preview via real-time TONEMAP_CURVE
-    // inversion (or calibrated inverse-ISP fallback LUT when TONEMAP_CURVE is absent),
-    // preventing double-flattening on devices with accurate TONEMAP_CURVE telemetry.
+    // Exact sRGB EOTF via precomputed 256-entry LUT (zero per-pixel powf overhead).
     let mut linear_rec2020 = Vec::with_capacity(px_count);
     for px in rgba_slice.chunks_exact(4) {
-        let r = srgb_u8_to_lin(px[0]);
-        let g = srgb_u8_to_lin(px[1]);
-        let b = srgb_u8_to_lin(px[2]);
+        let r = srgb_lut[px[0] as usize];
+        let g = srgb_lut[px[1] as usize];
+        let b = srgb_lut[px[2] as usize];
         // Linear sRGB -> Linear Rec.2020 (D65)
         let r2020 = (0.6274039 * r + 0.3292830 * g + 0.0433131 * b).max(0.0);
         let g2020 = (0.0690973 * r + 0.9195404 * g + 0.0113623 * b).max(0.0);
@@ -1714,18 +1798,32 @@ fn photon_render_camera_subpreview_rgba_inner(
         } else {
             0.0
         };
-        let inv_span = 1.0 / (1.0 - black_floor).max(0.5);
-        for p in &mut linear_rec2020 {
-            let y = 0.26270021 * p[0] + 0.67799807 * p[1] + 0.05930172 * p[2];
-            if y > 1e-6 {
-                let y_sub = ((y - black_floor).max(0.0) * inv_span).max(1e-6);
+        // Precomputed 1025-entry piecewise-linear contrast LUT over y_sub in [0.0, 1.0]
+        // (replaces per-pixel powf(1.22/1.38) on the sub-preview hot path).
+        static SUB_CONTRAST_LUT: OnceLock<[f32; 1025]> = OnceLock::new();
+        let contrast_lut = SUB_CONTRAST_LUT.get_or_init(|| {
+            let mut lut = [0.0_f32; 1025];
+            for i in 0..=1024 {
+                let y_sub = ((i as f32) / 1024.0).max(1e-6);
                 let s = y_sub / 0.184;
                 let s_out = if s <= 1.0 {
                     s.powf(1.22)
                 } else {
                     s.powf(1.38)
                 };
-                let y_out = s_out * 0.184;
+                lut[i] = s_out * 0.184;
+            }
+            lut
+        });
+        let inv_span = 1.0 / (1.0 - black_floor).max(0.5);
+        for p in &mut linear_rec2020 {
+            let y = 0.26270021 * p[0] + 0.67799807 * p[1] + 0.05930172 * p[2];
+            if y > 1e-6 {
+                let y_sub = ((y - black_floor).max(0.0) * inv_span).clamp(0.0, 1.0);
+                let pos = y_sub * 1024.0;
+                let idx = (pos as usize).min(1023);
+                let frac = pos - (idx as f32);
+                let y_out = contrast_lut[idx] + (contrast_lut[idx + 1] - contrast_lut[idx]) * frac;
                 let scale = (y_out / y).clamp(0.0, 4.0);
                 p[0] *= scale;
                 p[1] *= scale;
@@ -1771,7 +1869,7 @@ fn photon_render_camera_subpreview_rgba_inner(
     // Preempt any waiting background export tiles so live camera sub-preview always stays
     // responsive while never overlapping two Vulkan compute submissions.
     let _sub_gpu_slot = photon_core::acquire_subpreview_gpu_slot();
-    match engine.render_preview_cached(
+    match engine.render_preview_cached_fast_stream(
         &decoded,
         sub_img_id,
         &doc,
@@ -1858,6 +1956,652 @@ fn photon_merge_hdr_dng_burst_inner(
         r#"{"ok":false,"input_frames":0,"merged_frames":0,"dropped_frames":0,"headroom_stops":0.0,"error":"serialization error"}"#.to_string()
     });
     into_raw_c_string(json)
+}
+
+/// Round 149: Aligns and merges a multi-frame JPEG HDR burst (e.g. 4x 0EV + 1x +EV + 1..3x -EV)
+/// into a standard single-channel 32-bit float RGGB Bayer `.pmdng` (`PMHDRv3`) at `out_dng_path_utf8`.
+/// `frame_paths_json_utf8` is a JSON array or `{"paths":[...],"exposure_products":[...]}` payload.
+/// Returns a JSON string matching `HdrMergeReport` (caller must free with `photon_free_string`).
+#[no_mangle]
+pub extern "C" fn photon_merge_hdr_jpeg_burst_to_pmdng(
+    frame_paths_json_utf8: *const c_char,
+    out_dng_path_utf8: *const c_char,
+    max_extend_stops: f32,
+) -> *mut c_char {
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        photon_merge_hdr_jpeg_burst_to_pmdng_inner(
+            frame_paths_json_utf8,
+            out_dng_path_utf8,
+            max_extend_stops,
+        )
+    }));
+    match result {
+        Ok(ptr) => ptr,
+        Err(payload) => into_raw_c_string(format!(
+            r#"{{"ok":false,"input_frames":0,"merged_frames":0,"dropped_frames":0,"headroom_stops":0.0,"error":{}}}"#,
+            serde_json::json!(format!(
+                "jpeg hdr merge panic: {}",
+                panic_payload_message(payload)
+            ))
+        )),
+    }
+}
+
+fn photon_merge_hdr_jpeg_burst_to_pmdng_inner(
+    frame_paths_json_utf8: *const c_char,
+    out_dng_path_utf8: *const c_char,
+    max_extend_stops: f32,
+) -> *mut c_char {
+    let (Some(paths_json), Some(out_path_s)) = (
+        unsafe { from_c_str(frame_paths_json_utf8) },
+        unsafe { from_c_str(out_dng_path_utf8) },
+    ) else {
+        return into_raw_c_string(
+            r#"{"ok":false,"input_frames":0,"merged_frames":0,"dropped_frames":0,"headroom_stops":0.0,"error":"invalid utf8 argument"}"#.to_string(),
+        );
+    };
+
+    #[derive(serde::Deserialize)]
+    struct HdrBurstPayload {
+        paths: Vec<String>,
+        #[serde(default)]
+        exposure_products: Option<Vec<f32>>,
+    }
+    let (path_strings, exp_products) = if let Ok(v) = serde_json::from_str::<Vec<String>>(&paths_json) {
+        (v, None)
+    } else if let Ok(p) = serde_json::from_str::<HdrBurstPayload>(&paths_json) {
+        (p.paths, p.exposure_products)
+    } else {
+        return into_raw_c_string(
+            r#"{"ok":false,"input_frames":0,"merged_frames":0,"dropped_frames":0,"headroom_stops":0.0,"error":"invalid frame_paths json"}"#.to_string(),
+        );
+    };
+
+    let paths: Vec<&Path> = path_strings.iter().map(|s| Path::new(s.as_str())).collect();
+    let report = photon_core::run_throttled_if_enabled(|| {
+        photon_core::jpeg_hdr_merge::merge_jpeg_burst_to_pmdng(
+            &paths,
+            exp_products.as_deref(),
+            Path::new(&out_path_s),
+            max_extend_stops,
+        )
+    });
+    let json = serde_json::to_string(&report).unwrap_or_else(|_| {
+        r#"{"ok":false,"input_frames":0,"merged_frames":0,"dropped_frames":0,"headroom_stops":0.0,"error":"serialization error"}"#.to_string()
+    });
+    into_raw_c_string(json)
+}
+
+
+static DOUBLE_EXPOSURE_SESSION: std::sync::OnceLock<
+    std::sync::Mutex<Option<photon_core::double_exposure::DoubleExposureSession>>,
+> = std::sync::OnceLock::new();
+
+fn double_exposure_store(
+) -> &'static std::sync::Mutex<Option<photon_core::double_exposure::DoubleExposureSession>> {
+    DOUBLE_EXPOSURE_SESSION.get_or_init(|| std::sync::Mutex::new(None))
+}
+
+/// Opens an interactive Double Exposure preview session from two image files.
+/// Returns JSON: {"ok": true, "primary_width": w, "primary_height": h, "secondary_width": sw, "secondary_height": sh}
+/// Caller must free the returned string with `photon_free_string`.
+#[no_mangle]
+pub unsafe extern "C" fn photon_double_exposure_open_json(
+    primary_path_utf8: *const c_char,
+    secondary_path_utf8: *const c_char,
+    preview_long_edge: u32,
+    primary_quarter_turns: i32,
+    secondary_quarter_turns: i32,
+) -> *mut c_char {
+    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let (Some(p_path), Some(s_path)) = (
+            unsafe { from_c_str(primary_path_utf8) },
+            unsafe { from_c_str(secondary_path_utf8) },
+        ) else {
+            return r#"{"ok":false,"error":"invalid utf8 path"}"#.to_string();
+        };
+        match photon_core::double_exposure::DoubleExposureSession::from_paths(
+            Path::new(&p_path),
+            Path::new(&s_path),
+            preview_long_edge,
+            primary_quarter_turns,
+            secondary_quarter_turns,
+        ) {
+            Ok(session) => {
+                let pw = session.primary_w;
+                let ph = session.primary_h;
+                let sw = session.secondary_w;
+                let sh = session.secondary_h;
+                if let Ok(mut guard) = double_exposure_store().lock() {
+                    *guard = Some(session);
+                }
+                serde_json::json!({
+                    "ok": true,
+                    "primary_width": pw,
+                    "primary_height": ph,
+                    "secondary_width": sw,
+                    "secondary_height": sh,
+                })
+                .to_string()
+            }
+            Err(e) => serde_json::json!({ "ok": false, "error": e.to_string() }).to_string(),
+        }
+    }));
+    match res {
+        Ok(s) => into_raw_c_string(s),
+        Err(payload) => into_raw_c_string(
+            serde_json::json!({
+                "ok": false,
+                "error": format!("double exposure open panic: {}", panic_payload_message(payload))
+            })
+            .to_string(),
+        ),
+    }
+}
+
+/// Releases the active Double Exposure preview session from memory.
+#[no_mangle]
+pub extern "C" fn photon_double_exposure_close() {
+    if let Ok(mut guard) = double_exposure_store().lock() {
+        *guard = None;
+    }
+}
+
+/// Renders preview RGBA8 for the active Double Exposure session (NO lightplate, Projection latitude applied).
+/// Caller must free the returned buffer with `photon_free_bytes`.
+#[no_mangle]
+pub unsafe extern "C" fn photon_double_exposure_render_preview_rgba(
+    params_json_utf8: *const c_char,
+    out_w: *mut u32,
+    out_h: *mut u32,
+    out_len: *mut usize,
+) -> *mut u8 {
+    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let params: photon_core::double_exposure::DoubleExposureParams =
+            match unsafe { from_c_str(params_json_utf8) } {
+                Some(s) if !s.trim().is_empty() => serde_json::from_str(&s).unwrap_or_default(),
+                _ => Default::default(),
+            };
+        let guard = match double_exposure_store().lock() {
+            Ok(g) => g,
+            Err(_) => return std::ptr::null_mut(),
+        };
+        let Some(session) = guard.as_ref() else {
+            return std::ptr::null_mut();
+        };
+        let (w, h, rgba) = session.render_preview_rgba(&params);
+        if rgba.is_empty() {
+            return std::ptr::null_mut();
+        }
+        let mut boxed = rgba.into_boxed_slice();
+        let len = boxed.len();
+        let ptr = boxed.as_mut_ptr();
+        std::mem::forget(boxed);
+        if !out_w.is_null() {
+            unsafe { *out_w = w };
+        }
+        if !out_h.is_null() {
+            unsafe { *out_h = h };
+        }
+        if !out_len.is_null() {
+            unsafe { *out_len = len };
+        }
+        ptr
+    }));
+    res.unwrap_or(std::ptr::null_mut())
+}
+
+/// Runs full-resolution Double Exposure merge and writes a 32-bit IEEE float `.pmdng` file.
+/// Caller must free the returned string with `photon_free_string`.
+#[no_mangle]
+pub unsafe extern "C" fn photon_double_exposure_merge_to_pmdng_json(
+    primary_path_utf8: *const c_char,
+    secondary_path_utf8: *const c_char,
+    output_path_utf8: *const c_char,
+    params_json_utf8: *const c_char,
+) -> *mut c_char {
+    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let (Some(p_path), Some(s_path), Some(o_path)) = (
+            unsafe { from_c_str(primary_path_utf8) },
+            unsafe { from_c_str(secondary_path_utf8) },
+            unsafe { from_c_str(output_path_utf8) },
+        ) else {
+            return r#"{"ok":false,"error":"invalid utf8 path"}"#.to_string();
+        };
+        let params: photon_core::double_exposure::DoubleExposureParams =
+            match unsafe { from_c_str(params_json_utf8) } {
+                Some(s) if !s.trim().is_empty() => serde_json::from_str(&s).unwrap_or_default(),
+                _ => Default::default(),
+            };
+        match photon_core::double_exposure::merge_double_exposure_to_pmdng(
+            Path::new(&p_path),
+            Path::new(&s_path),
+            Path::new(&o_path),
+            &params,
+        ) {
+            Ok(report) => serde_json::to_string(&report)
+                .unwrap_or_else(|e| serde_json::json!({ "ok": false, "error": e.to_string() }).to_string()),
+            Err(e) => serde_json::json!({ "ok": false, "error": e.to_string() }).to_string(),
+        }
+    }));
+    match res {
+        Ok(s) => into_raw_c_string(s),
+        Err(payload) => into_raw_c_string(
+            serde_json::json!({
+                "ok": false,
+                "error": format!("double exposure merge panic: {}", panic_payload_message(payload))
+            })
+            .to_string(),
+        ),
+    }
+}
+
+
+static RAW_ENGINEER_SESSION: std::sync::OnceLock<
+    std::sync::Mutex<Option<photon_core::raw_engineer::RawEngineerSession>>,
+> = std::sync::OnceLock::new();
+
+fn raw_engineer_store(
+) -> &'static std::sync::Mutex<Option<photon_core::raw_engineer::RawEngineerSession>> {
+    RAW_ENGINEER_SESSION.get_or_init(|| std::sync::Mutex::new(None))
+}
+
+/// Opens an interactive Raw Engineer preview session from a project JSON spec.
+/// Returns JSON: {"ok": true, "canvas_width": w, "canvas_height": h, "plate_count": n}
+/// Caller must free the returned string with `photon_free_string`.
+#[no_mangle]
+pub unsafe extern "C" fn photon_re_open_json(
+    project_json_utf8: *const c_char,
+    preview_long_edge: u32,
+) -> *mut c_char {
+    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let Some(proj_str) = (unsafe { from_c_str(project_json_utf8) }) else {
+            return r#"{"ok":false,"error":"invalid utf8 project json"}"#.to_string();
+        };
+        let project: photon_core::raw_engineer::ReProjectSpec = match serde_json::from_str(&proj_str) {
+            Ok(p) => p,
+            Err(e) => return serde_json::json!({ "ok": false, "error": format!("parse project json: {e}") }).to_string(),
+        };
+        match photon_core::raw_engineer::RawEngineerSession::open_from_project(&project, preview_long_edge) {
+            Ok(session) => {
+                let cw = session.canvas_w;
+                let ch = session.canvas_h;
+                let count = session.plate_count();
+                if let Ok(mut guard) = raw_engineer_store().lock() {
+                    *guard = Some(session);
+                }
+                serde_json::json!({
+                    "ok": true,
+                    "canvas_width": cw,
+                    "canvas_height": ch,
+                    "plate_count": count,
+                })
+                .to_string()
+            }
+            Err(e) => serde_json::json!({ "ok": false, "error": e.to_string() }).to_string(),
+        }
+    }));
+    match res {
+        Ok(s) => into_raw_c_string(s),
+        Err(payload) => into_raw_c_string(
+            serde_json::json!({
+                "ok": false,
+                "error": format!("raw engineer open panic: {}", panic_payload_message(payload))
+            })
+            .to_string(),
+        ),
+    }
+}
+
+/// Releases the active Raw Engineer preview session from memory.
+#[no_mangle]
+pub extern "C" fn photon_re_close() {
+    if let Ok(mut guard) = raw_engineer_store().lock() {
+        *guard = None;
+    }
+}
+
+/// Rebakes a single plate's 8-bit 12EV proxy inside the active Raw Engineer session after editing its energy curve.
+/// Returns 1 on success, 0 otherwise.
+#[no_mangle]
+pub unsafe extern "C" fn photon_re_update_plate_curve_json(
+    plate_id_utf8: *const c_char,
+    curve_json_utf8: *const c_char,
+) -> i32 {
+    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let (Some(plate_id), Some(curve_str)) = (
+            unsafe { from_c_str(plate_id_utf8) },
+            unsafe { from_c_str(curve_json_utf8) },
+        ) else {
+            return 0;
+        };
+        let curve: photon_core::schema::Curve1D = match serde_json::from_str(&curve_str) {
+            Ok(c) => c,
+            Err(_) => return 0,
+        };
+        let Ok(mut guard) = raw_engineer_store().lock() else {
+            return 0;
+        };
+        let Some(session) = guard.as_mut() else {
+            return 0;
+        };
+        if session.update_plate_curve(&plate_id, &curve) { 1 } else { 0 }
+    }));
+    res.unwrap_or(0)
+}
+
+/// Renders a filtered 8-bit 12EV preview for the active Raw Engineer session:
+/// - `solo_plate_id_utf8`: optional plate ID to render solo (pass null or empty to disable).
+/// - `stop_plate_id_utf8`: optional plate ID to preview up to (pass null or empty to disable).
+/// Caller must free the returned buffer with `photon_free_bytes`.
+#[no_mangle]
+pub unsafe extern "C" fn photon_re_render_filtered_preview_rgba(
+    project_json_utf8: *const c_char,
+    solo_plate_id_utf8: *const c_char,
+    stop_plate_id_utf8: *const c_char,
+    out_w: *mut u32,
+    out_h: *mut u32,
+    out_len: *mut usize,
+) -> *mut u8 {
+    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let Some(proj_str) = (unsafe { from_c_str(project_json_utf8) }) else {
+            return std::ptr::null_mut();
+        };
+        let project: photon_core::raw_engineer::ReProjectSpec = match serde_json::from_str(&proj_str) {
+            Ok(p) => p,
+            Err(_) => return std::ptr::null_mut(),
+        };
+        let solo_opt = unsafe { from_c_str(solo_plate_id_utf8) }.filter(|s| !s.is_empty());
+        let stop_opt = unsafe { from_c_str(stop_plate_id_utf8) }.filter(|s| !s.is_empty());
+        let Ok(guard) = raw_engineer_store().lock() else {
+            return std::ptr::null_mut();
+        };
+        let Some(session) = guard.as_ref() else {
+            return std::ptr::null_mut();
+        };
+        let (w, h, rgba) = session.render_filtered_preview_rgba(
+            &project,
+            solo_opt.as_deref(),
+            stop_opt.as_deref(),
+        );
+        if rgba.is_empty() {
+            return std::ptr::null_mut();
+        }
+        let mut boxed = rgba.into_boxed_slice();
+        let len = boxed.len();
+        let ptr = boxed.as_mut_ptr();
+        std::mem::forget(boxed);
+        if !out_w.is_null() { unsafe { *out_w = w }; }
+        if !out_h.is_null() { unsafe { *out_h = h }; }
+        if !out_len.is_null() { unsafe { *out_len = len }; }
+        ptr
+    }));
+    res.unwrap_or(std::ptr::null_mut())
+}
+
+/// Renders a square center-cropped RGBA8888 thumbnail for a single plate in the active Raw Engineer session.
+/// Caller must free the returned buffer with `photon_free_bytes`.
+#[no_mangle]
+pub unsafe extern "C" fn photon_re_render_plate_thumbnail_rgba(
+    plate_id_utf8: *const c_char,
+    size: u32,
+    out_w: *mut u32,
+    out_h: *mut u32,
+    out_len: *mut usize,
+) -> *mut u8 {
+    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let Some(plate_id) = (unsafe { from_c_str(plate_id_utf8) }) else {
+            return std::ptr::null_mut();
+        };
+        let Ok(guard) = raw_engineer_store().lock() else {
+            return std::ptr::null_mut();
+        };
+        let Some(session) = guard.as_ref() else {
+            return std::ptr::null_mut();
+        };
+        let Some((w, h, rgba)) = session.render_plate_thumbnail_rgba(&plate_id, size) else {
+            return std::ptr::null_mut();
+        };
+        if rgba.is_empty() {
+            return std::ptr::null_mut();
+        }
+        let mut boxed = rgba.into_boxed_slice();
+        let len = boxed.len();
+        let ptr = boxed.as_mut_ptr();
+        std::mem::forget(boxed);
+        if !out_w.is_null() { unsafe { *out_w = w }; }
+        if !out_h.is_null() { unsafe { *out_h = h }; }
+        if !out_len.is_null() { unsafe { *out_len = len }; }
+        ptr
+    }));
+    res.unwrap_or(std::ptr::null_mut())
+}
+
+/// Renders the fast 8-bit 12EV main preview for the active Raw Engineer session.
+/// Caller must free the returned buffer with `photon_free_bytes`.
+#[no_mangle]
+pub unsafe extern "C" fn photon_re_render_main_preview_rgba(
+    project_json_utf8: *const c_char,
+    out_w: *mut u32,
+    out_h: *mut u32,
+    out_len: *mut usize,
+) -> *mut u8 {
+    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let Some(proj_str) = (unsafe { from_c_str(project_json_utf8) }) else {
+            return std::ptr::null_mut();
+        };
+        let project: photon_core::raw_engineer::ReProjectSpec = match serde_json::from_str(&proj_str) {
+            Ok(p) => p,
+            Err(_) => return std::ptr::null_mut(),
+        };
+        let Ok(guard) = raw_engineer_store().lock() else {
+            return std::ptr::null_mut();
+        };
+        let Some(session) = guard.as_ref() else {
+            return std::ptr::null_mut();
+        };
+        let (w, h, rgba) = session.render_main_preview_rgba(&project);
+        if rgba.is_empty() {
+            return std::ptr::null_mut();
+        }
+        let mut boxed = rgba.into_boxed_slice();
+        let len = boxed.len();
+        let ptr = boxed.as_mut_ptr();
+        std::mem::forget(boxed);
+        if !out_w.is_null() { unsafe { *out_w = w }; }
+        if !out_h.is_null() { unsafe { *out_h = h }; }
+        if !out_len.is_null() { unsafe { *out_len = len }; }
+        ptr
+    }));
+    res.unwrap_or(std::ptr::null_mut())
+}
+
+/// Renders real float32 RAW preview for a single plate's Energy Curve editor (12 EV latitude).
+/// Caller must free the returned buffer with `photon_free_bytes`.
+#[no_mangle]
+pub unsafe extern "C" fn photon_re_render_plate_curve_raw_rgba(
+    project_json_utf8: *const c_char,
+    plate_id_utf8: *const c_char,
+    curve_json_utf8: *const c_char,
+    out_w: *mut u32,
+    out_h: *mut u32,
+    out_len: *mut usize,
+) -> *mut u8 {
+    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let (Some(proj_str), Some(plate_id), Some(curve_str)) = (
+            unsafe { from_c_str(project_json_utf8) },
+            unsafe { from_c_str(plate_id_utf8) },
+            unsafe { from_c_str(curve_json_utf8) },
+        ) else {
+            return std::ptr::null_mut();
+        };
+        let project: photon_core::raw_engineer::ReProjectSpec = match serde_json::from_str(&proj_str) {
+            Ok(p) => p,
+            Err(_) => return std::ptr::null_mut(),
+        };
+        let curve: photon_core::schema::Curve1D = match serde_json::from_str(&curve_str) {
+            Ok(c) => c,
+            Err(_) => return std::ptr::null_mut(),
+        };
+        let Ok(guard) = raw_engineer_store().lock() else {
+            return std::ptr::null_mut();
+        };
+        let Some(session) = guard.as_ref() else {
+            return std::ptr::null_mut();
+        };
+        let Some((w, h, rgba)) = session.render_plate_curve_raw_preview(&project, &plate_id, &curve) else {
+            return std::ptr::null_mut();
+        };
+        if rgba.is_empty() {
+            return std::ptr::null_mut();
+        }
+        let mut boxed = rgba.into_boxed_slice();
+        let len = boxed.len();
+        let ptr = boxed.as_mut_ptr();
+        std::mem::forget(boxed);
+        if !out_w.is_null() { unsafe { *out_w = w }; }
+        if !out_h.is_null() { unsafe { *out_h = h }; }
+        if !out_len.is_null() { unsafe { *out_len = len }; }
+        ptr
+    }));
+    res.unwrap_or(std::ptr::null_mut())
+}
+
+/// Renders real float32 RAW preview for a Group's spectral absorption filter curve editor.
+/// Caller must free the returned buffer with `photon_free_bytes`.
+#[no_mangle]
+pub unsafe extern "C" fn photon_re_render_group_filter_raw_rgba(
+    project_json_utf8: *const c_char,
+    group_id_utf8: *const c_char,
+    curve_json_utf8: *const c_char,
+    out_w: *mut u32,
+    out_h: *mut u32,
+    out_len: *mut usize,
+) -> *mut u8 {
+    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let (Some(proj_str), Some(group_id), Some(curve_str)) = (
+            unsafe { from_c_str(project_json_utf8) },
+            unsafe { from_c_str(group_id_utf8) },
+            unsafe { from_c_str(curve_json_utf8) },
+        ) else {
+            return std::ptr::null_mut();
+        };
+        let project: photon_core::raw_engineer::ReProjectSpec = match serde_json::from_str(&proj_str) {
+            Ok(p) => p,
+            Err(_) => return std::ptr::null_mut(),
+        };
+        let curve: photon_core::schema::Curve1D = match serde_json::from_str(&curve_str) {
+            Ok(c) => c,
+            Err(_) => return std::ptr::null_mut(),
+        };
+        let Ok(guard) = raw_engineer_store().lock() else {
+            return std::ptr::null_mut();
+        };
+        let Some(session) = guard.as_ref() else {
+            return std::ptr::null_mut();
+        };
+        let Some((w, h, rgba)) = session.render_group_filter_raw_preview(&project, &group_id, &curve) else {
+            return std::ptr::null_mut();
+        };
+        if rgba.is_empty() {
+            return std::ptr::null_mut();
+        }
+        let mut boxed = rgba.into_boxed_slice();
+        let len = boxed.len();
+        let ptr = boxed.as_mut_ptr();
+        std::mem::forget(boxed);
+        if !out_w.is_null() { unsafe { *out_w = w }; }
+        if !out_h.is_null() { unsafe { *out_h = h }; }
+        if !out_len.is_null() { unsafe { *out_len = len }; }
+        ptr
+    }));
+    res.unwrap_or(std::ptr::null_mut())
+}
+
+/// Renders an isolated preview containing ONLY the child plates of `group_id`
+/// (with `apply_masks != 0` applying the group's cutout masks + mask_strength,
+/// or `apply_masks == 0` rendering the unmasked group plates for MagicTouch segmentation).
+/// Caller must free the returned buffer with `photon_free_bytes`.
+#[no_mangle]
+pub unsafe extern "C" fn photon_re_render_group_isolated_rgba(
+    project_json_utf8: *const c_char,
+    group_id_utf8: *const c_char,
+    apply_masks: u8,
+    out_w: *mut u32,
+    out_h: *mut u32,
+    out_len: *mut usize,
+) -> *mut u8 {
+    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let (Some(proj_str), Some(group_id)) = (
+            unsafe { from_c_str(project_json_utf8) },
+            unsafe { from_c_str(group_id_utf8) },
+        ) else {
+            return std::ptr::null_mut();
+        };
+        let project: photon_core::raw_engineer::ReProjectSpec = match serde_json::from_str(&proj_str) {
+            Ok(p) => p,
+            Err(_) => return std::ptr::null_mut(),
+        };
+        let Ok(guard) = raw_engineer_store().lock() else {
+            return std::ptr::null_mut();
+        };
+        let Some(session) = guard.as_ref() else {
+            return std::ptr::null_mut();
+        };
+        let Some((w, h, rgba)) =
+            session.render_group_isolated_preview(&project, &group_id, apply_masks != 0)
+        else {
+            return std::ptr::null_mut();
+        };
+        if rgba.is_empty() {
+            return std::ptr::null_mut();
+        }
+        let mut boxed = rgba.into_boxed_slice();
+        let len = boxed.len();
+        let ptr = boxed.as_mut_ptr();
+        std::mem::forget(boxed);
+        if !out_w.is_null() { unsafe { *out_w = w }; }
+        if !out_h.is_null() { unsafe { *out_h = h }; }
+        if !out_len.is_null() { unsafe { *out_len = len }; }
+        ptr
+    }));
+    res.unwrap_or(std::ptr::null_mut())
+}
+
+/// Runs strip-chunked full-resolution Raw Engineer export and writes a standard 1-ch 32-bit float Bayer `.pmdng`.
+/// Caller must free the returned string with `photon_free_string`.
+#[no_mangle]
+pub unsafe extern "C" fn photon_re_export_to_pmdng_json(
+    project_json_utf8: *const c_char,
+    output_path_utf8: *const c_char,
+) -> *mut c_char {
+    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let (Some(proj_str), Some(out_path)) = (
+            unsafe { from_c_str(project_json_utf8) },
+            unsafe { from_c_str(output_path_utf8) },
+        ) else {
+            return r#"{"ok":false,"error":"invalid utf8 argument"}"#.to_string();
+        };
+        let project: photon_core::raw_engineer::ReProjectSpec = match serde_json::from_str(&proj_str) {
+            Ok(p) => p,
+            Err(e) => return serde_json::json!({ "ok": false, "error": format!("parse project json: {e}") }).to_string(),
+        };
+        match photon_core::raw_engineer::export_raw_engineer_to_pmdng(&project, Path::new(&out_path)) {
+            Ok(report) => serde_json::to_string(&report)
+                .unwrap_or_else(|e| serde_json::json!({ "ok": false, "error": e.to_string() }).to_string()),
+            Err(e) => serde_json::json!({ "ok": false, "error": e.to_string() }).to_string(),
+        }
+    }));
+    match res {
+        Ok(s) => into_raw_c_string(s),
+        Err(payload) => into_raw_c_string(
+            serde_json::json!({
+                "ok": false,
+                "error": format!("raw engineer export panic: {}", panic_payload_message(payload))
+            })
+            .to_string(),
+        ),
+    }
 }
 
 #[cfg(test)]

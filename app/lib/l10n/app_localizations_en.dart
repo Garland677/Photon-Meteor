@@ -259,7 +259,7 @@ class AppLocalizationsEn extends AppLocalizations {
   String get gain => 'Gain';
 
   @override
-  String get filterCurve => 'Filter Absorption Curve';
+  String get filterCurve => 'Color Filter Curve';
 
   @override
   String get scattering => 'Scattering';
@@ -275,6 +275,9 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get modeSceneAverage => 'Average Metering';
+
+  @override
+  String get modeLockOriginal => 'Lock Original';
 
   @override
   String get printExposureEv => 'Projection Exposure (EV)';
@@ -356,6 +359,18 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get presetGlassRoomName => 'Glass Room';
+
+  @override
+  String get presetShyName => 'Shy';
+
+  @override
+  String get presetEveningBreezeName => 'Evening Breeze';
+
+  @override
+  String get presetColdWaterName => 'Cold Water';
+
+  @override
+  String get presetGoldLeafName => 'Gold Leaf';
 
   @override
   String get presetIndikaName => 'Indika';
@@ -752,6 +767,19 @@ class AppLocalizationsEn extends AppLocalizations {
   String get cameraFlashNoHardware => 'Flash is not available on this lens';
 
   @override
+  String get cameraScreenFillPermTitle => 'System Brightness Permission';
+
+  @override
+  String get cameraScreenFillPermBody =>
+      'Front screen fill-light uses the Modify System Settings permission to boost display brightness to maximum while illuminating and restore it automatically afterward. Without it, window-level brightness will still be used.';
+
+  @override
+  String get cameraScreenFillPermGrant => 'Grant';
+
+  @override
+  String get cameraScreenFillPermSkip => 'Skip';
+
+  @override
   String get versionReleaseNotesEmpty => 'No release notes provided';
 
   @override
@@ -777,4 +805,115 @@ class AppLocalizationsEn extends AppLocalizations {
   String versionUpdateFailedBodyNoReason(String version) {
     return 'Failed to update to version $version. Please try again later.';
   }
+
+  @override
+  String get doubleExposure => 'Double Exposure';
+
+  @override
+  String get doubleExposureAssistCamera => 'Double Exposure Assist Camera';
+
+  @override
+  String get doubleExposurePickSecondary => 'Tap second photo to merge';
+
+  @override
+  String get doubleExposurePrimaryCurve => 'Primary';
+
+  @override
+  String get doubleExposureSecondaryCurve => 'Secondary';
+
+  @override
+  String get doubleExposureOffsetXY => 'XY Offset';
+
+  @override
+  String get doubleExposureScaleFeather => 'Scale / Feather';
+
+  @override
+  String get doubleExposureFlipHint =>
+      'Drag to move · Pinch/Wheel to zoom · Double-tap to flip';
+
+  @override
+  String get doubleExposureMerging => 'Merging double exposure...';
+
+  @override
+  String get doubleExposureMergeFailed => 'Double exposure merge failed';
+
+  @override
+  String get doubleExposureRotation => 'Rotation';
+
+  @override
+  String get rawEngineer => 'Raw Engineer';
+
+  @override
+  String get rawEngineerGroup => 'Group';
+
+  @override
+  String get rawEngineerGroupPrefix => 'Group';
+
+  @override
+  String get rawEngineerMaxDepthReached =>
+      'Maximum group nesting depth (3 levels) reached';
+
+  @override
+  String get rawEngineerMaxPlatesReached =>
+      'Maximum 50 plates per Raw Engineer project';
+
+  @override
+  String get rawEngineerDuplicatePlate => 'Duplicate Plate';
+
+  @override
+  String get rawEngineerMissingSource =>
+      'Missing source negative(s); cannot open project';
+
+  @override
+  String get rawEngineerExportConfirmTitle => 'Export Raw Engineer Negative';
+
+  @override
+  String get rawEngineerExportConfirmBody =>
+      'Export current Raw Engineer stack to PMCamera as a 32-bit float .pmdng negative in the background?';
+
+  @override
+  String get rawEngineerExportQueued => 'Raw Engineer export queued';
+
+  @override
+  String get rawEngineerEnergyCurve => 'Energy Curve';
+
+  @override
+  String get rawEngineerGroupFilter => 'Group Filter';
+
+  @override
+  String get rawEngineerMaskEditor => 'Cutout';
+
+  @override
+  String get rawEngineerAddMask => 'Add Cutout';
+
+  @override
+  String get rawEngineerMaskPrefix => 'Cutout';
+
+  @override
+  String get rawEngineerMaskPositive => 'Include (+)';
+
+  @override
+  String get rawEngineerMaskNegative => 'Exclude (-)';
+
+  @override
+  String get rawEngineerMaskClearStrokes => 'Clear Strokes';
+
+  @override
+  String get rawEngineerMaskStrength => 'Blocking Strength';
+
+  @override
+  String get rawEngineerMaskFeather => 'Feather (In / Out)';
+
+  @override
+  String get rawEngineerMaskGradient => 'Gradient (Strength / Angle)';
+
+  @override
+  String get rawEngineerMaskHint =>
+      'Paint strokes on preview to segment cutout';
+
+  @override
+  String get rawEngineerUngroup => 'Ungroup';
+
+  @override
+  String get rawEngineerProjectSaved => 'Raw Engineer project saved';
 }

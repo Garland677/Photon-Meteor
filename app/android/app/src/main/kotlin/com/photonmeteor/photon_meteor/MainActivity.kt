@@ -45,6 +45,7 @@ class MainActivity : FlutterActivity() {
         private const val REQ_NOTIF_PERM = 9103
         private const val REQ_MEDIA_READ_PERM = 9104
         private const val REQ_DELETE_MEDIA = 9105
+        private const val REQ_WRITE_SETTINGS = 9106
         private const val ACTION_PICK_IMAGES = "android.provider.action.PICK_IMAGES"
         private const val EXTRA_PICK_IMAGES_MAX = "android.provider.extra.PICK_IMAGES_MAX"
         private const val ACTION_OPEN_CAMERA = "com.photonmeteor.photon_meteor.ACTION_OPEN_CAMERA"
@@ -64,6 +65,11 @@ class MainActivity : FlutterActivity() {
     private var cameraChannel: MethodChannel? = null
     @Volatile private var volumeShutterEnabled: Boolean = false
     @Volatile private var volumeKeyArmed: Boolean = false
+    private var pendingWriteSettingsResult: MethodChannel.Result? = null
+    private var savedWindowBrightness: Float = WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE
+    private var savedSystemBrightness: Int = -1
+    private var savedSystemBrightnessMode: Int = -1
+    private var screenFillLightBrightnessActive: Boolean = false
 
     override fun onCreate(savedInstanceState: Bundle?) {
         WindowCompat.setDecorFitsSystemWindows(window, false)
@@ -209,6 +215,24 @@ class MainActivity : FlutterActivity() {
                         runOnUiThread { result.success(uris) }
                     }.start()
                 }
+                "savePmdngToPmCamera" -> {
+                    val srcPath = call.argument<String>("srcPath")
+                    val displayName = call.argument<String>("displayName")
+                    if (srcPath.isNullOrEmpty() || displayName.isNullOrEmpty()) {
+                        result.error("ARG_ERROR", "Missing srcPath or displayName", null)
+                        return@setMethodCallHandler
+                    }
+                    Thread {
+                        try {
+                            val saved = savePmdngToDocumentsPmCamera(File(srcPath), displayName)
+                            runOnUiThread { result.success(saved) }
+                        } catch (e: Exception) {
+                            runOnUiThread {
+                                result.error("SAVE_ERROR", e.message ?: e.toString(), null)
+                            }
+                        }
+                    }.start()
+                }
                 "savePresetToDownloads" -> {
                     val fileName = call.argument<String>("fileName")
                     val content = call.argument<String>("content")
@@ -245,6 +269,45 @@ class MainActivity : FlutterActivity() {
                     } else {
                         handleDeleteMediaUris(rawList, listResult = result)
                     }
+                }
+                "savePmreProject" -> {
+                    val fileName = call.argument<String>("fileName")
+                    val content = call.argument<String>("content")
+                    if (fileName.isNullOrEmpty() || content == null) {
+                        result.error("ARG_ERROR", "Missing fileName or content", null)
+                        return@setMethodCallHandler
+                    }
+                    Thread {
+                        try {
+                            val saved = savePmreToDocuments(fileName, content)
+                            runOnUiThread { result.success(saved) }
+                        } catch (e: Exception) {
+                            runOnUiThread {
+                                result.error("SAVE_PMRE_ERROR", e.message ?: e.toString(), null)
+                            }
+                        }
+                    }.start()
+                }
+                "scanPmreProjects" -> {
+                    Thread {
+                        try {
+                            val list = scanPmreFromDocuments()
+                            runOnUiThread { result.success(list) }
+                        } catch (e: Exception) {
+                            runOnUiThread { result.success(emptyList<Map<String, Any>>()) }
+                        }
+                    }.start()
+                }
+                "deletePmreProject" -> {
+                    val fileName = call.argument<String>("fileName")
+                    if (fileName.isNullOrEmpty()) {
+                        result.success(false)
+                        return@setMethodCallHandler
+                    }
+                    Thread {
+                        val deleted = deletePmreFromDocuments(fileName)
+                        runOnUiThread { result.success(deleted) }
+                    }.start()
                 }
                 else -> result.notImplemented()
             }
@@ -333,6 +396,18 @@ class MainActivity : FlutterActivity() {
                     val captureTimestampMs = (call.argument<Number>("captureTimestampMs"))?.toLong()?.takeIf { it > 0L }
                     controller.syncMergedDngToMediaStore(uriStr, localPath, result, captureTimestampMs)
                 }
+                "commitMergedPmdngToMediaStore" -> {
+                    val localPath = call.argument<String>("localPath") ?: ""
+                    val fileName = call.argument<String>("fileName") ?: ""
+                    val captureTimestampMs = (call.argument<Number>("captureTimestampMs"))?.toLong()?.takeIf { it > 0L }
+                    controller.commitMergedPmdngToMediaStore(localPath, fileName, result, captureTimestampMs)
+                }
+                "commitFallbackJpegToMediaStore" -> {
+                    val localPath = call.argument<String>("localPath") ?: ""
+                    val fileName = call.argument<String>("fileName") ?: ""
+                    val captureTimestampMs = (call.argument<Number>("captureTimestampMs"))?.toLong()?.takeIf { it > 0L }
+                    controller.commitFallbackJpegToMediaStore(localPath, fileName, result, captureTimestampMs)
+                }
                 "grabSubpreviewFrame" -> {
                     result.success(controller.grabSubpreviewFrame())
                 }
@@ -356,7 +431,8 @@ class MainActivity : FlutterActivity() {
                 }
                 "setSubpreviewFps" -> {
                     val fps = (call.argument<Number>("fps")?.toInt() ?: 10).coerceIn(5, 15)
-                    controller.setSubpreviewFps(fps)
+                    val targetShortSide = call.argument<Number>("targetShortSide")?.toInt()
+                    controller.setSubpreviewFps(fps, targetShortSide)
                     result.success(true)
                 }
                 "setAntibandingMode" -> {
@@ -377,6 +453,14 @@ class MainActivity : FlutterActivity() {
                     val report = call.argument<String>("report") ?: ""
                     val fileName = call.argument<String>("fileName")
                     controller.saveDiagnosticsReport(report, fileName, result)
+                }
+                "saveDebugBundleZip" -> {
+                    val filePaths = (call.argument<List<*>>("filePaths") ?: emptyList<Any>())
+                        .mapNotNull { it?.toString() }
+                    val reportText = call.argument<String>("reportText") ?: ""
+                    val diagJson = call.argument<String>("diagJson") ?: ""
+                    val fileName = call.argument<String>("fileName")
+                    controller.saveDebugBundleZip(filePaths, reportText, diagJson, fileName, result)
                 }
                 "calibrateCurrentLens" -> {
                     controller.calibrateCurrentLens(result)
@@ -400,6 +484,39 @@ class MainActivity : FlutterActivity() {
                     volumeShutterEnabled = enabled
                     if (!enabled) {
                         volumeKeyArmed = false
+                    }
+                    result.success(true)
+                }
+                "canWriteSystemSettings" -> {
+                    val allowed = Build.VERSION.SDK_INT < Build.VERSION_CODES.M || Settings.System.canWrite(this)
+                    result.success(allowed)
+                }
+                "requestWriteSystemSettingsPermission" -> {
+                    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M || Settings.System.canWrite(this)) {
+                        result.success(true)
+                    } else {
+                        try {
+                            pendingWriteSettingsResult?.success(false)
+                            pendingWriteSettingsResult = result
+                            val intent = Intent(
+                                Settings.ACTION_MANAGE_WRITE_SETTINGS,
+                                Uri.parse("package:$packageName"),
+                            )
+                            @Suppress("DEPRECATION")
+                            startActivityForResult(intent, REQ_WRITE_SETTINGS)
+                        } catch (_: Exception) {
+                            pendingWriteSettingsResult = null
+                            result.success(false)
+                        }
+                    }
+                }
+                "setScreenFillLightBrightness" -> {
+                    val restore = call.argument<Boolean>("restore") ?: false
+                    val level = call.argument<Number>("level")?.toDouble()
+                    if (restore || level == null || level < 0.0) {
+                        restoreScreenFillLightBrightness()
+                    } else {
+                        applyScreenFillLightBrightness(level.coerceIn(0.0, 1.0))
                     }
                     result.success(true)
                 }
@@ -611,8 +728,93 @@ class MainActivity : FlutterActivity() {
         }
     }
 
+    private fun applyScreenFillLightBrightness(level: Double) {
+        val clamped = level.coerceIn(0.0, 1.0)
+        val canWrite = Build.VERSION.SDK_INT < Build.VERSION_CODES.M || Settings.System.canWrite(this)
+        if (!screenFillLightBrightnessActive) {
+            savedWindowBrightness = window.attributes.screenBrightness
+            if (canWrite) {
+                try {
+                    savedSystemBrightness = Settings.System.getInt(
+                        contentResolver,
+                        Settings.System.SCREEN_BRIGHTNESS,
+                        -1,
+                    )
+                    savedSystemBrightnessMode = Settings.System.getInt(
+                        contentResolver,
+                        Settings.System.SCREEN_BRIGHTNESS_MODE,
+                        -1,
+                    )
+                    if (savedSystemBrightnessMode != Settings.System.SCREEN_BRIGHTNESS_MODE_MANUAL) {
+                        Settings.System.putInt(
+                            contentResolver,
+                            Settings.System.SCREEN_BRIGHTNESS_MODE,
+                            Settings.System.SCREEN_BRIGHTNESS_MODE_MANUAL,
+                        )
+                    }
+                } catch (_: Exception) {}
+            }
+            screenFillLightBrightnessActive = true
+        }
+        val startWin = when {
+            savedWindowBrightness in 0.0f..1.0f -> savedWindowBrightness
+            savedSystemBrightness in 0..255 -> savedSystemBrightness / 255.0f
+            else -> 0.5f
+        }
+        val curWin = (startWin + (1.0f - startWin) * clamped.toFloat()).coerceIn(0.01f, 1.0f)
+        try {
+            window.attributes = window.attributes.apply {
+                screenBrightness = curWin
+            }
+        } catch (_: Exception) {}
+        if (canWrite) {
+            try {
+                val startSys = if (savedSystemBrightness in 0..255) savedSystemBrightness else 128
+                val curSys = (startSys + ((255 - startSys) * clamped).toInt()).coerceIn(1, 255)
+                Settings.System.putInt(
+                    contentResolver,
+                    Settings.System.SCREEN_BRIGHTNESS,
+                    curSys,
+                )
+            } catch (_: Exception) {}
+        }
+    }
+
+    private fun restoreScreenFillLightBrightness() {
+        if (!screenFillLightBrightnessActive) return
+        screenFillLightBrightnessActive = false
+        try {
+            window.attributes = window.attributes.apply {
+                screenBrightness = savedWindowBrightness
+            }
+        } catch (_: Exception) {}
+        val canWrite = Build.VERSION.SDK_INT < Build.VERSION_CODES.M || Settings.System.canWrite(this)
+        if (canWrite) {
+            try {
+                if (savedSystemBrightness in 0..255) {
+                    Settings.System.putInt(
+                        contentResolver,
+                        Settings.System.SCREEN_BRIGHTNESS,
+                        savedSystemBrightness,
+                    )
+                }
+                if (savedSystemBrightnessMode >= 0) {
+                    Settings.System.putInt(
+                        contentResolver,
+                        Settings.System.SCREEN_BRIGHTNESS_MODE,
+                        savedSystemBrightnessMode,
+                    )
+                }
+            } catch (_: Exception) {}
+        }
+        savedWindowBrightness = WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE
+        savedSystemBrightness = -1
+        savedSystemBrightnessMode = -1
+    }
+
     override fun onPause() {
         volumeKeyArmed = false
+        restoreScreenFillLightBrightness()
         super.onPause()
     }
 
@@ -643,6 +845,7 @@ class MainActivity : FlutterActivity() {
     }
 
     override fun onDestroy() {
+        restoreScreenFillLightBrightness()
         cameraController?.dispose()
         cameraController = null
         super.onDestroy()
@@ -1059,9 +1262,16 @@ class MainActivity : FlutterActivity() {
                         deletedOriginals.add(raw)
                         continue
                     }
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                        // Always request explicit Android system delete confirmation via
-                        // MediaStore.createDeleteRequest even for app-owned PMCamera originals.
+                    val uriStrLower = uri.toString().lowercase()
+                    val isMediaCollectionUri = uriStrLower.contains("/images/") ||
+                        uriStrLower.contains("/video/") ||
+                        uriStrLower.contains("/audio/")
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && isMediaCollectionUri) {
+                        // Request explicit Android system delete confirmation via
+                        // MediaStore.createDeleteRequest for MediaStore image/video/audio URIs.
+                        // Non-media MediaStore.Files URIs (e.g. `.pmdng` in Documents/PMCamera)
+                        // are deleted directly via contentResolver.delete (createDeleteRequest
+                        // rejects non-media file URIs on Android 11+).
                         needConsentPairs.add(raw to uri)
                     } else {
                         try {
@@ -1082,7 +1292,10 @@ class MainActivity : FlutterActivity() {
                         continue
                     }
                     val resolvedUri = resolveMediaStoreUriForFilePath(raw)
-                    if (resolvedUri != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                    val resolvedIsMedia = resolvedUri?.toString()?.lowercase()?.let {
+                        it.contains("/images/") || it.contains("/video/") || it.contains("/audio/")
+                    } == true
+                    if (resolvedUri != null && resolvedIsMedia && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
                         needConsentPairs.add(raw to resolvedUri)
                         continue
                     }
@@ -1165,6 +1378,13 @@ class MainActivity : FlutterActivity() {
 
     @Suppress("DEPRECATION")
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        if (requestCode == REQ_WRITE_SETTINGS) {
+            val cb = pendingWriteSettingsResult
+            pendingWriteSettingsResult = null
+            val granted = Build.VERSION.SDK_INT < Build.VERSION_CODES.M || Settings.System.canWrite(this)
+            cb?.success(granted)
+            return
+        }
         if (requestCode == REQ_DELETE_MEDIA) {
             val cb = pendingDeleteMediaResult
             pendingDeleteMediaResult = null
@@ -1303,7 +1523,7 @@ class MainActivity : FlutterActivity() {
         val hasPerm = hasMediaReadPermission()
         val supportedExts = setOf(
             "jpg", "jpeg", "jif", "jfif", "png", "tif", "tiff", "bmp", "webp",
-            "heic", "heif", "hif", "arw", "dng", "cr2", "cr3", "crw", "nef",
+            "heic", "heif", "hif", "arw", "dng", "pmdng", "cr2", "cr3", "crw", "nef",
             "nrw", "raf", "orf", "ori", "rw2", "pef", "srw", "3fr", "fff",
             "iiq", "rwl", "erf", "mrw", "x3f", "mos", "kdc", "dcr", "sr2", "srf"
         )
@@ -1418,12 +1638,13 @@ class MainActivity : FlutterActivity() {
             if (hasPerm) {
                 try {
                     @Suppress("DEPRECATION")
-                    val pmDir = File(
-                        Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_PICTURES),
-                        "Photon Meteor/PMCamera",
+                    val pmDirs = listOf(
+                        File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOCUMENTS), "Photon Meteor/PMCamera"),
+                        File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_PICTURES), "Photon Meteor/PMCamera"),
                     )
-                    if (pmDir.isDirectory) {
-                        val unindexedPaths = ArrayList<String>()
+                    val unindexedMediaPaths = ArrayList<String>()
+                    for (pmDir in pmDirs) {
+                        if (!pmDir.isDirectory) continue
                         val files = pmDir.listFiles()?.sortedByDescending { it.lastModified() } ?: emptyList()
                         for (f in files) {
                             if (!f.isFile || f.length() <= 0L) continue
@@ -1432,18 +1653,20 @@ class MainActivity : FlutterActivity() {
                             val ext = name.substringAfterLast('.', "").lowercase()
                             if (ext !in supportedExts) continue
                             if (seenNames.add(name.trim().lowercase())) {
-                                unindexedPaths.add(f.absolutePath)
+                                if (ext != "pmdng") {
+                                    unindexedMediaPaths.add(f.absolutePath)
+                                }
                                 out.add(f.absolutePath)
                             }
                         }
-                        if (unindexedPaths.isNotEmpty()) {
-                            MediaScannerConnection.scanFile(
-                                applicationContext,
-                                unindexedPaths.toTypedArray(),
-                                null,
-                                null,
-                            )
-                        }
+                    }
+                    if (unindexedMediaPaths.isNotEmpty()) {
+                        MediaScannerConnection.scanFile(
+                            applicationContext,
+                            unindexedMediaPaths.toTypedArray(),
+                            null,
+                            null,
+                        )
                     }
                 } catch (_: Exception) {}
             }
@@ -1485,6 +1708,183 @@ class MainActivity : FlutterActivity() {
             }
         } finally {
             bitmap.recycle()
+        }
+    }
+
+    private fun savePmdngToDocumentsPmCamera(srcFile: File, fileName: String): String {
+        if (!srcFile.exists()) {
+            throw IllegalStateException("Source pmdng does not exist: ${srcFile.absolutePath}")
+        }
+        val resolver = contentResolver
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val values = ContentValues().apply {
+                put(MediaStore.MediaColumns.DISPLAY_NAME, fileName)
+                put(MediaStore.MediaColumns.MIME_TYPE, "application/octet-stream")
+                put(MediaStore.MediaColumns.RELATIVE_PATH, "${Environment.DIRECTORY_DOCUMENTS}/Photon Meteor/PMCamera")
+                put(MediaStore.MediaColumns.IS_PENDING, 1)
+            }
+            val collection = MediaStore.Files.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
+            val uri: Uri = resolver.insert(collection, values)
+                ?: throw IllegalStateException("MediaStore.Files insert returned null for $fileName")
+            try {
+                resolver.openOutputStream(uri)?.use { out ->
+                    srcFile.inputStream().use { inp -> inp.copyTo(out) }
+                } ?: throw IllegalStateException("Cannot open output stream for $uri")
+                val done = ContentValues().apply {
+                    put(MediaStore.MediaColumns.IS_PENDING, 0)
+                }
+                resolver.update(uri, done, null, null)
+            } catch (e: Exception) {
+                try { resolver.delete(uri, null, null) } catch (_: Exception) {}
+                throw e
+            }
+            return uri.toString()
+        } else {
+            @Suppress("DEPRECATION")
+            val dir = File(
+                Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOCUMENTS),
+                "Photon Meteor/PMCamera",
+            )
+            if (!dir.exists()) dir.mkdirs()
+            val dst = File(dir, fileName)
+            srcFile.copyTo(dst, overwrite = true)
+            return dst.absolutePath
+        }
+    }
+
+    private fun savePmreToDocuments(fileName: String, content: String): String {
+        val safeName = if (fileName.endsWith(".pmre", ignoreCase = true)) fileName else "$fileName.pmre"
+        val bytes = content.toByteArray(Charsets.UTF_8)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val resolver = contentResolver
+            val collection = MediaStore.Files.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
+            val relPath = "${Environment.DIRECTORY_DOCUMENTS}/Photon Meteor/PMRE/"
+            // Replace existing entry with same display name in PMRE folder
+            val sel = "${MediaStore.MediaColumns.DISPLAY_NAME} = ? AND ${MediaStore.MediaColumns.RELATIVE_PATH} LIKE ?"
+            val selArgs = arrayOf(safeName, "%Photon Meteor/PMRE%")
+            var existingUri: Uri? = null
+            resolver.query(collection, arrayOf(MediaStore.MediaColumns._ID), sel, selArgs, null)?.use { c ->
+                if (c.moveToFirst()) {
+                    val id = c.getLong(0)
+                    existingUri = android.content.ContentUris.withAppendedId(collection, id)
+                }
+            }
+            val targetUri = existingUri ?: run {
+                val values = ContentValues().apply {
+                    put(MediaStore.MediaColumns.DISPLAY_NAME, safeName)
+                    put(MediaStore.MediaColumns.MIME_TYPE, "application/octet-stream")
+                    put(MediaStore.MediaColumns.RELATIVE_PATH, relPath)
+                    put(MediaStore.MediaColumns.IS_PENDING, 1)
+                }
+                resolver.insert(collection, values)
+                    ?: throw IllegalStateException("Failed to create MediaStore entry for $safeName")
+            }
+            resolver.openOutputStream(targetUri, "wt")?.use { out ->
+                out.write(bytes)
+                out.flush()
+            } ?: throw IllegalStateException("Cannot open output stream for $targetUri")
+            if (existingUri == null) {
+                val done = ContentValues().apply {
+                    put(MediaStore.MediaColumns.IS_PENDING, 0)
+                }
+                resolver.update(targetUri, done, null, null)
+            }
+            return targetUri.toString()
+        } else {
+            @Suppress("DEPRECATION")
+            val dir = File(
+                Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOCUMENTS),
+                "Photon Meteor/PMRE",
+            )
+            if (!dir.exists()) dir.mkdirs()
+            val dst = File(dir, safeName)
+            dst.writeBytes(bytes)
+            return dst.absolutePath
+        }
+    }
+
+    private fun scanPmreFromDocuments(): List<Map<String, Any>> {
+        val results = mutableListOf<Map<String, Any>>()
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val resolver = contentResolver
+            val collection = MediaStore.Files.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
+            val projection = arrayOf(
+                MediaStore.MediaColumns._ID,
+                MediaStore.MediaColumns.DISPLAY_NAME,
+                MediaStore.MediaColumns.DATE_MODIFIED,
+            )
+            val sel = "${MediaStore.MediaColumns.RELATIVE_PATH} LIKE ? AND ${MediaStore.MediaColumns.DISPLAY_NAME} LIKE ?"
+            val selArgs = arrayOf("%Photon Meteor/PMRE%", "%.pmre")
+            resolver.query(collection, projection, sel, selArgs, "${MediaStore.MediaColumns.DATE_MODIFIED} DESC")?.use { c ->
+                val idIdx = c.getColumnIndexOrThrow(MediaStore.MediaColumns._ID)
+                val nameIdx = c.getColumnIndexOrThrow(MediaStore.MediaColumns.DISPLAY_NAME)
+                val modIdx = c.getColumnIndexOrThrow(MediaStore.MediaColumns.DATE_MODIFIED)
+                while (c.moveToNext()) {
+                    val id = c.getLong(idIdx)
+                    val name = c.getString(nameIdx) ?: continue
+                    val modSec = c.getLong(modIdx)
+                    val uri = android.content.ContentUris.withAppendedId(collection, id)
+                    val content = try {
+                        resolver.openInputStream(uri)?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }
+                    } catch (_: Exception) {
+                        null
+                    }
+                    if (!content.isNullOrBlank()) {
+                        results.add(
+                            mapOf(
+                                "fileName" to name,
+                                "uri" to uri.toString(),
+                                "modifiedMs" to (modSec * 1000L),
+                                "content" to content,
+                            )
+                        )
+                    }
+                }
+            }
+        } else {
+            @Suppress("DEPRECATION")
+            val dir = File(
+                Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOCUMENTS),
+                "Photon Meteor/PMRE",
+            )
+            if (dir.exists() && dir.isDirectory) {
+                dir.listFiles()?.filter { it.isFile && it.name.endsWith(".pmre", ignoreCase = true) }?.forEach { f ->
+                    val content = try { f.readText(Charsets.UTF_8) } catch (_: Exception) { null }
+                    if (!content.isNullOrBlank()) {
+                        results.add(
+                            mapOf(
+                                "fileName" to f.name,
+                                "uri" to f.absolutePath,
+                                "modifiedMs" to f.lastModified(),
+                                "content" to content,
+                            )
+                        )
+                    }
+                }
+            }
+        }
+        return results
+    }
+
+    private fun deletePmreFromDocuments(fileName: String): Boolean {
+        val safeName = if (fileName.endsWith(".pmre", ignoreCase = true)) fileName else "$fileName.pmre"
+        return try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                val resolver = contentResolver
+                val collection = MediaStore.Files.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
+                val sel = "${MediaStore.MediaColumns.DISPLAY_NAME} = ? AND ${MediaStore.MediaColumns.RELATIVE_PATH} LIKE ?"
+                val selArgs = arrayOf(safeName, "%Photon Meteor/PMRE%")
+                resolver.delete(collection, sel, selArgs) > 0
+            } else {
+                @Suppress("DEPRECATION")
+                val f = File(
+                    Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOCUMENTS),
+                    "Photon Meteor/PMRE/$safeName",
+                )
+                !f.exists() || f.delete()
+            }
+        } catch (_: Exception) {
+            false
         }
     }
 }

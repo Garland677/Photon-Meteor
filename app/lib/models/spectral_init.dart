@@ -15,17 +15,6 @@ enum SpectralPointKind {
       values.firstWhere((e) => e.wire == w, orElse: () => sense);
 }
 
-enum SpectralInitStyle {
-  film('film'),
-  natural('natural');
-
-  const SpectralInitStyle(this.wire);
-  final String wire;
-
-  static SpectralInitStyle fromWire(String? w) =>
-      values.firstWhere((e) => e.wire == w, orElse: () => film);
-}
-
 class SpectralKeypoint {
   const SpectralKeypoint({
     required this.id,
@@ -169,19 +158,16 @@ const Curve1D _filmRedSensitivityCurve = Curve1D(
 
 class SpectralInitConfig {
   const SpectralInitConfig({
-    this.style = SpectralInitStyle.natural,
     this.scattering = 0.0,
     required this.keypoints,
     this.styleCards = const [],
   });
 
-  final SpectralInitStyle style;
   final double scattering;
   final List<SpectralKeypoint> keypoints;
   final List<StyleCardItem> styleCards;
 
   factory SpectralInitConfig.defaults() => const SpectralInitConfig(
-        style: SpectralInitStyle.natural,
         scattering: 0.0,
         keypoints: [
           SpectralKeypoint(
@@ -208,8 +194,7 @@ class SpectralInitConfig {
   /// Built-in Film preset config with classic Kodak Portra / Vision3-inspired
   /// per-band spectral sensitivity curves and focused narrow bands for higher color separation.
   factory SpectralInitConfig.filmDefaults() => const SpectralInitConfig(
-        style: SpectralInitStyle.film,
-        scattering: 0.1,
+        scattering: 0.08292879639967983,
         keypoints: [
           SpectralKeypoint(
             id: 'kp_blue',
@@ -234,6 +219,65 @@ class SpectralInitConfig {
             scatterAbove: true,
           ),
         ],
+        styleCards: [
+          StyleCardItem(
+            id: 'film_card_blue',
+            orderIndex: 0,
+            collapsed: true,
+            enabled: true,
+            wavelengthNm: 442.0,
+            wavelengthTolLeft: 32.0,
+            wavelengthTolRight: 32.0,
+            wavelengthSoftness: 0.65,
+            lumaEv: -4.5,
+            lumaRangeLeft: 3.0,
+            lumaRangeRight: 3.2,
+            lumaSoftness: 0.85,
+            vividness: 0.075,
+            vividnessColorBias: 0.0,
+            fade: 0.027,
+            fadeColorBias: 0.0,
+            hueShift: -0.006,
+          ),
+          StyleCardItem(
+            id: 'film_card_green',
+            orderIndex: 1,
+            collapsed: true,
+            enabled: true,
+            wavelengthNm: 546.0,
+            wavelengthTolLeft: 34.0,
+            wavelengthTolRight: 34.0,
+            wavelengthSoftness: 0.65,
+            lumaEv: 4.5,
+            lumaRangeLeft: 3.2,
+            lumaRangeRight: 3.0,
+            lumaSoftness: 0.85,
+            vividness: 0.075,
+            vividnessColorBias: 0.0,
+            fade: 0.027,
+            fadeColorBias: 0.0,
+            hueShift: 0.004,
+          ),
+          StyleCardItem(
+            id: 'film_card_red',
+            orderIndex: 2,
+            collapsed: true,
+            enabled: true,
+            wavelengthNm: 620.0,
+            wavelengthTolLeft: 34.0,
+            wavelengthTolRight: 40.0,
+            wavelengthSoftness: 0.65,
+            lumaEv: 4.5,
+            lumaRangeLeft: 3.2,
+            lumaRangeRight: 3.0,
+            lumaSoftness: 0.85,
+            vividness: 0.075,
+            vividnessColorBias: 0.0,
+            fade: 0.027,
+            fadeColorBias: 0.0,
+            hueShift: -0.008,
+          ),
+        ],
       );
 
   List<SpectralKeypoint> get sensePoints =>
@@ -243,20 +287,17 @@ class SpectralInitConfig {
       keypoints.where((k) => k.kind == SpectralPointKind.exclude).toList();
 
   SpectralInitConfig copyWith({
-    SpectralInitStyle? style,
     double? scattering,
     List<SpectralKeypoint>? keypoints,
     List<StyleCardItem>? styleCards,
   }) =>
       SpectralInitConfig(
-        style: style ?? this.style,
         scattering: (scattering ?? this.scattering).clamp(0.0, 1.0).toDouble(),
         keypoints: keypoints ?? List<SpectralKeypoint>.from(this.keypoints),
         styleCards: styleCards ?? List<StyleCardItem>.from(this.styleCards),
       );
 
   Map<String, dynamic> toJson() => {
-        'style': style.wire,
         'scattering': scattering,
         'keypoints': keypoints.map((k) => k.toJson()).toList(),
         if (styleCards.isNotEmpty)
@@ -271,14 +312,10 @@ class SpectralInitConfig {
     final parsedCards = (json['style_cards'] as List<dynamic>? ?? const [])
         .map((e) => StyleCardItem.fromJson(e as Map<String, dynamic>))
         .toList();
-    final parsedStyle = json.containsKey('style')
-        ? SpectralInitStyle.fromWire(json['style'] as String?)
-        : SpectralInitStyle.natural;
     final parsedScatter = json['scattering'] is num
         ? (json['scattering'] as num).toDouble().clamp(0.0, 1.0).toDouble()
-        : (parsedStyle == SpectralInitStyle.film ? 0.08 : 0.0);
+        : 0.0;
     return SpectralInitConfig(
-      style: parsedStyle,
       scattering: parsedScatter,
       keypoints: hasSense ? parsed : SpectralInitConfig.defaults().keypoints,
       styleCards: parsedCards,
@@ -289,7 +326,6 @@ class SpectralInitConfig {
   bool operator ==(Object other) {
     if (identical(this, other)) return true;
     if (other is! SpectralInitConfig ||
-        style != other.style ||
         (scattering - other.scattering).abs() > 1e-6) return false;
     if (keypoints.length != other.keypoints.length) return false;
     if (styleCards.length != other.styleCards.length) return false;
@@ -332,7 +368,7 @@ class SpectralInitConfig {
   }
 
   @override
-  int get hashCode => Object.hash(style, scattering.toStringAsFixed(4), Object.hashAll(keypoints), styleCards.length);
+  int get hashCode => Object.hash(scattering.toStringAsFixed(4), Object.hashAll(keypoints), styleCards.length);
 }
 
 /// Strictly linear normalized coordinate `[0.0, 1.0]` mapping physical wavelengths `[380, 780] nm`
@@ -725,16 +761,6 @@ List<double> _computeSoftEmitRec2020(double hue, double softness) {
   ]);
 }
 
-const Curve1D _filmContrastCurveA = Curve1D(
-  points: [
-    CurvePoint(x: -6.0, y: -6.0),
-    CurvePoint(x: -2.5, y: -2.50),
-    CurvePoint(x: 0.0, y: 0.0),
-    CurvePoint(x: 2.5, y: 3.00),
-    CurvePoint(x: 6.0, y: 5.85),
-  ],
-);
-
 Curve1D _buildExclusionFilterCurve(List<SpectralKeypoint> excludes) {
   if (excludes.isEmpty) {
     return Curve1D.flatZeroWavelength();
@@ -749,48 +775,9 @@ Curve1D _buildExclusionFilterCurve(List<SpectralKeypoint> excludes) {
       final notch = tukeyWindow(nm, ex.wavelengthNm, width, 0.35).clamp(0.0, 1.0);
       pass *= (1.0 - notch);
     }
-    pts.add(CurvePoint(x: nm, y: (1.0 - pass).clamp(0.0, 1.0)));
+    pts.add(CurvePoint(x: nm, y: pass.clamp(0.0, 1.0)));
   }
   return Curve1D(points: pts);
-}
-
-Curve1D _interpolateFilmCurveB(double baseHueNorm, {double chromaScale = 1.0}) {
-  const anchors = <(double hue, double loDelta, double hiDelta)>[
-    (0.15, -0.006, 0.004),
-    (0.45, -0.006, 0.005),
-    (0.82, 0.000, -0.008),
-  ];
-  final h = baseHueNorm.clamp(0.0, 1.0);
-  double loD;
-  double hiD;
-  if (h <= anchors.first.$1) {
-    loD = anchors.first.$2;
-    hiD = anchors.first.$3;
-  } else if (h >= anchors.last.$1) {
-    loD = anchors.last.$2;
-    hiD = anchors.last.$3;
-  } else {
-    loD = 0.0;
-    hiD = 0.0;
-    for (var i = 0; i < anchors.length - 1; i++) {
-      final (h0, l0, r0) = anchors[i];
-      final (h1, l1, r1) = anchors[i + 1];
-      if (h >= h0 && h <= h1) {
-        final t = (h - h0) / math.max(h1 - h0, 1e-6);
-        loD = l0 + (l1 - l0) * t;
-        hiD = r0 + (r1 - r0) * t;
-        break;
-      }
-    }
-  }
-  final sc = chromaScale.clamp(0.0, 1.0);
-  return Curve1D(
-    points: [
-      CurvePoint(x: -6.0, y: (h + loD * sc).clamp(0.0, 1.0)),
-      CurvePoint(x: 0.0, y: h),
-      CurvePoint(x: 6.0, y: (h + hiD * sc).clamp(0.0, 1.0)),
-    ],
-  );
 }
 
 /// Precomputed 32-band Beer-Lambert D65 absorption and un-inhibited Rec.2020 emission vectors
@@ -1014,7 +1001,6 @@ D65StackSimulation _simulateD65StackBaseUncached(List<LayerItem> layers) {
     );
   }
 
-  const stepNm = 400.0 / (_nBands - 1);
   final beamMid = List<double>.generate(_nBands, (b) => _d65_32[b] * 0.184);
   final beamHi = List<double>.generate(_nBands, (b) => _d65_32[b] * 0.65);
 
@@ -1025,12 +1011,9 @@ D65StackSimulation _simulateD65StackBaseUncached(List<LayerItem> layers) {
   for (final layer in layers) {
     if (!layer.visible) continue;
     if (layer.filter != null) {
-      final fc = layer.filter!.filterCurve;
+      final trBands = evalFilterEmphasisTransmission32(layer.filter!.filterCurve);
       for (var b = 0; b < _nBands; b++) {
-        final nm = 380.0 + b * stepNm;
-        final abs = evaluateCurvePchip(fc, nm, CurveExtrapolation.horizontalClamp, minY: 0.0, maxY: 1.0)
-            .clamp(0.0, 1.0);
-        final tr = 1.0 - abs;
+        final tr = trBands[b];
         beamMid[b] *= tr;
         beamHi[b] *= tr;
       }
@@ -1110,8 +1093,6 @@ List<LayerItem> calibrateLayersNeutralWhiteBalance(List<LayerItem> layers) {
   final kCount = chromoIdx.length;
   if (kCount < 2) return layers;
 
-  const stepNm = 400.0 / (_nBands - 1);
-
   // Precompute per-layer sensitivity-modulated response (for absorption) & base response (for refE),
   // matching Rust pipeline.rs 1:1.
   final baseResps = List<List<double>>.generate(
@@ -1135,13 +1116,7 @@ List<LayerItem> calibrateLayersNeutralWhiteBalance(List<LayerItem> layers) {
   for (var i = 0; i < layers.length; i++) {
     final layer = layers[i];
     if (layer.visible && layer.filter != null) {
-      final fc = layer.filter!.filterCurve;
-      filterTrans[i] = List<double>.generate(_nBands, (b) {
-        final nm = 380.0 + b * stepNm;
-        final abs = evaluateCurvePchip(fc, nm, CurveExtrapolation.horizontalClamp, minY: 0.0, maxY: 1.0)
-            .clamp(0.0, 1.0);
-        return 1.0 - abs;
-      });
+      filterTrans[i] = evalFilterEmphasisTransmission32(layer.filter!.filterCurve);
     }
   }
 
@@ -1284,8 +1259,6 @@ String _baseSynthCacheKey(SpectralInitConfig config, bool collapsed) {
   final sb = StringBuffer()
     ..write(collapsed ? '1' : '0')
     ..write('|')
-    ..write(config.style.index)
-    ..write('|')
     ..write(config.scattering.toStringAsFixed(4))
     ..write('|');
   for (final kp in config.keypoints) {
@@ -1347,7 +1320,6 @@ List<LayerItem> _synthesizeBaseLayersUncached(
     return EditDocument.defaultNeutralLayers(collapsed: collapsed);
   }
   final excludes = config.excludePoints;
-  final isFilm = config.style == SpectralInitStyle.film;
   final effScatter = config.scattering.clamp(0.0, 1.0).toDouble();
 
   // Stage 1: Normalized Voronoi coverage over 380..780nm
@@ -1428,18 +1400,16 @@ List<LayerItem> _synthesizeBaseLayersUncached(
   // Stage 3B: Assemble layers with physical emission hues (no Curve B / outputSoftness WB distortion, gain == 1.00)
   final enableVDir = kCount >= 2;
   final vDirTol = kCount == 2 ? 0.20 : kDefaultVDirTolerance;
-  final vDirStr = enableVDir ? (isFilm ? (kCount == 2 ? 0.22 : 0.26) : kDefaultVDirStrength) : 0.0;
-  final baseSoftness = isFilm ? 0.03 : 0.04;
+  final vDirStr = enableVDir ? kDefaultVDirStrength : 0.0;
+  const double baseSoftness = 0.04;
 
   for (var k = 0; k < kCount; k++) {
     final kp = senseOrdered[k];
     final wlHue = wavelengthToHueNorm(kp.wavelengthNm);
-    final Curve1D curveA = isFilm ? _filmContrastCurveA : Curve1D.linearExposureIdentity();
-    final bool curveAEnabled = isFilm;
-    final Curve1D curveB = isFilm
-        ? _interpolateFilmCurveB(wlHue, chromaScale: 1.0)
-        : Curve1D.flatHueExposure(wlHue);
-    final bool curveBEnabled = isFilm;
+    final Curve1D curveA = Curve1D.linearExposureIdentity();
+    const bool curveAEnabled = false;
+    final Curve1D curveB = Curve1D.flatHueExposure(wlHue);
+    const bool curveBEnabled = false;
 
     final String layerId = switch (kp.id) {
       'kp_blue' => 'layer_blue',
@@ -1476,12 +1446,12 @@ List<LayerItem> _synthesizeBaseLayersUncached(
           sources: layerSources[k],
           absorption: double.parse(absorptions[k].toStringAsFixed(3)),
           inhibitionTolerance: 0.50,
-          inhibitionSelf: isFilm ? 0.08 : 0.0,
+          inhibitionSelf: 0.0,
           vDirEnabled: enableVDir,
           vDirStrength: vDirStr,
           vDirTolerance: vDirTol,
-          inhibitionAdjacent: enableVDir ? (isFilm ? 0.26 : 0.12) : 0.0,
-          inhibitionCross: enableVDir ? (isFilm ? 0.26 : 0.0) : 0.0,
+          inhibitionAdjacent: enableVDir ? 0.12 : 0.0,
+          inhibitionCross: 0.0,
           curveA: curveA,
           curveB: curveB,
           curveAEnabled: curveAEnabled,

@@ -1,7 +1,7 @@
 import 'dart:convert';
 import 'dart:io';
 
-import 'package:path_provider/path_provider.dart';
+import 'storage_service.dart';
 
 class RawCameraCandidate {
   const RawCameraCandidate({
@@ -103,6 +103,10 @@ class CustomLensSlot {
     this.exposureBiasEv = 0.0,
     this.highlightsBias = 0.0,
     this.shadowsBias = 0.0,
+    this.effectiveWhiteRatio = 1.0,
+    this.readNoiseFloor = 0.0,
+    this.oisSupported = true,
+    this.halMaxExpMs = 0.0,
     this.facing = 'back',
   });
 
@@ -121,6 +125,10 @@ class CustomLensSlot {
   final double exposureBiasEv;
   final double highlightsBias;
   final double shadowsBias;
+  final double effectiveWhiteRatio;
+  final double readNoiseFloor;
+  final bool oisSupported;
+  final double halMaxExpMs;
   final String facing;
 
   bool get isFront => facing == 'front';
@@ -158,6 +166,10 @@ class CustomLensSlot {
     double? exposureBiasEv,
     double? highlightsBias,
     double? shadowsBias,
+    double? effectiveWhiteRatio,
+    double? readNoiseFloor,
+    bool? oisSupported,
+    double? halMaxExpMs,
     String? facing,
   }) =>
       CustomLensSlot(
@@ -178,6 +190,10 @@ class CustomLensSlot {
         exposureBiasEv: exposureBiasEv ?? this.exposureBiasEv,
         highlightsBias: highlightsBias ?? this.highlightsBias,
         shadowsBias: shadowsBias ?? this.shadowsBias,
+        effectiveWhiteRatio: effectiveWhiteRatio ?? this.effectiveWhiteRatio,
+        readNoiseFloor: readNoiseFloor ?? this.readNoiseFloor,
+        oisSupported: oisSupported ?? this.oisSupported,
+        halMaxExpMs: halMaxExpMs ?? this.halMaxExpMs,
         facing: facing ?? this.facing,
       );
 
@@ -226,6 +242,10 @@ class CustomLensSlot {
         'exposureBiasEv': exposureBiasEv,
         'highlightsBias': highlightsBias,
         'shadowsBias': shadowsBias,
+        'effectiveWhiteRatio': effectiveWhiteRatio,
+        'readNoiseFloor': readNoiseFloor,
+        'oisSupported': oisSupported,
+        'halMaxExpMs': halMaxExpMs,
         'facing': facing,
       };
 
@@ -245,6 +265,10 @@ class CustomLensSlot {
         exposureBiasEv: ((m['exposureBiasEv'] as num?)?.toDouble() ?? 0.0).clamp(-1.5, 1.5),
         highlightsBias: ((m['highlightsBias'] as num?)?.toDouble() ?? 0.0).clamp(-0.6, 0.7),
         shadowsBias: ((m['shadowsBias'] as num?)?.toDouble() ?? 0.0).clamp(-0.7, 0.6),
+        effectiveWhiteRatio: ((m['effectiveWhiteRatio'] as num?)?.toDouble() ?? 1.0).clamp(0.85, 1.0),
+        readNoiseFloor: ((m['readNoiseFloor'] as num?)?.toDouble() ?? 0.0).clamp(0.0, 0.1),
+        oisSupported: m['oisSupported'] as bool? ?? true,
+        halMaxExpMs: ((m['halMaxExpMs'] as num?)?.toDouble() ?? 0.0).clamp(0.0, 2000.0),
         facing: m['facing']?.toString() == 'front' ? 'front' : 'back',
       );
 }
@@ -256,11 +280,7 @@ class CameraLensCalibrationStore {
   List<CustomLensSlot>? _cached;
 
   Future<File> _file() async {
-    final docDir = await getApplicationDocumentsDirectory();
-    final folder = Directory('${docDir.path}${Platform.pathSeparator}photon_meteor');
-    if (!folder.existsSync()) {
-      folder.createSync(recursive: true);
-    }
+    final folder = await StorageService.instance.appDataDir();
     return File('${folder.path}${Platform.pathSeparator}camera_lens_calibration.json');
   }
 

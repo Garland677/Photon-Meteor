@@ -7,6 +7,7 @@ import 'dart:ui' as ui;
 import 'package:path_provider/path_provider.dart';
 
 import '../models/edit_document.dart';
+import '../models/raw_engineer_project.dart';
 import 'app_settings_store.dart';
 import 'photon_bridge.dart';
 import 'storage_service.dart';
@@ -37,6 +38,8 @@ class PhotoLibraryItem {
     this.isRaw = false,
     this.capturedByCamera = false,
     this.rawMediaUri,
+    this.isProject = false,
+    this.pmreFileName,
   });
 
   final String id;
@@ -49,22 +52,27 @@ class PhotoLibraryItem {
   final bool isRaw;
   final bool capturedByCamera;
   final String? rawMediaUri;
+  final bool isProject;
+  final String? pmreFileName;
 
   int get sortTimestampMs => lastEditedAtMs ?? importedAtMs;
 
   PhotoLibraryItem copyWith({
     String? sourcePath,
+    String? displayName,
     EditDocument? document,
     int? lastEditedAtMs,
     String? thumbnailPath,
     bool? isRaw,
     bool? capturedByCamera,
     String? rawMediaUri,
+    bool? isProject,
+    String? pmreFileName,
   }) =>
       PhotoLibraryItem(
         id: id,
         sourcePath: sourcePath ?? this.sourcePath,
-        displayName: displayName,
+        displayName: displayName ?? this.displayName,
         importedAtMs: importedAtMs,
         lastEditedAtMs: lastEditedAtMs ?? this.lastEditedAtMs,
         document: document ?? this.document,
@@ -72,6 +80,8 @@ class PhotoLibraryItem {
         isRaw: isRaw ?? this.isRaw,
         capturedByCamera: capturedByCamera ?? this.capturedByCamera,
         rawMediaUri: rawMediaUri ?? this.rawMediaUri,
+        isProject: isProject ?? this.isProject,
+        pmreFileName: pmreFileName ?? this.pmreFileName,
       );
 
   Map<String, dynamic> toJson() => {
@@ -85,6 +95,8 @@ class PhotoLibraryItem {
         'is_raw': isRaw,
         if (capturedByCamera) 'captured_by_camera': true,
         if (rawMediaUri != null) 'raw_media_uri': rawMediaUri,
+        if (isProject) 'is_project': true,
+        if (pmreFileName != null) 'pmre_file_name': pmreFileName,
       };
 
   factory PhotoLibraryItem.fromJson(Map<String, dynamic> json) => PhotoLibraryItem(
@@ -98,6 +110,8 @@ class PhotoLibraryItem {
         isRaw: json['is_raw'] as bool? ?? false,
         capturedByCamera: json['captured_by_camera'] as bool? ?? false,
         rawMediaUri: json['raw_media_uri'] as String?,
+        isProject: json['is_project'] as bool? ?? false,
+        pmreFileName: json['pmre_file_name'] as String?,
       );
 }
 
@@ -123,8 +137,7 @@ class LibraryStore {
 
   Future<File> _indexFile() async {
     final override = _overrideStorageDir;
-    final folder = override ??
-        Directory('${(await getApplicationDocumentsDirectory()).path}${Platform.pathSeparator}photon_meteor');
+    final folder = override ?? await StorageService.instance.appDataDir();
     if (!await folder.exists()) {
       await folder.create(recursive: true);
     }
@@ -294,6 +307,7 @@ class LibraryStore {
   static const _rawExtensions = {
     '.arw',
     '.dng',
+    '.pmdng',
     '.cr2',
     '.cr3',
     '.crw',
@@ -332,6 +346,7 @@ class LibraryStore {
     DefaultBinningPreference binningPreference = DefaultBinningPreference.auto12Mp,
     bool generateThumbnails = false,
     bool allowDuplicates = false,
+    bool markAsPmCamera = false,
     void Function(int done, int total, String currentName)? onProgress,
   }) async {
     final items = await loadAll();
@@ -385,7 +400,7 @@ class LibraryStore {
         }
       } catch (_) {}
 
-      final inPmCamera = await StorageService.instance.isInPmCameraFolder(src);
+      final inPmCamera = markAsPmCamera || await StorageService.instance.isInPmCameraFolder(src);
       String? canonicalPmUri;
       if (inPmCamera) {
         canonicalPmUri = await StorageService.instance.resolveCanonicalPmCameraUri(name) ?? src;
@@ -480,7 +495,12 @@ class LibraryStore {
     final pmTargetByItemId = <String, String>{};
     for (final it in items) {
       if (!ids.contains(it.id)) continue;
+      if (it.isProject) continue;
       final isPmItem = it.capturedByCamera ||
+          it.id.startsWith('de_') ||
+          it.id.startsWith('re_out_') ||
+          it.displayName.toUpperCase().startsWith('PM_DE_') ||
+          it.displayName.toUpperCase().startsWith('PM_RE_') ||
           StorageService.pathLooksLikePmCamera(it.sourcePath) ||
           StorageService.pathLooksLikePmCamera(it.rawMediaUri);
       if (isPmItem) {
@@ -518,6 +538,16 @@ class LibraryStore {
     final next = <PhotoLibraryItem>[];
     for (final it in items) {
       if (ids.contains(it.id)) {
+        if (it.isProject) {
+          final pmreName = it.pmreFileName ?? '${it.displayName}.pmre';
+          await StorageService.instance.deletePmreProject(pmreName);
+          if (it.sourcePath.isNotEmpty) {
+            final localF = File(it.sourcePath);
+            if (await localF.exists()) {
+              try { await localF.delete(); } catch (_) {}
+            }
+          }
+        }
         final pmTarget = pmTargetByItemId[it.id];
         if (pmTarget != null && !confirmedDeletedTargets.contains(pmTarget)) {
           // User denied Android system delete consent (or deletion failed):
@@ -654,5 +684,252 @@ class LibraryStore {
     final cleaned = src.split('?').first;
     final segs = cleaned.split(RegExp(r'[/\\]'));
     return segs.lastWhere((s) => s.isNotEmpty, orElse: () => 'photo');
+  }
+
+  /// Directory storing `.pmre` JSON files:
+  /// - On Windows (when not overridden in tests), directly uses the unified `<exportDir>\PMRE`
+  ///   so `.pmre` files live in ONE canonical folder instead of being duplicated in Documents.
+  /// - On Android, uses app private storage cache alongside the MediaStore copy.
+  Future<Directory> pmreCacheDir() async {
+    if (_overrideStorageDir == null && Platform.isWindows) {
+      return StorageService.instance.pmreLocalDir();
+    }
+    final root = (await _indexFile()).parent;
+    final dir = Directory('${root.path}${Platform.pathSeparator}pmre');
+    if (!await dir.exists()) {
+      await dir.create(recursive: true);
+    }
+    return dir;
+  }
+
+  /// Resolves every plate in [project] against [allItems] by filename,
+  /// prioritizing items located in `PMCamera` when duplicate filenames exist.
+  /// Returns `(resolvedPathsByPlateId, missingFileNames)`.
+  ({Map<String, String> resolvedPaths, List<String> missingFileNames}) resolvePmrePlates(
+    RawEngineerProject project,
+    List<PhotoLibraryItem> allItems,
+  ) {
+    final plainItems = allItems.where((it) => !it.isProject).toList();
+    final byId = <String, PhotoLibraryItem>{for (final it in plainItems) it.id: it};
+    final byLowerName = <String, List<PhotoLibraryItem>>{};
+    for (final it in plainItems) {
+      final key = it.displayName.trim().toLowerCase();
+      if (key.isEmpty) continue;
+      (byLowerName[key] ??= <PhotoLibraryItem>[]).add(it);
+    }
+
+    bool isPmCameraItem(PhotoLibraryItem it) =>
+        it.capturedByCamera ||
+        StorageService.pathLooksLikePmCamera(it.sourcePath) ||
+        StorageService.pathLooksLikePmCamera(it.rawMediaUri);
+
+    final resolved = <String, String>{};
+    final missing = <String>[];
+
+    for (final plate in project.allPlates) {
+      PhotoLibraryItem? matched;
+      // 1. Check filename matches first with PMCamera priority
+      final nameKey = plate.sourceFileName.trim().toLowerCase();
+      final candidates = byLowerName[nameKey];
+      if (candidates != null && candidates.isNotEmpty) {
+        final pmCandidates = candidates.where(isPmCameraItem).toList();
+        matched = pmCandidates.isNotEmpty ? pmCandidates.first : candidates.first;
+      }
+      // 2. Fallback to stored sourceItemId
+      matched ??= plate.sourceItemId.isNotEmpty ? byId[plate.sourceItemId] : null;
+
+      if (matched != null && matched.sourcePath.isNotEmpty) {
+        resolved[plate.id] = matched.sourcePath;
+      } else if (plate.sourcePath.isNotEmpty && File(plate.sourcePath).existsSync()) {
+        resolved[plate.id] = plate.sourcePath;
+      } else {
+        missing.add(plate.sourceFileName.isNotEmpty ? plate.sourceFileName : plate.name);
+      }
+    }
+    return (resolvedPaths: resolved, missingFileNames: missing);
+  }
+
+  /// Loads a [RawEngineerProject] from a `.pmre` [PhotoLibraryItem].
+  Future<RawEngineerProject?> loadRawEngineerProject(PhotoLibraryItem item) async {
+    if (!item.isProject) return null;
+    try {
+      final f = File(item.sourcePath);
+      if (await f.exists()) {
+        final raw = await f.readAsString();
+        return RawEngineerProject.tryParseJson(raw);
+      }
+    } catch (_) {}
+    return null;
+  }
+
+  /// Saves (creates or updates) a `.pmre` project both in app cache and in the user-visible
+  /// `PMRE` folder (`Documents/Photon Meteor/PMRE` on Android / `<exportDir>/PMRE` on Windows),
+  /// and upserts its [PhotoLibraryItem] card on the HomePage.
+  Future<PhotoLibraryItem> saveRawEngineerProject({
+    required RawEngineerProject project,
+    Uint8List? previewRgba,
+    int previewW = 0,
+    int previewH = 0,
+    String? existingItemId,
+  }) async {
+    final cacheDir = await pmreCacheDir();
+    final safeFileName = '${project.name.replaceAll(RegExp(r'[^a-zA-Z0-9_\-一-鿿]'), '_')}.pmre';
+    final cacheFile = File('${cacheDir.path}${Platform.pathSeparator}$safeFileName');
+    final pretty = project.toPrettyJson();
+    await cacheFile.writeAsString(pretty);
+    if (!Platform.isWindows || _overrideStorageDir != null) {
+      await StorageService.instance.savePmreProject(fileName: safeFileName, content: pretty);
+    }
+
+    String? thumbPath;
+    if (previewRgba != null && previewW > 0 && previewH > 0) {
+      final thumbDir = await _thumbDir();
+      final thumbFile = File('${thumbDir.path}${Platform.pathSeparator}${project.id}_${DateTime.now().millisecondsSinceEpoch}.png');
+      final pngBytes = await _encodeRgbaToPng(previewRgba, previewW, previewH);
+      if (pngBytes != null) {
+        await thumbFile.writeAsBytes(pngBytes, flush: true);
+        thumbPath = thumbFile.path;
+      }
+    }
+
+    final items = await loadAll();
+    final targetId = existingItemId ?? project.id;
+    final idx = items.indexWhere((e) => e.id == targetId || (e.isProject && e.pmreFileName == safeFileName));
+    final nowMs = DateTime.now().millisecondsSinceEpoch;
+    final item = idx >= 0
+        ? items[idx].copyWith(
+            sourcePath: cacheFile.path,
+            lastEditedAtMs: nowMs,
+            thumbnailPath: thumbPath ?? items[idx].thumbnailPath,
+            isProject: true,
+            pmreFileName: safeFileName,
+          )
+        : PhotoLibraryItem(
+            id: targetId,
+            sourcePath: cacheFile.path,
+            displayName: project.name,
+            importedAtMs: project.createdAtMs > 0 ? project.createdAtMs : nowMs,
+            lastEditedAtMs: nowMs,
+            document: EditDocument.defaults(),
+            thumbnailPath: thumbPath,
+            isRaw: false,
+            capturedByCamera: false,
+            isProject: true,
+            pmreFileName: safeFileName,
+          );
+    if (idx >= 0) {
+      items[idx] = item;
+    } else {
+      items.insert(0, item);
+    }
+    await saveAll(items);
+    return item;
+  }
+
+  /// Auto-syncs externally copied `.pmre` files from `Documents/Photon Meteor/PMRE` (Android)
+  /// or `<exportDir>/PMRE` (Windows) into [LibraryStore].
+  Future<int> syncExternalPmreProjects() async {
+    final scanned = await StorageService.instance.scanPmreProjects();
+    if (scanned.isEmpty) return 0;
+    final items = await loadAll();
+    final cacheDir = await pmreCacheDir();
+    int added = 0;
+    for (final entry in scanned) {
+      final fileName = entry['fileName'] as String? ?? '';
+      final content = entry['content'] as String? ?? '';
+      final modMs = (entry['modifiedMs'] as int?) ?? DateTime.now().millisecondsSinceEpoch;
+      if (fileName.isEmpty || content.isEmpty) continue;
+      final parsed = RawEngineerProject.tryParseJson(content);
+      if (parsed == null) continue;
+      final cacheFile = File('${cacheDir.path}${Platform.pathSeparator}$fileName');
+      await cacheFile.writeAsString(content);
+      final existingIdx = items.indexWhere(
+        (e) => e.isProject && (e.id == parsed.id || (e.pmreFileName?.toLowerCase() == fileName.toLowerCase())),
+      );
+      if (existingIdx < 0) {
+        items.insert(
+          0,
+          PhotoLibraryItem(
+            id: parsed.id,
+            sourcePath: cacheFile.path,
+            displayName: parsed.name,
+            importedAtMs: parsed.createdAtMs > 0 ? parsed.createdAtMs : modMs,
+            lastEditedAtMs: parsed.updatedAtMs > 0 ? parsed.updatedAtMs : modMs,
+            document: EditDocument.defaults(),
+            isRaw: false,
+            capturedByCamera: false,
+            isProject: true,
+            pmreFileName: fileName,
+          ),
+        );
+        added++;
+      } else {
+        // Keep cache file updated if external file is newer
+        final existing = items[existingIdx];
+        if (modMs > (existing.lastEditedAtMs ?? existing.importedAtMs)) {
+          items[existingIdx] = existing.copyWith(
+            sourcePath: cacheFile.path,
+            lastEditedAtMs: modMs,
+            pmreFileName: fileName,
+          );
+        }
+      }
+    }
+    if (added > 0) {
+      await saveAll(items);
+    }
+    return added;
+  }
+
+  static Future<Uint8List?> _encodeRgbaToPng(Uint8List rgba, int w, int h) async {
+    // Minimal uncompressed PNG encoder (valid zlib stored blocks) so we don't need extra Flutter UI isolates.
+    try {
+      final raw = BytesBuilder(copy: false);
+      for (int y = 0; y < h; y++) {
+        raw.addByte(0); // filter type None
+        final start = y * w * 4;
+        raw.add(Uint8List.sublistView(rgba, start, start + w * 4));
+      }
+      final compressed = ZLibEncoder(level: 3).convert(raw.toBytes());
+      final out = BytesBuilder(copy: false);
+      out.add(const <int>[137, 80, 78, 71, 13, 10, 26, 10]);
+
+      void writeChunk(String type, List<int> data) {
+        final lenBuf = ByteData(4)..setUint32(0, data.length);
+        out.add(lenBuf.buffer.asUint8List());
+        final typeBytes = type.codeUnits;
+        out.add(typeBytes);
+        out.add(data);
+        final crc = _crc32(<int>[...typeBytes, ...data]);
+        final crcBuf = ByteData(4)..setUint32(0, crc);
+        out.add(crcBuf.buffer.asUint8List());
+      }
+
+      final ihdr = ByteData(13)
+        ..setUint32(0, w)
+        ..setUint32(4, h)
+        ..setUint8(8, 8)
+        ..setUint8(9, 6)
+        ..setUint8(10, 0)
+        ..setUint8(11, 0)
+        ..setUint8(12, 0);
+      writeChunk('IHDR', ihdr.buffer.asUint8List());
+      writeChunk('IDAT', compressed);
+      writeChunk('IEND', const <int>[]);
+      return out.toBytes();
+    } catch (_) {
+      return null;
+    }
+  }
+
+  static int _crc32(List<int> data) {
+    int crc = 0xFFFFFFFF;
+    for (final b in data) {
+      crc ^= b;
+      for (int i = 0; i < 8; i++) {
+        crc = (crc & 1) != 0 ? (crc >>> 1) ^ 0xEDB88320 : (crc >>> 1);
+      }
+    }
+    return crc ^ 0xFFFFFFFF;
   }
 }

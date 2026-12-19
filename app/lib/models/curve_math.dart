@@ -283,24 +283,44 @@ Color chromogenicSourcesBorderColor(List<WavelengthSource> sources, Color fallba
   return _normalizeLinearSrgbToColor(sr, sg, sb);
 }
 
-/// Integrates D65 illuminant transmitted through `1 - filterCurve(lambda)` against CIE 1931 CMF
-/// to compute a filter layer's physical transmitted white-light color (clear filter -> bright white).
-Color filterTransmittedBorderColor(Curve1D filterCurve) {
+/// Evaluates 32-band spectral transmission `[0..1]` from an intuitive "emphasized color" filter curve
+/// (`y in [0, 1]`, default flat `0.0`). Raising a wavelength passes it (`trans = 1.0`) while
+/// physically filtering lower wavelengths (`absorb(λ) = maxY - y(λ)`).
+List<double> evalFilterEmphasisTransmission32(Curve1D filterCurve) {
   const numBands = 32;
   const stepNm = 400.0 / (numBands - 1);
-  double x = 0.0, y = 0.0, z = 0.0;
-  double wx = 0.0, wy = 0.0, wz = 0.0;
-
+  final vals = List<double>.filled(numBands, 0.0);
+  var maxY = 0.0;
   for (var i = 0; i < numBands; i++) {
     final nm = 380.0 + i * stepNm;
-    final absVal = evaluateCurvePchip(
+    final v = evaluateCurvePchip(
       filterCurve,
       nm,
       CurveExtrapolation.horizontalClamp,
       minY: 0.0,
       maxY: 1.0,
     ).clamp(0.0, 1.0);
-    final trans = (1.0 - absVal).clamp(0.0, 1.0);
+    vals[i] = v;
+    if (v > maxY) maxY = v;
+  }
+  return List<double>.generate(
+    numBands,
+    (i) => (1.0 - (maxY - vals[i]).clamp(0.0, 1.0)).clamp(0.0, 1.0),
+  );
+}
+
+/// Integrates D65 illuminant transmitted through an emphasized-color filter curve against CIE 1931 CMF
+/// to compute a filter layer's physical transmitted white-light color (clear/flat filter -> bright white).
+Color filterTransmittedBorderColor(Curve1D filterCurve) {
+  const numBands = 32;
+  const stepNm = 400.0 / (numBands - 1);
+  final transBands = evalFilterEmphasisTransmission32(filterCurve);
+  double x = 0.0, y = 0.0, z = 0.0;
+  double wx = 0.0, wy = 0.0, wz = 0.0;
+
+  for (var i = 0; i < numBands; i++) {
+    final nm = 380.0 + i * stepNm;
+    final trans = transBands[i];
 
     final d65 = _sample10nm(_cieD65_10nm, nm);
     final cx = _sample10nm(_cieX10nm, nm);

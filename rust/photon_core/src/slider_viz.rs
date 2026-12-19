@@ -15,7 +15,7 @@ use crate::schema::{
     ChromogenicLayer, EditDocument, InputMeteringMode, LayerKind,
 };
 use crate::spectral::{
-    bake_layer_hue_rec2020_lut, band_visual_visibility, band_wavelength, compute_wb_rec2020_matrix,
+    bake_layer_hue_rec2020_lut, band_visual_visibility, compute_wb_rec2020_matrix,
     evaluate_sources_base_response, evaluate_sources_response, evaluate_stray_light_weights, hue_to_rec2020_pure, mul_mat3,
     rec2020_to_spectrum,
     spectral_basis, spectrum_to_rec2020, HUE_SPEC_LUT_SIZE, REC2020_TO_SRGB, NUM_BANDS,
@@ -647,15 +647,7 @@ fn simulate_layer_stack(
                 if fl.reflection > 1e-4 {
                     has_refl = true;
                 }
-                let mut tr = [1.0_f32; NUM_BANDS];
-                for (b, out_t) in tr.iter_mut().enumerate() {
-                    let av = evaluate_curve(
-                        &fl.filter_curve,
-                        band_wavelength(b),
-                        ExtrapolationMode::HorizontalClamp { min: 0.0, max: 1.0 },
-                    );
-                    *out_t = (1.0 - av).clamp(0.0, 1.0);
-                }
+                let tr = crate::curve::eval_filter_emphasis_transmission(&fl.filter_curve);
                 filter_trans[idx] = Some(tr);
             }
         }

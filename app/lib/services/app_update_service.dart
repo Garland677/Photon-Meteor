@@ -138,7 +138,7 @@ class AppUpdateService extends ChangeNotifier {
 
   UpdateCheckStatus _status = UpdateCheckStatus.idle;
   List<ReleaseVersionInfo> _releases = const [];
-  String _currentVersion = '1.2.3';
+  String _currentVersion = '1.3.0';
   String? _downloadingVersion;
   double _downloadProgress = 0.0;
   String? _lastError;
@@ -1200,7 +1200,7 @@ try {
   void resetForTest() {
     _status = UpdateCheckStatus.idle;
     _releases = const [];
-    _currentVersion = '1.2.3';
+    _currentVersion = '1.3.0';
     _downloadingVersion = null;
     _downloadProgress = 0.0;
     _lastError = null;

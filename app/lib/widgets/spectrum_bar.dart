@@ -232,21 +232,31 @@ class _SpectrumBarPainter extends CustomPainter {
     }
 
     if (!isFullHueWheel && filterCurve != null && axis == Axis.horizontal) {
-      // Display transmitted / output wavelengths (1 - absorption); absorbed regions turn black.
+      // Display transmitted / output wavelengths under emphasized-color filter semantics:
+      // raised wavelengths pass brightly; lower wavelengths are filtered darker.
       final fCurve = filterCurve!;
       const stepPx = 2.0;
       final wPx = math.max(size.width, 1.0);
+      final sampleNms = <double>[];
+      final sampleVals = <double>[];
+      var maxY = 0.0;
       for (var px = 0.0; px < size.width; px += stepPx) {
         final nm = 380.0 + ((px + 1.0) / wPx).clamp(0.0, 1.0) * 400.0;
-        final abs = evaluateCurvePchip(
+        final yVal = evaluateCurvePchip(
           fCurve,
           nm,
           CurveExtrapolation.horizontalClamp,
           minY: 0.0,
           maxY: 1.0,
         ).clamp(0.0, 1.0);
-        final trans = (1.0 - abs).clamp(0.0, 1.0);
-        final pure = wavelengthToColor(nm);
+        sampleNms.add(nm);
+        sampleVals.add(yVal);
+        if (yVal > maxY) maxY = yVal;
+      }
+      for (var i = 0; i < sampleNms.length; i++) {
+        final px = i * stepPx;
+        final trans = (1.0 - (maxY - sampleVals[i]).clamp(0.0, 1.0)).clamp(0.0, 1.0);
+        final pure = wavelengthToColor(sampleNms[i]);
         canvas.drawRect(
           Rect.fromLTWH(px, 0, stepPx + 0.6, size.height),
           Paint()

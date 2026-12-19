@@ -590,7 +590,7 @@ abstract class AppLocalizations {
   /// No description provided for @filterCurve.
   ///
   /// In en, this message translates to:
-  /// **'Filter Absorption Curve'**
+  /// **'Color Filter Curve'**
   String get filterCurve;
 
   /// No description provided for @scattering.
@@ -622,6 +622,12 @@ abstract class AppLocalizations {
   /// In en, this message translates to:
   /// **'Average Metering'**
   String get modeSceneAverage;
+
+  /// No description provided for @modeLockOriginal.
+  ///
+  /// In en, this message translates to:
+  /// **'Lock Original'**
+  String get modeLockOriginal;
 
   /// No description provided for @printExposureEv.
   ///
@@ -784,6 +790,30 @@ abstract class AppLocalizations {
   /// In en, this message translates to:
   /// **'Glass Room'**
   String get presetGlassRoomName;
+
+  /// No description provided for @presetShyName.
+  ///
+  /// In en, this message translates to:
+  /// **'Shy'**
+  String get presetShyName;
+
+  /// No description provided for @presetEveningBreezeName.
+  ///
+  /// In en, this message translates to:
+  /// **'Evening Breeze'**
+  String get presetEveningBreezeName;
+
+  /// No description provided for @presetColdWaterName.
+  ///
+  /// In en, this message translates to:
+  /// **'Cold Water'**
+  String get presetColdWaterName;
+
+  /// No description provided for @presetGoldLeafName.
+  ///
+  /// In en, this message translates to:
+  /// **'Gold Leaf'**
+  String get presetGoldLeafName;
 
   /// No description provided for @presetIndikaName.
   ///
@@ -1505,6 +1535,30 @@ abstract class AppLocalizations {
   /// **'Flash is not available on this lens'**
   String get cameraFlashNoHardware;
 
+  /// No description provided for @cameraScreenFillPermTitle.
+  ///
+  /// In en, this message translates to:
+  /// **'System Brightness Permission'**
+  String get cameraScreenFillPermTitle;
+
+  /// No description provided for @cameraScreenFillPermBody.
+  ///
+  /// In en, this message translates to:
+  /// **'Front screen fill-light uses the Modify System Settings permission to boost display brightness to maximum while illuminating and restore it automatically afterward. Without it, window-level brightness will still be used.'**
+  String get cameraScreenFillPermBody;
+
+  /// No description provided for @cameraScreenFillPermGrant.
+  ///
+  /// In en, this message translates to:
+  /// **'Grant'**
+  String get cameraScreenFillPermGrant;
+
+  /// No description provided for @cameraScreenFillPermSkip.
+  ///
+  /// In en, this message translates to:
+  /// **'Skip'**
+  String get cameraScreenFillPermSkip;
+
   /// No description provided for @versionReleaseNotesEmpty.
   ///
   /// In en, this message translates to:
@@ -1546,6 +1600,216 @@ abstract class AppLocalizations {
   /// In en, this message translates to:
   /// **'Failed to update to version {version}. Please try again later.'**
   String versionUpdateFailedBodyNoReason(String version);
+
+  /// No description provided for @doubleExposure.
+  ///
+  /// In en, this message translates to:
+  /// **'Double Exposure'**
+  String get doubleExposure;
+
+  /// No description provided for @doubleExposureAssistCamera.
+  ///
+  /// In en, this message translates to:
+  /// **'Double Exposure Assist Camera'**
+  String get doubleExposureAssistCamera;
+
+  /// No description provided for @doubleExposurePickSecondary.
+  ///
+  /// In en, this message translates to:
+  /// **'Tap second photo to merge'**
+  String get doubleExposurePickSecondary;
+
+  /// No description provided for @doubleExposurePrimaryCurve.
+  ///
+  /// In en, this message translates to:
+  /// **'Primary'**
+  String get doubleExposurePrimaryCurve;
+
+  /// No description provided for @doubleExposureSecondaryCurve.
+  ///
+  /// In en, this message translates to:
+  /// **'Secondary'**
+  String get doubleExposureSecondaryCurve;
+
+  /// No description provided for @doubleExposureOffsetXY.
+  ///
+  /// In en, this message translates to:
+  /// **'XY Offset'**
+  String get doubleExposureOffsetXY;
+
+  /// No description provided for @doubleExposureScaleFeather.
+  ///
+  /// In en, this message translates to:
+  /// **'Scale / Feather'**
+  String get doubleExposureScaleFeather;
+
+  /// No description provided for @doubleExposureFlipHint.
+  ///
+  /// In en, this message translates to:
+  /// **'Drag to move · Pinch/Wheel to zoom · Double-tap to flip'**
+  String get doubleExposureFlipHint;
+
+  /// No description provided for @doubleExposureMerging.
+  ///
+  /// In en, this message translates to:
+  /// **'Merging double exposure...'**
+  String get doubleExposureMerging;
+
+  /// No description provided for @doubleExposureMergeFailed.
+  ///
+  /// In en, this message translates to:
+  /// **'Double exposure merge failed'**
+  String get doubleExposureMergeFailed;
+
+  /// No description provided for @doubleExposureRotation.
+  ///
+  /// In en, this message translates to:
+  /// **'Rotation'**
+  String get doubleExposureRotation;
+
+  /// No description provided for @rawEngineer.
+  ///
+  /// In en, this message translates to:
+  /// **'Raw Engineer'**
+  String get rawEngineer;
+
+  /// No description provided for @rawEngineerGroup.
+  ///
+  /// In en, this message translates to:
+  /// **'Group'**
+  String get rawEngineerGroup;
+
+  /// No description provided for @rawEngineerGroupPrefix.
+  ///
+  /// In en, this message translates to:
+  /// **'Group'**
+  String get rawEngineerGroupPrefix;
+
+  /// No description provided for @rawEngineerMaxDepthReached.
+  ///
+  /// In en, this message translates to:
+  /// **'Maximum group nesting depth (3 levels) reached'**
+  String get rawEngineerMaxDepthReached;
+
+  /// No description provided for @rawEngineerMaxPlatesReached.
+  ///
+  /// In en, this message translates to:
+  /// **'Maximum 50 plates per Raw Engineer project'**
+  String get rawEngineerMaxPlatesReached;
+
+  /// No description provided for @rawEngineerDuplicatePlate.
+  ///
+  /// In en, this message translates to:
+  /// **'Duplicate Plate'**
+  String get rawEngineerDuplicatePlate;
+
+  /// No description provided for @rawEngineerMissingSource.
+  ///
+  /// In en, this message translates to:
+  /// **'Missing source negative(s); cannot open project'**
+  String get rawEngineerMissingSource;
+
+  /// No description provided for @rawEngineerExportConfirmTitle.
+  ///
+  /// In en, this message translates to:
+  /// **'Export Raw Engineer Negative'**
+  String get rawEngineerExportConfirmTitle;
+
+  /// No description provided for @rawEngineerExportConfirmBody.
+  ///
+  /// In en, this message translates to:
+  /// **'Export current Raw Engineer stack to PMCamera as a 32-bit float .pmdng negative in the background?'**
+  String get rawEngineerExportConfirmBody;
+
+  /// No description provided for @rawEngineerExportQueued.
+  ///
+  /// In en, this message translates to:
+  /// **'Raw Engineer export queued'**
+  String get rawEngineerExportQueued;
+
+  /// No description provided for @rawEngineerEnergyCurve.
+  ///
+  /// In en, this message translates to:
+  /// **'Energy Curve'**
+  String get rawEngineerEnergyCurve;
+
+  /// No description provided for @rawEngineerGroupFilter.
+  ///
+  /// In en, this message translates to:
+  /// **'Group Filter'**
+  String get rawEngineerGroupFilter;
+
+  /// No description provided for @rawEngineerMaskEditor.
+  ///
+  /// In en, this message translates to:
+  /// **'Cutout'**
+  String get rawEngineerMaskEditor;
+
+  /// No description provided for @rawEngineerAddMask.
+  ///
+  /// In en, this message translates to:
+  /// **'Add Cutout'**
+  String get rawEngineerAddMask;
+
+  /// No description provided for @rawEngineerMaskPrefix.
+  ///
+  /// In en, this message translates to:
+  /// **'Cutout'**
+  String get rawEngineerMaskPrefix;
+
+  /// No description provided for @rawEngineerMaskPositive.
+  ///
+  /// In en, this message translates to:
+  /// **'Include (+)'**
+  String get rawEngineerMaskPositive;
+
+  /// No description provided for @rawEngineerMaskNegative.
+  ///
+  /// In en, this message translates to:
+  /// **'Exclude (-)'**
+  String get rawEngineerMaskNegative;
+
+  /// No description provided for @rawEngineerMaskClearStrokes.
+  ///
+  /// In en, this message translates to:
+  /// **'Clear Strokes'**
+  String get rawEngineerMaskClearStrokes;
+
+  /// No description provided for @rawEngineerMaskStrength.
+  ///
+  /// In en, this message translates to:
+  /// **'Blocking Strength'**
+  String get rawEngineerMaskStrength;
+
+  /// No description provided for @rawEngineerMaskFeather.
+  ///
+  /// In en, this message translates to:
+  /// **'Feather (In / Out)'**
+  String get rawEngineerMaskFeather;
+
+  /// No description provided for @rawEngineerMaskGradient.
+  ///
+  /// In en, this message translates to:
+  /// **'Gradient (Strength / Angle)'**
+  String get rawEngineerMaskGradient;
+
+  /// No description provided for @rawEngineerMaskHint.
+  ///
+  /// In en, this message translates to:
+  /// **'Paint strokes on preview to segment cutout'**
+  String get rawEngineerMaskHint;
+
+  /// No description provided for @rawEngineerUngroup.
+  ///
+  /// In en, this message translates to:
+  /// **'Ungroup'**
+  String get rawEngineerUngroup;
+
+  /// No description provided for @rawEngineerProjectSaved.
+  ///
+  /// In en, this message translates to:
+  /// **'Raw Engineer project saved'**
+  String get rawEngineerProjectSaved;
 }
 
 class _AppLocalizationsDelegate

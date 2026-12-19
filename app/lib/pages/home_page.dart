@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:io';
 import 'dart:math' as math;
+import 'dart:ui' as ui;
 
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
@@ -27,6 +28,9 @@ import '../widgets/lightplate_preview_card.dart';
 import '../widgets/two_tap_confirm_icon_button.dart';
 import 'camera_page.dart';
 import 'editor_page.dart';
+import '../models/raw_engineer_project.dart';
+import 'double_exposure_merge_page.dart';
+import 'raw_engineer_page.dart';
 
 class _CopiedClipboard {
   const _CopiedClipboard({required this.sourceItemId, required this.document});
@@ -89,7 +93,9 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
   List<PhotoLibraryItem> _items = [];
   bool _loading = true;
   bool _selectionMode = false;
+  PhotoLibraryItem? _doubleExposurePrimaryItem;
   final Set<String> _selectedIds = {};
+  final Map<String, int> _pmrePlateCounts = <String, int>{};
   final Set<String> _missingOriginalIds = {};
   bool _pmCameraScanBusy = false;
   bool _cameraOpen = false;
@@ -134,10 +140,15 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
     if (state == AppLifecycleState.resumed) {
+      ExportQueueService.instance.setAppForeground(true);
       final isHomeTop = ModalRoute.of(context)?.isCurrent ?? true;
       if (isHomeTop) {
         unawaited(_syncOriginalsAndPmCamera());
       }
+    } else if (state == AppLifecycleState.paused ||
+        state == AppLifecycleState.hidden ||
+        state == AppLifecycleState.detached) {
+      ExportQueueService.instance.setAppForeground(false);
     }
   }
 
@@ -146,7 +157,13 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
   String _currentCoreVersion() {
     if (widget.enableNativeBridge) {
       final v = PhotonBridge.instance.engineVersion();
-      if (AppUpdateService.normalizeVersion(v) != null) return v;
+      final direct = AppUpdateService.normalizeVersion(v);
+      if (direct != null) return direct;
+      final m = RegExp(r'v?(\d+\.\d+\.\d+)').firstMatch(v);
+      if (m != null) {
+        final extracted = AppUpdateService.normalizeVersion(m.group(1)!);
+        if (extracted != null) return extracted;
+      }
     }
     return _updateService.currentVersion;
   }
@@ -216,6 +233,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     await _reconcileLegacyCameraCacheItems();
     await _refreshOriginalAvailability();
     await _scanAndImportPmCameraPhotos();
+    await _syncExternalPmreProjectsAndValidate();
     await _syncMissingLightplateCovers();
   }
 
@@ -370,6 +388,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
         updated = await _importPathsWithProgress(
           newUris,
           binningPreference: _defaultBinning,
+          markAsPmCamera: true,
         );
       } catch (e) {
         debugPrint('PMCamera progress import fallback: $e');
@@ -377,6 +396,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
           newUris,
           binningPreference: _defaultBinning,
           generateThumbnails: widget.enableNativeBridge,
+          markAsPmCamera: true,
         );
       }
       if (!mounted) return;
@@ -556,6 +576,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     'hif',
     'arw',
     'dng',
+    'pmdng',
     'cr2',
     'cr3',
     'crw',
@@ -687,6 +708,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     List<String> paths, {
     required DefaultBinningPreference binningPreference,
     bool allowDuplicates = false,
+    bool markAsPmCamera = false,
   }) async {
     final genThumbs = widget.enableNativeBridge;
     if (paths.isEmpty || !mounted || (!genThumbs && paths.length <= 1)) {
@@ -695,6 +717,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
         binningPreference: binningPreference,
         generateThumbnails: genThumbs,
         allowDuplicates: allowDuplicates,
+        markAsPmCamera: markAsPmCamera,
       );
     }
 
@@ -715,6 +738,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
         binningPreference: binningPreference,
         generateThumbnails: genThumbs,
         allowDuplicates: allowDuplicates,
+        markAsPmCamera: markAsPmCamera,
         onProgress: (done, total, currentName) {
           progress.value = (done: done, total: total, name: currentName);
         },
@@ -822,8 +846,218 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     }
   }
 
+  Future<void> _syncExternalPmreProjectsAndValidate() async {
+    try {
+      if (widget.initialItems == null) {
+        final added = await LibraryStore.instance.syncExternalPmreProjects();
+        if (added > 0 && mounted) {
+          final reloaded = await LibraryStore.instance.loadAll();
+          if (mounted) {
+            setState(() => _items = reloaded);
+          }
+        }
+      }
+      final nextMissing = <String>{};
+      final nextCounts = <String, int>{};
+      for (final it in _items) {
+        if (!it.isProject) continue;
+        final proj = await LibraryStore.instance.loadRawEngineerProject(it);
+        if (proj == null) {
+          nextMissing.add(it.id);
+          continue;
+        }
+        nextCounts[it.id] = proj.plateCount;
+        final resolved = LibraryStore.instance.resolvePmrePlates(proj, _items);
+        if (resolved.missingFileNames.isNotEmpty) {
+          nextMissing.add(it.id);
+        }
+      }
+      if (mounted) {
+        setState(() {
+          _pmrePlateCounts
+            ..clear()
+            ..addAll(nextCounts);
+          for (final it in _items) {
+            if (!it.isProject) continue;
+            if (nextMissing.contains(it.id)) {
+              _missingOriginalIds.add(it.id);
+            } else {
+              _missingOriginalIds.remove(it.id);
+            }
+          }
+        });
+      }
+    } catch (e) {
+      debugPrint('PMRE sync/validate failed: $e');
+    }
+  }
+
+  bool _hasSelectedProject() {
+    for (final id in _selectedIds) {
+      for (final it in _items) {
+        if (it.id == id && it.isProject) return true;
+      }
+    }
+    return false;
+  }
+
+  bool _canLaunchRawEngineer() {
+    if (_selectedIds.isEmpty) return false;
+    final selectedItems = <PhotoLibraryItem>[];
+    for (final id in _selectedIds) {
+      for (final it in _items) {
+        if (it.id == id) {
+          selectedItems.add(it);
+          break;
+        }
+      }
+    }
+    if (selectedItems.isEmpty) return false;
+    final projects = selectedItems.where((it) => it.isProject).toList();
+    final plains = selectedItems.where((it) => !it.isProject).toList();
+    if (projects.isEmpty) {
+      return plains.isNotEmpty && plains.length <= kRawEngineerMaxPlates;
+    }
+    if (projects.length == 1 && plains.isNotEmpty) {
+      final existingCount = _pmrePlateCounts[projects.first.id] ?? 1;
+      return existingCount + plains.length <= kRawEngineerMaxPlates;
+    }
+    return false;
+  }
+
+  Future<void> _launchRawEngineerFromSelection() async {
+    if (!_canLaunchRawEngineer()) return;
+    final orderedSelected = <PhotoLibraryItem>[];
+    for (final id in _selectedIds) {
+      for (final it in _items) {
+        if (it.id == id) {
+          orderedSelected.add(it);
+          break;
+        }
+      }
+    }
+    final projects = orderedSelected.where((it) => it.isProject).toList();
+    final plains = orderedSelected.where((it) => !it.isProject).toList();
+    final l10n = AppLocalizations.of(context)!;
+
+    if (projects.length == 1) {
+      // Append selected plain images to the bottom of the selected .pmre project
+      final projItem = projects.first;
+      final loaded = await LibraryStore.instance.loadRawEngineerProject(projItem);
+      if (loaded == null || !mounted) return;
+      if (loaded.plateCount + plains.length > kRawEngineerMaxPlates) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text(l10n.rawEngineerMaxPlatesReached.replaceAll('10', '\$kRawEngineerMaxPlates'))),
+        );
+        return;
+      }
+      final extraPlates = <RePlateNode>[
+        for (int i = 0; i < plains.length; i++)
+          RePlateNode(
+            id: 'plate_${DateTime.now().microsecondsSinceEpoch}_$i',
+            name: plains[i].displayName,
+            sourceFileName: plains[i].displayName,
+            sourcePath: plains[i].sourcePath,
+            sourceItemId: plains[i].id,
+            quarterTurns: plains[i].document.print.quarterTurns,
+          ),
+      ];
+      final updatedProj = loaded.appendPlates(extraPlates);
+      _exitSelectionMode();
+      await _openRawEngineerProject(updatedProj, existingItemId: projItem.id, baselineProject: loaded);
+      return;
+    }
+
+    // Create a brand new .pmre project.
+    // The LAST-selected item (fluorescent green border) becomes Plate #1 determining canvas size!
+    final orderedPlains = List<PhotoLibraryItem>.from(plains);
+    if (orderedPlains.length > 1) {
+      final primary = orderedPlains.removeLast();
+      orderedPlains.insert(0, primary);
+    }
+    final now = DateTime.now();
+    final stamp =
+        '${now.year}${now.month.toString().padLeft(2, '0')}${now.day.toString().padLeft(2, '0')}_'
+        '${now.hour.toString().padLeft(2, '0')}${now.minute.toString().padLeft(2, '0')}${now.second.toString().padLeft(2, '0')}';
+    final plates = <RePlateNode>[
+      for (int i = 0; i < orderedPlains.length; i++)
+        RePlateNode(
+          id: 'plate_${now.microsecondsSinceEpoch}_$i',
+          name: orderedPlains[i].displayName,
+          sourceFileName: orderedPlains[i].displayName,
+          sourcePath: orderedPlains[i].sourcePath,
+          sourceItemId: orderedPlains[i].id,
+          quarterTurns: orderedPlains[i].document.print.quarterTurns,
+        ),
+    ];
+    final project = RawEngineerProject(
+      id: 'pmre_${now.millisecondsSinceEpoch}',
+      name: 'PM_RE_$stamp',
+      createdAtMs: now.millisecondsSinceEpoch,
+      updatedAtMs: now.millisecondsSinceEpoch,
+      nodes: plates,
+    );
+    _exitSelectionMode();
+    await _openRawEngineerProject(project, baselineProject: null);
+  }
+
+  Future<void> _openRawEngineerProject(
+    RawEngineerProject project, {
+    String? existingItemId,
+    RawEngineerProject? baselineProject,
+  }) async {
+    final l10n = AppLocalizations.of(context)!;
+    final resolved = LibraryStore.instance.resolvePmrePlates(project, _items);
+    if (resolved.missingFileNames.isNotEmpty) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('${l10n.rawEngineerMissingSource}: ${resolved.missingFileNames.join(', ')}')),
+        );
+      }
+      return;
+    }
+    final result = await Navigator.of(context).push<RawEngineerPageResult>(
+      MaterialPageRoute<RawEngineerPageResult>(
+        builder: (_) => RawEngineerPage(
+          initialProject: project,
+          resolvedPathsByPlateId: resolved.resolvedPaths,
+          existingLibraryItemId: existingItemId,
+          baselineProject: baselineProject,
+          onOpenForTest: !widget.enableNativeBridge,
+        ),
+      ),
+    );
+    if (!mounted) {
+      result?.assistPreviewImage?.dispose();
+      return;
+    }
+    if (widget.initialItems == null) {
+      final reloaded = await LibraryStore.instance.loadAll();
+      if (mounted) {
+        setState(() => _items = reloaded);
+      }
+    }
+    await _syncExternalPmreProjectsAndValidate();
+    if (result?.assistPreviewImage != null && mounted) {
+      await _openCamera(doubleExposureOverlayImage: result!.assistPreviewImage);
+    }
+  }
+
   Future<void> _openPhoto(PhotoLibraryItem item) async {
     final l10n = AppLocalizations.of(context)!;
+    if (item.isProject) {
+      final proj = await LibraryStore.instance.loadRawEngineerProject(item);
+      if (proj == null) {
+        if (mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(content: Text(l10n.rawEngineerMissingSource)),
+          );
+        }
+        return;
+      }
+      await _openRawEngineerProject(proj, existingItemId: item.id, baselineProject: proj);
+      return;
+    }
     await ExportQueueService.instance.waitForItemPrepared(item.id);
     if (!mounted) return;
     final latestIdx = _items.indexWhere((e) => e.id == item.id);
@@ -853,8 +1087,8 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     }
 
     var savedAnyChange = false;
-    await Navigator.of(context).push(
-      MaterialPageRoute<void>(
+    final ui.Image? doubleExposureOverlay = await Navigator.of(context).push<ui.Image>(
+      MaterialPageRoute<ui.Image>(
         builder: (_) => EditorPage(
           photoId: item.id,
           photoPath: item.sourcePath,
@@ -887,9 +1121,16 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
       ),
     );
 
-    if (!mounted) return;
+    if (!mounted) {
+      doubleExposureOverlay?.dispose();
+      return;
+    }
     if (savedAnyChange) {
       setState(() {});
+    }
+    if (doubleExposureOverlay != null) {
+      await _openCamera(doubleExposureOverlayImage: doubleExposureOverlay);
+      return;
     }
     await _syncOriginalsAndPmCamera();
   }
@@ -902,7 +1143,50 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
       _selectionMode = false;
       _selectedIds.clear();
       _clipboard = null;
+      _doubleExposurePrimaryItem = null;
     });
+  }
+
+  void _startDoubleExposurePick() {
+    if (_selectedIds.length != 1) return;
+    final primaryId = _selectedIds.first;
+    PhotoLibraryItem? primary;
+    for (final it in _items) {
+      if (it.id == primaryId) {
+        primary = it;
+        break;
+      }
+    }
+    if (primary == null) return;
+    HapticFeedback.selectionClick();
+    setState(() {
+      _doubleExposurePrimaryItem = primary;
+      _clipboard = null;
+      _selectedIds.clear();
+    });
+    _selectionVersion.value++;
+  }
+
+  Future<void> _completeDoubleExposurePick(PhotoLibraryItem secondary) async {
+    final primary = _doubleExposurePrimaryItem;
+    if (primary == null || !mounted) return;
+    _exitSelectionMode();
+    final merged = await Navigator.of(context).push<PhotoLibraryItem>(
+      MaterialPageRoute<PhotoLibraryItem>(
+        builder: (_) => DoubleExposureMergePage(
+          primaryItem: primary,
+          secondaryItem: secondary,
+          defaultBinning: _defaultBinning,
+          enableNativeBridge: widget.enableNativeBridge,
+        ),
+      ),
+    );
+    if (!mounted || merged == null) return;
+    setState(() {
+      _items.removeWhere((e) => e.id == merged.id);
+      _items.insert(0, merged);
+    });
+    await _openPhoto(merged);
   }
 
   void _selectAll() {
@@ -1167,11 +1451,15 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     }
   }
 
-  Future<void> _openCamera() async {
-    if (_cameraOpen) return;
+  Future<void> _openCamera({ui.Image? doubleExposureOverlayImage}) async {
+    if (_cameraOpen) {
+      doubleExposureOverlayImage?.dispose();
+      return;
+    }
     _cameraOpen = true;
     unawaited(SystemChrome.setPreferredOrientations(const [DeviceOrientation.portraitUp]));
     if (!mounted) {
+      doubleExposureOverlayImage?.dispose();
       _cameraOpen = false;
       return;
     }
@@ -1184,6 +1472,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
         pageBuilder: (ctx, anim, secAnim) => CameraPage(
           latestItem: latest,
           enableNativeCamera: widget.enableNativeCamera,
+          doubleExposureOverlayImage: doubleExposureOverlayImage,
           subpreviewFps: _cameraSubpreviewFps,
           swapPreviews: _swapCameraPreviews,
           onSubpreviewFpsChanged: (fps) {
@@ -1906,12 +2195,12 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                         builder: (context, _, _) => Row(
                           crossAxisAlignment: CrossAxisAlignment.center,
                           children: [
-                            // Left-aligned actions: Copy, Paste, Lightplate, Export
+                            // Left-aligned actions: Copy, Paste, Apply Lightplate
                             _buildTopIconBtn(
                               key: const ValueKey<String>('home_copy_edits_btn'),
                               icon: Icons.content_copy_outlined,
                               tooltip: l10n.copyEdits,
-                              onPressed: _selectedIds.length == 1 ? _copySelected : null,
+                              onPressed: (_selectedIds.length == 1 && !_hasSelectedProject()) ? _copySelected : null,
                               size: btnSize,
                               iconSize: btnIconSize,
                             ),
@@ -1920,7 +2209,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                               key: const ValueKey<String>('home_paste_edits_btn'),
                               icon: Icons.content_paste_outlined,
                               tooltip: l10n.pasteEdits,
-                              onPressed: (_clipboard != null && _selectedIds.isNotEmpty)
+                              onPressed: (_clipboard != null && _selectedIds.isNotEmpty && !_hasSelectedProject())
                                   ? _pasteToSelected
                                   : null,
                               size: btnSize,
@@ -1935,15 +2224,6 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                               size: btnSize,
                               iconSize: btnIconSize,
                             ),
-                            SizedBox(width: btnGap),
-                            _buildTopIconBtn(
-                              key: const ValueKey<String>('home_export_selected_btn'),
-                              icon: Icons.ios_share_outlined,
-                              tooltip: l10n.exportBtn,
-                              onPressed: _selectedIds.isNotEmpty ? _exportSelected : null,
-                              size: btnSize,
-                              iconSize: btnIconSize,
-                            ),
                             // Centered selection count
                             Expanded(
                               child: Center(
@@ -1952,7 +2232,9 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                                   child: FittedBox(
                                     fit: BoxFit.scaleDown,
                                     child: Text(
-                                      l10n.selectedCount(_selectedIds.length),
+                                      _doubleExposurePrimaryItem != null
+                                          ? l10n.doubleExposurePickSecondary
+                                          : l10n.selectedCount(_selectedIds.length),
                                       maxLines: 1,
                                       style: (isPortrait
                                               ? theme.textTheme.bodySmall
@@ -2050,87 +2332,178 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                               ? _buildEmptyState(l10n, theme)
                               : _buildPhotoGrid(l10n, theme, isPortrait: isPortrait),
                     ),
-                    // Bottom split bar: Photos (left) | Reference (right), shown on both Android & Windows
+                    // Bottom split bar: Photos | Reference normally; Raw Engineer | Export in multi-select
                     const SizedBox(height: 10),
                     SizedBox(
                       key: const ValueKey<String>('home_import_bar'),
                       height: 46,
                       child: BrushedMetalSurface(
                         borderRadius: BorderRadius.circular(10),
-                        child: Row(
-                          children: [
-                            Expanded(
-                              child: AppLongPressDetector(
-                                enableRightClickHold: false,
-                                behavior: HitTestBehavior.translucent,
-                                onLongPress: Platform.isAndroid
-                                    ? () => _importPhotos(forceFilePicker: true)
-                                    : null,
-                                child: Material(
-                                  color: Colors.transparent,
-                                  child: InkWell(
-                                    key: const ValueKey<String>('home_import_photos_btn'),
-                                    onTap: () => _importPhotos(),
-                                    borderRadius: const BorderRadius.horizontal(left: Radius.circular(10)),
-                                    child: Center(
-                                      child: Row(
-                                        mainAxisSize: MainAxisSize.min,
-                                        children: [
-                                          Icon(
-                                            Icons.add_photo_alternate_outlined,
-                                            size: 19,
-                                            color: theme.colorScheme.onSurface,
-                                          ),
-                                          const SizedBox(width: 6),
-                                          Text(
-                                            l10n.openFileBtn,
-                                            style: theme.textTheme.labelLarge?.copyWith(
-                                              color: theme.colorScheme.onSurface,
+                        child: _selectionMode
+                            ? ValueListenableBuilder<int>(
+                                valueListenable: _selectionVersion,
+                                builder: (context, _, _) {
+                                  final canRawEng = _canLaunchRawEngineer() &&
+                                      _doubleExposurePrimaryItem == null;
+                                  final canExport = _selectedIds.isNotEmpty &&
+                                      _doubleExposurePrimaryItem == null;
+                                  final rawColor = canRawEng
+                                      ? theme.colorScheme.onSurface
+                                      : theme.colorScheme.onSurface.withValues(alpha: 0.38);
+                                  final exportColor = canExport
+                                      ? theme.colorScheme.onSurface
+                                      : theme.colorScheme.onSurface.withValues(alpha: 0.38);
+                                  return Row(
+                                    children: [
+                                      Expanded(
+                                        child: Material(
+                                          color: Colors.transparent,
+                                          child: InkWell(
+                                            key: const ValueKey<String>('home_raw_engineer_btn'),
+                                            onTap: canRawEng ? _launchRawEngineerFromSelection : null,
+                                            borderRadius: const BorderRadius.horizontal(
+                                              left: Radius.circular(10),
+                                            ),
+                                            child: Center(
+                                              child: Row(
+                                                mainAxisSize: MainAxisSize.min,
+                                                children: [
+                                                  Icon(
+                                                    Icons.crop_square_rounded,
+                                                    size: 19,
+                                                    color: rawColor,
+                                                  ),
+                                                  const SizedBox(width: 6),
+                                                  Text(
+                                                    l10n.rawEngineer,
+                                                    style: theme.textTheme.labelLarge?.copyWith(
+                                                      color: rawColor,
+                                                    ),
+                                                  ),
+                                                ],
+                                              ),
                                             ),
                                           ),
-                                        ],
+                                        ),
+                                      ),
+                                      Container(
+                                        width: 1,
+                                        height: 22,
+                                        color: theme.dividerColor.withValues(alpha: 0.65),
+                                      ),
+                                      Expanded(
+                                        child: Material(
+                                          color: Colors.transparent,
+                                          child: InkWell(
+                                            key: const ValueKey<String>('home_export_selected_btn'),
+                                            onTap: canExport ? _exportSelected : null,
+                                            borderRadius: const BorderRadius.horizontal(
+                                              right: Radius.circular(10),
+                                            ),
+                                            child: Center(
+                                              child: Row(
+                                                mainAxisSize: MainAxisSize.min,
+                                                children: [
+                                                  Icon(
+                                                    Icons.ios_share_outlined,
+                                                    size: 18,
+                                                    color: exportColor,
+                                                  ),
+                                                  const SizedBox(width: 6),
+                                                  Text(
+                                                    l10n.exportBtn,
+                                                    style: theme.textTheme.labelLarge?.copyWith(
+                                                      color: exportColor,
+                                                    ),
+                                                  ),
+                                                ],
+                                              ),
+                                            ),
+                                          ),
+                                        ),
+                                      ),
+                                    ],
+                                  );
+                                },
+                              )
+                            : Row(
+                                children: [
+                                  Expanded(
+                                    child: AppLongPressDetector(
+                                      enableRightClickHold: false,
+                                      behavior: HitTestBehavior.translucent,
+                                      onLongPress: Platform.isAndroid
+                                          ? () => _importPhotos(forceFilePicker: true)
+                                          : null,
+                                      child: Material(
+                                        color: Colors.transparent,
+                                        child: InkWell(
+                                          key: const ValueKey<String>('home_import_photos_btn'),
+                                          onTap: () => _importPhotos(),
+                                          borderRadius: const BorderRadius.horizontal(
+                                            left: Radius.circular(10),
+                                          ),
+                                          child: Center(
+                                            child: Row(
+                                              mainAxisSize: MainAxisSize.min,
+                                              children: [
+                                                Icon(
+                                                  Icons.add_photo_alternate_outlined,
+                                                  size: 19,
+                                                  color: theme.colorScheme.onSurface,
+                                                ),
+                                                const SizedBox(width: 6),
+                                                Text(
+                                                  l10n.openFileBtn,
+                                                  style: theme.textTheme.labelLarge?.copyWith(
+                                                    color: theme.colorScheme.onSurface,
+                                                  ),
+                                                ),
+                                              ],
+                                            ),
+                                          ),
+                                        ),
                                       ),
                                     ),
                                   ),
-                                ),
-                              ),
-                            ),
-                            Container(
-                              width: 1,
-                              height: 22,
-                              color: theme.dividerColor.withValues(alpha: 0.65),
-                            ),
-                            Expanded(
-                              child: Material(
-                                color: Colors.transparent,
-                                child: InkWell(
-                                  key: const ValueKey<String>('home_import_ref_btn'),
-                                  onTap: _importReference,
-                                  borderRadius: const BorderRadius.horizontal(right: Radius.circular(10)),
-                                  child: Center(
-                                    child: Row(
-                                      mainAxisSize: MainAxisSize.min,
-                                      children: [
-                                        Icon(
-                                          Icons.auto_awesome_outlined,
-                                          size: 18,
-                                          color: theme.colorScheme.onSurface,
+                                  Container(
+                                    width: 1,
+                                    height: 22,
+                                    color: theme.dividerColor.withValues(alpha: 0.65),
+                                  ),
+                                  Expanded(
+                                    child: Material(
+                                      color: Colors.transparent,
+                                      child: InkWell(
+                                        key: const ValueKey<String>('home_import_ref_btn'),
+                                        onTap: _importReference,
+                                        borderRadius: const BorderRadius.horizontal(
+                                          right: Radius.circular(10),
                                         ),
-                                        const SizedBox(width: 6),
-                                        Text(
-                                          l10n.openSampleRiceBtn,
-                                          style: theme.textTheme.labelLarge?.copyWith(
-                                            color: theme.colorScheme.onSurface,
+                                        child: Center(
+                                          child: Row(
+                                            mainAxisSize: MainAxisSize.min,
+                                            children: [
+                                              _BarcodeGlyphIcon(
+                                                key: const ValueKey<String>('home_import_ref_barcode_icon'),
+                                                size: 18,
+                                                color: theme.colorScheme.onSurface,
+                                              ),
+                                              const SizedBox(width: 6),
+                                              Text(
+                                                l10n.openSampleRiceBtn,
+                                                style: theme.textTheme.labelLarge?.copyWith(
+                                                  color: theme.colorScheme.onSurface,
+                                                ),
+                                              ),
+                                            ],
                                           ),
                                         ),
-                                      ],
+                                      ),
                                     ),
                                   ),
-                                ),
+                                ],
                               ),
-                            ),
-                          ],
-                        ),
                       ),
                     ),
                     if (widget.showCameraBarOverride ?? Platform.isAndroid) ...[
@@ -2230,6 +2603,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
   }
 
   void _startSlideSelection(int idx, PhotoLibraryItem item) {
+    if (_doubleExposurePrimaryItem != null) return;
     final isCopySource = _selectionMode && _clipboard?.sourceItemId == item.id;
     if (isCopySource) return;
     if (!_selectionMode) {
@@ -2347,6 +2721,8 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
           itemBuilder: (context, idx) {
             final item = _items[idx];
             final isCopySource = _selectionMode && _clipboard?.sourceItemId == item.id;
+            final isDePrimary = _selectionMode && _doubleExposurePrimaryItem?.id == item.id;
+            final isLockedSource = isCopySource || isDePrimary;
             final isMissing = _missingOriginalIds.contains(item.id);
             final thumbPath = item.thumbnailPath;
 
@@ -2379,7 +2755,14 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                     )
                   else
                     placeholder,
-                  if (item.isRaw)
+                  if (item.isProject)
+                    Positioned(
+                      key: ValueKey<String>('home_pmre_dot_${item.id}'),
+                      left: 8,
+                      bottom: 8,
+                      child: const GlowDotAsset.yellow(coreSize: 8.0, glowSize: 28.0),
+                    )
+                  else if (item.isRaw)
                     Positioned(
                       key: ValueKey<String>('home_raw_dot_${item.id}'),
                       left: 8,
@@ -2393,19 +2776,21 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                       valueListenable: ExportQueueService.instance.pendingItemIds,
                       builder: (context, pendingIds, _) {
                         final inQueue = pendingIds.contains(item.id);
-                        if (!inQueue && !item.capturedByCamera) {
+                        if (!inQueue && !item.capturedByCamera && !item.isProject) {
                           return const SizedBox.shrink();
                         }
-                        return KeyedSubtree(
-                          key: ValueKey<String>('home_camera_dot_${item.id}'),
-                          child: inQueue
-                              ? const BreathingGlowDot.red(coreSize: 8.0, glowSize: 28.0)
-                              : const GlowDotAsset.red(coreSize: 8.0, glowSize: 28.0),
+                        return RepaintBoundary(
+                          child: KeyedSubtree(
+                            key: ValueKey<String>('home_camera_dot_${item.id}'),
+                            child: inQueue
+                                ? const BreathingGlowDot.red(coreSize: 8.0, glowSize: 28.0)
+                                : const GlowDotAsset.red(coreSize: 8.0, glowSize: 28.0),
+                          ),
                         );
                       },
                     ),
                   ),
-                  if (isCopySource)
+                  if (isLockedSource)
                     Positioned(
                       top: 6,
                       left: 6,
@@ -2429,9 +2814,18 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
               key: ValueKey<String>('home_photo_detector_${item.id}'),
               onTap: () {
                 if (_selectionMode) {
-                  if (isCopySource) return;
+                  if (_doubleExposurePrimaryItem != null) {
+                    if (isDePrimary) return;
+                    unawaited(_completeDoubleExposurePick(item));
+                    return;
+                  }
+                  if (isLockedSource) return;
                   if (_selectedIds.contains(item.id)) {
                     _selectedIds.remove(item.id);
+                    if (_selectedIds.isEmpty) {
+                      _exitSelectionMode();
+                      return;
+                    }
                   } else {
                     _selectedIds.add(item.id);
                   }
@@ -2446,45 +2840,64 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
               onLongPressCancel: _endSlideSelection,
               child: Opacity(
                 key: ValueKey<String>('home_photo_opacity_${item.id}'),
-                opacity: isCopySource ? 0.38 : (isMissing ? 0.42 : 1.0),
+                opacity: isLockedSource ? 0.38 : (isMissing ? 0.42 : 1.0),
                 child: ValueListenableBuilder<int>(
                   valueListenable: _selectionVersion,
                   child: staticContent,
                   builder: (context, _, child) {
                     final isSel = _selectedIds.contains(item.id);
-                    return Card(
-                      key: ValueKey<String>('home_photo_card_${item.id}'),
-                      elevation: 0,
-                      clipBehavior: Clip.antiAlias,
-                      color: theme.colorScheme.surfaceContainerHighest.withValues(alpha: 0.22),
-                      shape: RoundedRectangleBorder(
+                    final isLastSel = isSel && _selectedIds.isNotEmpty && _selectedIds.last == item.id;
+                    final isLight = theme.brightness == Brightness.light;
+                    const Color selGreen = Color(0xFF22E58B);
+                    final Color selSecondary =
+                        isLight ? const Color(0xFFFF2A3B) : const Color(0xFFFFFFFF);
+                    final Color selSecondaryGlow =
+                        isLight ? const Color(0x99FF2A3B) : const Color(0x99FFFFFF);
+                    final Color borderColor = isLastSel
+                        ? selGreen
+                        : isSel
+                            ? selSecondary
+                            : theme.dividerColor;
+                    return DecoratedBox(
+                      decoration: BoxDecoration(
                         borderRadius: BorderRadius.circular(6),
-                        side: BorderSide(
-                          color: isSel ? theme.colorScheme.primary : theme.dividerColor,
-                          width: isSel ? 2.2 : 1.0,
-                        ),
-                      ),
-                      child: Stack(
-                        fit: StackFit.expand,
-                        children: [
-                          ?child,
-                          if (_selectionMode && !isCopySource)
-                            Positioned(
-                              top: 6,
-                              right: 6,
-                              child: CircleAvatar(
-                                radius: 12,
-                                backgroundColor: isSel
-                                    ? theme.colorScheme.primary
-                                    : Colors.black.withValues(alpha: 0.55),
-                                child: Icon(
-                                  isSel ? Icons.check : Icons.circle_outlined,
-                                  size: 14,
-                                  color: const Color(0xFFE4E4E4),
+                        boxShadow: isLastSel
+                            ? const [
+                                BoxShadow(
+                                  color: Color(0xAA22E58B),
+                                  blurRadius: 10,
+                                  spreadRadius: 0.6,
                                 ),
-                              ),
-                            ),
-                        ],
+                              ]
+                            : isSel
+                                ? [
+                                    BoxShadow(
+                                      color: selSecondaryGlow,
+                                      blurRadius: 8,
+                                      spreadRadius: 0.4,
+                                    ),
+                                  ]
+                                : null,
+                      ),
+                      child: Card(
+                        key: ValueKey<String>('home_photo_card_${item.id}'),
+                        margin: EdgeInsets.zero,
+                        elevation: 0,
+                        clipBehavior: Clip.antiAlias,
+                        color: theme.colorScheme.surfaceContainerHighest.withValues(alpha: 0.22),
+                        shape: RoundedRectangleBorder(
+                          borderRadius: BorderRadius.circular(6),
+                          side: BorderSide(
+                            color: borderColor,
+                            width: isLastSel ? 2.2 : (isSel ? 1.8 : 1.0),
+                          ),
+                        ),
+                        child: Stack(
+                          fit: StackFit.expand,
+                          children: [
+                            ?child,
+                          ],
+                        ),
                       ),
                     );
                   },
@@ -2586,4 +2999,63 @@ class _VersionDownloadButton extends StatelessWidget {
       ),
     );
   }
+}
+class _BarcodeGlyphIcon extends StatelessWidget {
+  const _BarcodeGlyphIcon({
+    super.key,
+    required this.size,
+    required this.color,
+  });
+
+  final double size;
+  final Color color;
+
+  @override
+  Widget build(BuildContext context) {
+    return SizedBox(
+      width: size,
+      height: size,
+      child: CustomPaint(
+        painter: _BarcodeGlyphPainter(color: color),
+      ),
+    );
+  }
+}
+
+class _BarcodeGlyphPainter extends CustomPainter {
+  const _BarcodeGlyphPainter({required this.color});
+
+  final Color color;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final paint = Paint()
+      ..color = color
+      ..style = PaintingStyle.fill;
+    final top = size.height * 0.16;
+    final bottom = size.height * 0.84;
+    final h = bottom - top;
+    // Varying-width vertical bars resembling a crisp barcode glyph.
+    const bars = <(double, double)>[
+      (0.06, 0.11),
+      (0.24, 0.07),
+      (0.37, 0.14),
+      (0.58, 0.08),
+      (0.72, 0.07),
+      (0.84, 0.10),
+    ];
+    for (final (xFrac, wFrac) in bars) {
+      canvas.drawRRect(
+        RRect.fromRectAndRadius(
+          Rect.fromLTWH(size.width * xFrac, top, size.width * wFrac, h),
+          const Radius.circular(0.6),
+        ),
+        paint,
+      );
+    }
+  }
+
+  @override
+  bool shouldRepaint(covariant _BarcodeGlyphPainter oldDelegate) =>
+      oldDelegate.color != color;
 }

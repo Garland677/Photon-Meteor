@@ -8,6 +8,7 @@ import 'package:flutter/services.dart';
 import '../services/camera_auto_calibrator.dart';
 import '../services/camera_bridge.dart';
 import '../services/camera_lens_calibration_store.dart';
+import '../services/storage_service.dart';
 import '../widgets/brushed_metal_surface.dart';
 import '../widgets/glow_assets.dart';
 import '../widgets/tactile_ruler_slider.dart';
@@ -391,6 +392,8 @@ class _LensCalibrationPageState extends State<LensCalibrationPage> with WidgetsB
     final reportBuf = StringBuffer();
     final recommendedSlots = <CustomLensSlot>[];
     final summaryRows = <Map<String, dynamic>>[];
+    final debugBundlePaths = <String>[];
+    var debugDiagJson = '';
 
     try {
       if (widget.enableNativeCamera && Platform.isAndroid) {
@@ -414,11 +417,14 @@ class _LensCalibrationPageState extends State<LensCalibrationPage> with WidgetsB
           initialCandidates: candidates.isNotEmpty ? candidates : null,
           existingSlots: _slots,
           autoApply: false,
+          keepDebugBundle: true,
           settleDelay: const Duration(milliseconds: 550),
         );
         recommendedSlots.addAll(calibRes.recommendedSlots);
         summaryRows.addAll(calibRes.summaryRows);
         reportBuf.write(calibRes.report);
+        debugBundlePaths.addAll(calibRes.debugBundlePaths);
+        debugDiagJson = calibRes.debugDiagJson;
       } else {
         // Non-native / widget-test path
         reportBuf.writeln('=== Photon Meteor Full Auto-Optimization & Diagnostics ===');
@@ -458,17 +464,45 @@ class _LensCalibrationPageState extends State<LensCalibrationPage> with WidgetsB
 
     var fullReport = reportBuf.toString();
     if (widget.enableNativeCamera && Platform.isAndroid) {
+      final ts = DateTime.now().toIso8601String().replaceAll(RegExp(r'[:.T-]'), '').substring(0, 14);
+      final savedNotes = <String>[];
       try {
-        final ts = DateTime.now().toIso8601String().replaceAll(RegExp(r'[:.T-]'), '').substring(0, 14);
         final saveRes = await CameraBridge.instance.saveDiagnosticsReport(
           report: fullReport,
           fileName: 'camera_auto_calib_$ts.txt',
         );
         final savedFn = saveRes?['fileName']?.toString();
         if (savedFn != null && savedFn.isNotEmpty) {
-          fullReport = 'Saved to PMCamera/$savedFn\n\n$fullReport';
+          savedNotes.add('Saved text report: PMCamera/$savedFn');
         }
       } catch (_) {}
+      // Round 110: Automatically export complete HDR raw+merged debug ZIP alongside text report
+      if (debugBundlePaths.isNotEmpty || debugDiagJson.isNotEmpty) {
+        try {
+          final zipRes = await CameraBridge.instance.saveDebugBundleZip(
+            filePaths: debugBundlePaths,
+            reportText: fullReport,
+            diagJson: debugDiagJson,
+            fileName: 'pm_hdr_debug_$ts.zip',
+          );
+          if (zipRes?['ok'] == true) {
+            final loc = zipRes?['location']?.toString() ?? 'Downloads/PhotonMeteor/pm_hdr_debug_$ts.zip';
+            final mb = (((zipRes?['bytes'] as num?)?.toDouble() ?? 0.0) / (1024 * 1024)).toStringAsFixed(1);
+            savedNotes.add('Saved HDR Debug ZIP (${zipRes?['fileCount'] ?? 0} files, ${mb}MB): $loc');
+          } else if (zipRes?['error'] != null) {
+            savedNotes.add('HDR Debug ZIP export failed: ${zipRes?['error']}');
+          }
+        } catch (e) {
+          savedNotes.add('HDR Debug ZIP export exception: $e');
+        } finally {
+          for (final bp in debugBundlePaths) {
+            StorageService.deleteCameraCaptureCacheFile(bp);
+          }
+        }
+      }
+      if (savedNotes.isNotEmpty) {
+        fullReport = '${savedNotes.join('\n')}\n\n$fullReport';
+      }
       if (mounted && originalIndex >= 0 && originalIndex < _slots.length) {
         unawaited(_testSlotSafely(_slots[originalIndex]));
       }

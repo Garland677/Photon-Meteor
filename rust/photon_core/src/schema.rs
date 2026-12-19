@@ -568,11 +568,19 @@ impl Default for ChromogenicLayer {
     }
 }
 
+fn default_scattering_threshold() -> f32 {
+    0.50
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct FilterLayer {
     pub filter_curve: Curve1D,
     pub scattering: f32,
+    /// Relative luminance threshold in `[0.0, 1.0]` mapped across the image's effective log-EV span.
+    /// Defaults to `0.50` so optical scattering naturally targets bright highlights with a soft knee.
+    #[serde(default = "default_scattering_threshold")]
+    pub scattering_threshold: f32,
     pub reflection: f32,
 }
 
@@ -581,6 +589,7 @@ impl Default for FilterLayer {
         Self {
             filter_curve: Curve1D::flat_zero_wavelength(),
             scattering: 0.0,
+            scattering_threshold: default_scattering_threshold(),
             reflection: 0.0,
         }
     }
@@ -698,7 +707,7 @@ impl Default for PrintParams {
         Self {
             auto_exposure_mode: AutoExposureMode::SceneAverage,
             exposure_ev: 0.0,
-            dynamic_range_stops: 11.0,
+            dynamic_range_stops: 12.0,
             resolution_scale: 1.0,
             sensor_size: 1.0,
             sensor_offset_x: 0.0,

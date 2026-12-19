@@ -3,7 +3,7 @@
   <h1>Photon Meteor (光子流星)</h1>
   <p><strong>Forward Physical-Spectral Photo Grading Pipeline &amp; RAW Camera for Android &amp; Windows</strong></p>
   <p>
-    <img alt="Version" src="https://img.shields.io/badge/version-1.2.3-blue.svg" />
+    <img alt="Version" src="https://img.shields.io/badge/version-1.3.0-blue.svg" />
     <img alt="License" src="https://img.shields.io/badge/License-CC%20BY--NC--SA%204.0-lightgrey.svg" />
     <img alt="Platforms" src="https://img.shields.io/badge/Platforms-Android%20(arm64)%20%7C%20Windows%20(x64)-success.svg" />
   </p>
@@ -35,7 +35,7 @@ flowchart TD
     subgraph D ["Imaging Stage: Lightplate & Style Tools"]
         direction TB
         D0["Lightplate Global (Energy Curve, 3-32 EV Dynamic Range, Style Tools Stack)"]
-        D1["Filter Layer (Filter Absorption Curve, 4-Level Moffat Scattering, Reflection)"]
+        D1["Filter Layer (Color Filter Curve, 4-Level Moffat Scattering, Reflection)"]
         D2["Chromogenic Layer (Sources W, Sensitivity Curve, Absorption, Stray-Light Screening)"]
         D3["Photochemical Inhibition (Self / Adjacent / Cross, V-DIR, 6-Band Texture Activation)"]
         D4["Virtual Laser Output (Merged A/B Dual Curves, Output Softness, Gain 0-4.0)"]
@@ -46,13 +46,17 @@ flowchart TD
     F --> G["Background Export Queue (JPG / PNG / 8 & 16-bit TIFF / Ultra HDR GainMap JPG)"]
 ```
 
-### Built-in Lightplate Presets (v1.2.3)
-Photon Meteor ships with 5 built-in Style-type lightplates ready for grading and live Camera2 preview:
+### Built-in Lightplate Presets (v1.3.0)
+Photon Meteor ships with 9 built-in Style-type lightplates ready for grading and live Camera2 preview:
 - **Natural (`自然`)**: Neutral, color-accurate spectral baseline.
 - **Film (`胶片`)**: Classic balanced contrast and restrained inter-layer chromatic inhibition.
-- **Tomato soup (`番茄汤`)**: Warm, vibrant, present-tense tonality with gently lifted blacks.
-- **Indika (`印蒂卡`)**: Cool, austere snow-world baseline paired with restrained warm skin-tone contrast.
-- **Glass Room (`玻璃房`)**: Clean, transparent, crystalline light transmission with faithful clarity.
+- **Cold Water (`冷水`)**: The present moment rinsed once in clear water—slightly cool to the touch; things seem cleaner, yet nothing seems to have changed at all. You rinse it a second time: what was old remains old, and what was new remains new.
+- **Glass Room (`玻璃房`)**: Clean, clear, and solid. A glass room does nothing except let light pass through. Yet purity itself is moving—you know there is no impurity in that light and shadow, and what you see is real, just as you imagined…
+- **Shy (`害羞`)**: Like growing young again, or an allergy to the atmosphere itself. Skin turns fair with a rosy blush, the world becomes impossibly delicate, and the moment blood rushes to your head, everything feels different.
+- **Evening Breeze (`傍晚的风`)**: Before the sun has set, traffic begins to swell. People finished with work and school crowd the streets while the afterglow of dusk squeezes through the gaps between passersby and leaves. A gentle breeze brushes past, mingling memories of yesterday with life in the present.
+- **Tomato soup (`番茄汤`)**: A vibrant tomato character that deliberately avoids a cold, sour edge—it is warm tomato soup. Blacks are gently lifted while preserving an immediate, present-tense contrast so the image never slips into a "fond memory of the past." Inside Tomato soup, warmth and beauty belong firmly to the present, rushing toward you from the photograph rather than fading away.
+- **Gold Leaf (`金箔`)**: A sheet of gold leaf laid across the negative—everything you see looks dusted in gold powder, shimmering with light. You know nothing has actually turned into gold, yet you forget that fact and sink into the illusory beauty the gold leaf brings.
+- **Indika (`印蒂卡`)**: Named after the game of the same title. Indika is a nun who seizes an errand delivering a letter to escape the monastery that bound her spirit—only to discover along the road to freedom that love walks beside death, and freedom is bound to sin. The grade preserves that cold, austere snow-bound world while shaping skin tones with an ascetic heat—just like Indika herself.
 
 ### Acknowledgments & Scientific References
 Photon Meteor builds upon established research across spectral rendering, burst photography, image filtering, and color science (all compute kernels and pipelines are independently implemented in Rust/WGSL/Dart):
@@ -105,7 +109,7 @@ Defines how incident spectra interact with the Lightplate stack, global lightpla
 | **Assemble (`拼装`)** | Converts the Sense & Style stack into an editable stack of Chromogenic Layers (fitting 129-point stacked curves into clean draggable control points). |
 | **Total Source Coverage (`总来源波长覆盖`)** | Persistent spectral bar showing the true absorption utilization of all visible Chromogenic Layers. |
 | **Energy Curve (`能量曲线`)** | Global `EV -> EV` PCHIP energy curve applied prior to spectral upsampling (defaults to 3 control points; packaged with the lightplate). |
-| **Dynamic Range (EV) (`宽容度 (档位)`)** | Controls highlight shoulder roll-off and contrast latitude (`3.0–32.0 EV`, default `11.0 EV`) of the Virtual Ideal Sensor; packaged with the lightplate. |
+| **Dynamic Range (EV) (`宽容度 (档位)`)** | Controls highlight shoulder roll-off and contrast latitude (`3.0–32.0 EV`, default `12.0 EV`) of the Virtual Ideal Sensor; packaged with the lightplate. |
 | **Style Cards (`风格0`, `风格1`, …)** | Unified fast-grading cards prior to assembly (long-press the eye icon to preview up to that card):<br>• **Eyedropper (`吸管工具`)**: Samples wavelength & luminance EV directly from the unstyled sensitized render via a 2× loupe.<br>• **Wavelength (`波长选择`)**: Composite range slider with toggleable asymmetric left/right tolerances & softness.<br>• **Purify Strength (`纯化强度`)**: Cooperatively optimizes absorption and stray-light tolerance under D65 white-balance lock.<br>• **Vividness / Fade Control (`显色控制 / 褪色控制`)**: Dual sliders (strength + color bias) regulating inter-layer and self-inhibition with optional hue pull.<br>• **Texture Control (`纹理控制`)**: Frequency-selective texture curve driving underlying Chromogenic **Texture Activation** at the chosen wavelength.<br>• **Luminance (`明度选择`)**: Asymmetric range slider dynamically anchored to the photo's real EV span.<br>• **Color Enhance (`色彩增强`)**: Luminance-preserving complementary color boost/attenuation.<br>• **Color Warp (`色彩扭曲`)**: Circular hue rotation (`-180°` to `+180°`) free of rainbow wrap banding. |
 | **Temporary / Packaged Lightplates** | **Temporary** snapshots save in-session states; **Packaged Lightplates** distinguish **Style-type** (un-assembled Sense + Style stack) and **Imaging-type** (assembled layer stack), embedding lossless metadata into **PNG files with customizable cover previews** (backward-compatible with `.pm` files) stored under `Lightplates/`. |
 
@@ -127,8 +131,8 @@ Defines how incident spectra interact with the Lightplate stack, global lightpla
 #### C. Filter Layer (`滤镜层`)
 | Term | Meaning |
 | :--- | :--- |
-| **Filter Absorption Curve (`滤色吸收曲线`)** | `Wavelength -> Attenuation` curve (`380–780 nm`) acting as a pure optical color filter. |
-| **Scattering (`散射`)** | 4-level heavy-tailed Moffat optical bloom/halation without blurring fine edges. |
+| **Color Filter Curve (`滤色曲线`)** | `Wavelength -> Emphasis` curve (`380–780 nm`) controlling emphasized colors rather than directly defining filtered-out wavelengths. |
+| **Scattering (`散射`)** | 4-level heavy-tailed Moffat optical bloom/halation with a relative-luminance threshold (`0.0–1.0`, default `0.50`) to target bright highlights smoothly without blurring fine edges. |
 | **Reflection (`反射`)** | Internal optical back-reflection flare across the filter plane. |
 
 ### 2.3 Projection (`投影`)
@@ -136,7 +140,7 @@ Models the **Virtual Ideal Sensor** geometry, exposure trim, color encoding, and
 
 | Term | Meaning |
 | :--- | :--- |
-| **Auto Exposure Calibration (`自动曝光标定`)** | **Average Metering (`平均测光`)** (default) or **Follow Restore (`沿用还原`)**. |
+| **Auto Exposure Calibration (`自动曝光标定`)** | **Lock Original (`锁定原始`)** (default) or **Follow Restore (`沿用还原`)**. |
 | **Projection Exposure (EV) (`投影曝光 (EV)`)** | Virtual sensor exposure trim (`-5.0` to `+5.0 EV`). |
 | **Crop & Orientation (`裁切与方向旋转`)** | Interactive free/aspect-locked **Crop (`裁切`)**, arbitrary **Rotation (`旋转角度`)**, and quick **Rotate Left/Right 90° (`左旋/右旋 90°`)**. |
 | **Distortion Correction (`畸变矫正强度`)** | Radial/tangential lens distortion correction (`0.0–1.0`) from embedded camera profiles (Sony ARW `0x7037` & Adobe DNG `WarpRectilinear`). |
@@ -145,18 +149,22 @@ Models the **Virtual Ideal Sensor** geometry, exposure trim, color encoding, and
 
 ---
 
-## 3. Android Pro Camera, Library & In-App Updates
+## 3. Raw Engineer, Android Pro Camera, Library & In-App Updates
 
-### Android Camera2 RAW Camera
+### Raw Engineer (`底片工程`) & Double Exposure Assist
+- **Layered Multi-Exposure Compositing**: Multi-select photos on Home to create a **Raw Engineer** project (up to 50 plates and 3-level nested groups). Arrange plates with transform/flip controls, adjust per-plate Energy Curves, apply **Group Filters (`组滤镜`)**, paint interactive **Cutout (`镂空`)** masks with feather & directional gradient, and export merged 32-bit float `.pmdng` negatives in the background to `PMCamera/`.
+- **Double Exposure Assist Camera**: Launch the double-exposure assist viewfinder directly from the Editor preview to align live shots against your current grade.
+
+### Android Camera2 RAW & HDR Camera
 - **Live Lightplate Sub-Preview & Spectral Ribbon**: Shoot RAW with real-time Lightplate rendering, adjust Style lightplate parameters directly via the live spectral ribbon, click the sub-preview to toggle **left/right-handed layout**, and **long-press any lightplate card** to set it as the camera default.
-- **Full Manual & Flash Controls**: Multi-lens switching, exact **Shutter / ISO / EV** exposure linkage, **split AF/AE lock** (tap for temporary lock, long-press for permanent lock), dedicated **Flash button** (pre-meters AF/AE before capture; tap main preview to re-meter), and hardware volume-key shutter.
-- **Multi-Frame Burst HDR Merging**: Powered by an independent Rust implementation of **Hasinoff et al. (SIGGRAPH Asia 2016)** pyramid alignment + 8×8 DCT fusion for extended dynamic range and clean shadows.
+- **Full Manual, Flash & Front Screen Fill-Light**: Multi-lens switching, exact **Shutter / ISO / EV** exposure linkage, **split AF/AE lock** (tap for temporary lock, long-press for permanent lock), dedicated **Flash button** (pre-meters AF/AE before capture; also activates **front screen fill-light** on front-facing cameras), per-shot capture haptics, and hardware volume-key shutter.
+- **Multi-Frame Burst HDR & 32-Bit `.pmdng` Synthesis**: Powered by an independent Rust implementation of **Hasinoff et al. (SIGGRAPH Asia 2016)** pyramid alignment + 8×8 DCT fusion, outputting 32-bit IEEE float `.pmdng` negatives under `PMCamera/`. For JPEG-only sensors with HDR enabled, bracketed captures are merged into high-bit-depth `.pmdng` negatives for full spectral grading.
 - **Export Pixels & Camera Reset**: Choose **None / Half / Full** automatic post-capture export resolution (disable auto-export for maximum burst speed), or reset camera settings to defaults while preserving lens calibration profiles.
 - **Auto Lens Calibration & Diagnostics**: Built-in **Lens Calibration** tool (`LensCalibrationPage`) probes and calibrates per-lens white balance, tone parity, capture latency, and distortion opcodes, plus unified Debug diagnostic export.
   > **Device Compatibility Note**: The camera pipeline has been tested primarily on select Samsung, Xiaomi, and vivo devices; behavior on all Android models (especially some non-Qualcomm SoCs) cannot be guaranteed due to OEM Camera2 HAL differences. Please attach the calibrated Debug diagnostic report when reporting camera issues.
 
 ### Non-Destructive Library, File Workflow & In-App Updater
-- **Non-Destructive Library & `PMCamera` Auto-Import**: Imports `RAW/DNG`, `HEIC/HEIF`, `JPG/PNG/TIFF`, and Android system share intents without copying originals. Photos placed in `PMCamera/` are auto-imported on Home launch/resume: **green indicator dot** = RAW file, **red indicator dot** = `PMCamera` source *(deleting a red-dot item deletes the `PMCamera` file; for other photos, deleting only removes edit records and preserves originals)*.
+- **Non-Destructive Library & Unified Storage**: Imports `RAW/DNG/.pmdng`, `HEIC/HEIF`, `JPG/PNG/TIFF`, and Android system share intents without copying originals. On Windows, project files and exported images are stored cleanly together inside your configured export directory. Photos placed in `PMCamera/` are auto-imported on Home launch/resume: **green indicator dot** = RAW/`.pmdng` file, **red indicator dot** = `PMCamera` source *(deleting a red-dot item deletes the `PMCamera` file; for other photos, deleting only removes edit records and preserves originals)*.
 - **Android Launcher Shortcut & Bilingual App Name**: Includes a **Camera** app icon shortcut on Android and automatically switches the launcher app name between `光子流星` and `Photon Meteor` based on system language.
 - **In-App GitHub Version Selector & Updater**: Checks GitHub Releases (with multi-mirror fallback), lets you inspect release notes and install any release version directly inside Settings—launching APK installation on Android or silent background self-update & restart on Windows.
 
@@ -191,9 +199,9 @@ copy app\android\key.properties.example app\android\key.properties
 .\scripts\package_release.ps1 -Target android -AllowDebugReleaseSigning
 ```
 
-Packaged outputs are placed in `dist/v1.2.3/`:
-- `Photon-Meteor-v1.2.3-android-arm64.apk`
-- `Photon-Meteor-v1.2.3-windows-x64.zip` (extract and run `photon_meteor.exe`)
+Packaged outputs are placed in `dist/v1.3.0/`:
+- `Photon-Meteor-v1.3.0-android-arm64.apk`
+- `Photon-Meteor-v1.3.0-windows-x64.zip` (extract and run `photon_meteor.exe`)
 - `SHA256SUMS.txt`
 
 ---

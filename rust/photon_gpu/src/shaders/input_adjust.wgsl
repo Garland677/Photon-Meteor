@@ -19,7 +19,7 @@ struct InputUniforms {
 @group(0) @binding(5) var<storage, read> luma_curve_lut: array<f32>;
 
 fn rec2020_luma(c: vec3<f32>) -> f32 {
-    return max(0.26270021 * c.r + 0.67799807 * c.g + 0.05930172 * c.b, 1e-6);
+    return max(0.26270021 * c.r + 0.67799807 * c.g + 0.05930172 * c.b, 1e-9);
 }
 
 fn eval_luma_curve_tangent(x: f32) -> f32 {
@@ -139,53 +139,57 @@ fn apply_input_tone(@builtin(global_invocation_id) gid: vec3<u32>) {
 
     let hi = u.dims_exp_hi.w;
     let sh = u.sh_curve.x;
+    let use_guide = u.blur.x > 0.5;
 
+    // 1. Macro highlight / shadow local exposure offset on the edge-preserving guided base
+    //    (guided filter runs strictly for highlights/shadows sliders, never for the energy curve).
     var recovered_log = log_y;
     if (abs(hi) > 1e-4 || abs(sh) > 1e-4) {
-        var ab = vec2<f32>(0.0, log_y);
-        let sub_w = u32(u.blur.z);
-        let sub_h = u32(u.blur.w);
-        if (sub_w > 0u && sub_h > 0u) {
-            // Fast Guided Filter (ECCV 2015): fixed-scale 4x center-aligned bilinear sample of (a, b)
-            let fx = clamp((f32(gid.x) + 0.5) * 0.25 - 0.5, 0.0, f32(sub_w - 1u));
-            let fy = clamp((f32(gid.y) + 0.5) * 0.25 - 0.5, 0.0, f32(sub_h - 1u));
-            let x0 = u32(floor(fx));
-            let y0 = u32(floor(fy));
-            let x1 = min(x0 + 1u, sub_w - 1u);
-            let y1 = min(y0 + 1u, sub_h - 1u);
-            let tx = fx - f32(x0);
-            let ty = fy - f32(y0);
-            let r0 = y0 * sub_w;
-            let r1 = y1 * sub_w;
-            let v00 = guide_a[r0 + x0];
-            let v10 = guide_a[r0 + x1];
-            let v01 = guide_a[r1 + x0];
-            let v11 = guide_a[r1 + x1];
-            let top = v00 + (v10 - v00) * tx;
-            let bot = v01 + (v11 - v01) * tx;
-            ab = top + (bot - top) * ty;
-        } else {
-            ab = guide_a[idx];
+        var l_guide = log_y;
+        if (use_guide) {
+            var ab = vec2<f32>(0.0, log_y);
+            let sub_w = u32(u.blur.z);
+            let sub_h = u32(u.blur.w);
+            if (sub_w > 0u && sub_h > 0u) {
+                // Fast Guided Filter (ECCV 2015): fixed-scale 4x center-aligned bilinear sample of (a, b)
+                let fx = clamp((f32(gid.x) + 0.5) * 0.25 - 0.5, 0.0, f32(sub_w - 1u));
+                let fy = clamp((f32(gid.y) + 0.5) * 0.25 - 0.5, 0.0, f32(sub_h - 1u));
+                let x0 = u32(floor(fx));
+                let y0 = u32(floor(fy));
+                let x1 = min(x0 + 1u, sub_w - 1u);
+                let y1 = min(y0 + 1u, sub_h - 1u);
+                let tx = fx - f32(x0);
+                let ty = fy - f32(y0);
+                let r0 = y0 * sub_w;
+                let r1 = y1 * sub_w;
+                let v00 = guide_a[r0 + x0];
+                let v10 = guide_a[r0 + x1];
+                let v01 = guide_a[r1 + x0];
+                let v11 = guide_a[r1 + x1];
+                let top = v00 + (v10 - v00) * tx;
+                let bot = v01 + (v11 - v01) * tx;
+                ab = top + (bot - top) * ty;
+            } else {
+                ab = guide_a[idx];
+            }
+            l_guide = ab.x * log_y + ab.y;
         }
-        let l_guide = ab.x * log_y + ab.y;
 
-        // Strictly monotone C1 soft-knee highlight / shadow offset computed on
-        // the edge-preserving 2D guided luminance field (zero gradient reversal,
-        // zero bright/dark edge halo).
         let p_h = max(l_guide + 0.25, 0.0);
         let q_h = (p_h * p_h) / (p_h + 0.30);
-        let hi_coef = select(0.90, 0.94, hi >= 0.0);
+        let hi_coef = 0.72;
         let delta_hi = -hi * hi_coef * q_h;
 
         let p_s = max(-l_guide + 0.25, 0.0);
         let q_s = (p_s * p_s) / (p_s + 0.30);
-        let sh_coef = select(1.00, 0.94, sh >= 0.0);
+        let sh_coef = select(0.76, 0.72, sh >= 0.0);
         let delta_sh = sh * sh_coef * q_s;
 
         recovered_log = log_y + delta_hi + delta_sh;
     }
 
-    // Apply user input luma curve (log exposure -> log exposure, tangent extrapolated).
+    // 2. Round 120: Pure pointwise global input energy curve (zero guided-filter detail reinjection
+    //    or slope damping, matching physical input energy directly and CPU slider_viz).
     let curved_log = eval_luma_curve_tangent(recovered_log);
     let target_y = 0.184 * exp2(clamp(curved_log, -20.0, 20.0));
     let scale = target_y / y_in;

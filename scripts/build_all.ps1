@@ -96,11 +96,48 @@ if (-not (Get-Command link.exe -ErrorAction SilentlyContinue)) {
             }
         }
         Write-Host "[Env] Loading MSVC x64 environment from $vcvars$vcvarsArgs"
-        $envDump = cmd /c "`"$vcvars`"$vcvarsArgs >nul && set"
+        # Run vcvars64.bat with a minimal PATH/INCLUDE/LIB so cmd.exe never hits its
+        # 8191-char "input line is too long" limit when the parent PowerShell PATH is long.
+        $origPath = $env:PATH
+        $origInclude = $env:INCLUDE
+        $origLib = $env:LIB
+        $origLibPath = $env:LIBPATH
+        $minimalSysPath = "$env:SystemRoot\System32;$env:SystemRoot;$env:SystemRoot\System32\Wbem"
+        try {
+            $env:PATH = $minimalSysPath
+            $env:INCLUDE = $null
+            $env:LIB = $null
+            $env:LIBPATH = $null
+            $envDump = cmd /c "`"$vcvars`"$vcvarsArgs >nul && set"
+        }
+        finally {
+            $env:PATH = $origPath
+            $env:INCLUDE = $origInclude
+            $env:LIB = $origLib
+            $env:LIBPATH = $origLibPath
+        }
+        $msvcPath = $null
         foreach ($line in $envDump) {
             if ($line -match '^([^=]+)=(.*)$') {
-                [Environment]::SetEnvironmentVariable($matches[1], $matches[2], "Process")
+                $k = $matches[1]
+                $v = $matches[2]
+                if ($k -ieq "PATH") {
+                    $msvcPath = $v
+                } else {
+                    [Environment]::SetEnvironmentVariable($k, $v, "Process")
+                }
             }
+        }
+        if ($msvcPath) {
+            $seen = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+            $merged = New-Object 'System.Collections.Generic.List[string]'
+            foreach ($seg in (($msvcPath -split ';') + ($origPath -split ';'))) {
+                $trimmed = $seg.Trim()
+                if ($trimmed -and $seen.Add($trimmed)) {
+                    $merged.Add($trimmed)
+                }
+            }
+            $env:PATH = ($merged -join ';')
         }
         $LoadedMsvcEnv = $true
     }
@@ -108,7 +145,8 @@ if (-not (Get-Command link.exe -ErrorAction SilentlyContinue)) {
 
 try {
     if (-not $SkipTests) {
-        Invoke-TimedStep "[1/7] Running Rust workspace unit tests" {
+        Invoke-TimedStep "[1/6] Running Rust workspace unit tests" {
+            $env:RUST_MIN_STACK = "16777216"
             cargo test --manifest-path (Join-Path $Root "rust\Cargo.toml") -p photon_core -p photon_ffi
             Assert-LastExit "cargo test (core/ffi)"
             cargo test --manifest-path (Join-Path $Root "rust\Cargo.toml") -p photon_gpu -- --test-threads=1
@@ -119,12 +157,12 @@ try {
     $JniLibsDir = Join-Path $Root "app\android\app\src\main\jniLibs"
     Push-Location (Join-Path $Root "rust")
     try {
-        Invoke-TimedStep "[2/7] Building Rust photon_ffi for Android (arm64-v8a)" {
+        Invoke-TimedStep "[2/6] Building Rust photon_ffi for Android (arm64-v8a)" {
             cargo ndk -t arm64-v8a -o $JniLibsDir build --release -p photon_ffi
             Assert-LastExit "cargo ndk"
         }
 
-        Invoke-TimedStep "[3/7] Building Rust photon_ffi for Windows (x64 Release)" {
+        Invoke-TimedStep "[3/6] Building Rust photon_ffi for Windows (x64 Release)" {
             cargo build --release -p photon_ffi
             Assert-LastExit "cargo build windows release"
         }
@@ -142,7 +180,7 @@ finally {
 
 Push-Location (Join-Path $Root "app")
 try {
-    Invoke-TimedStep "[4/7] Running Flutter pub get & tests" {
+    Invoke-TimedStep "[4/6] Running Flutter pub get & tests" {
         flutter pub get --offline
         if ($LASTEXITCODE -ne 0) {
             flutter pub get
@@ -154,17 +192,12 @@ try {
         }
     }
 
-    Invoke-TimedStep "[5/7] Building Android Debug APK" {
-        flutter build apk --debug
-        Assert-LastExit "flutter build apk --debug"
-    }
-
-    Invoke-TimedStep "[6/7] Building Android Release APK" {
+    Invoke-TimedStep "[5/6] Building Android Release APK" {
         flutter build apk --release
         Assert-LastExit "flutter build apk --release"
     }
 
-    Invoke-TimedStep "[7/7] Building Windows Release" {
+    Invoke-TimedStep "[6/6] Building Windows Release" {
         flutter build windows --release
         Assert-LastExit "flutter build windows --release"
     }
@@ -176,7 +209,6 @@ finally {
 $TotalSw.Stop()
 
 $Artifacts = @(
-    (Join-Path $Root "app\build\app\outputs\flutter-apk\app-debug.apk"),
     (Join-Path $Root "app\build\app\outputs\flutter-apk\app-release.apk"),
     (Join-Path $Root "app\build\windows\x64\runner\Release\photon_meteor.exe"),
     (Join-Path $Root "app\build\windows\x64\runner\Release\photon_ffi.dll")
@@ -192,9 +224,10 @@ foreach ($item in $Artifacts) {
     Write-Host ("  [OK] {0} ({1} MB)" -f $item, $sizeMb)
 }
 
+
 Write-Host "=== Build Timings Summary ==="
 foreach ($t in $Timings) {
     Write-Host ("  {0,-58} {1,6}s" -f $t.Step, $t.Seconds)
 }
 Write-Host ("  Total elapsed: {0}s" -f [Math]::Round($TotalSw.Elapsed.TotalSeconds, 2))
-Write-Host "All 3 targets built successfully."
+Write-Host "All 2 targets built successfully."

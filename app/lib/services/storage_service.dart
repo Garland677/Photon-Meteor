@@ -3,6 +3,8 @@ import 'dart:io';
 import 'package:flutter/services.dart';
 import 'package:path_provider/path_provider.dart';
 
+import 'app_settings_store.dart';
+
 class StorageService {
   StorageService._();
   static final StorageService instance = StorageService._();
@@ -425,6 +427,131 @@ class StorageService {
     }
   }
 
+  Directory? _cachedAppDataDir;
+  bool _windowsLegacyMigrated = false;
+
+  /// Returns the private internal app data directory for storing databases, settings,
+  /// thumbnails metadata, presets, and reference assets:
+  /// - Windows: `getApplicationSupportDirectory()` (`%APPDATA%\...`) so deleting
+  ///   user-visible `Documents\Photon Meteor` or `Pictures\Photon Meteor` NEVER wipes
+  ///   library records, settings, or edit history. Performs a one-time idempotent migration
+  ///   from legacy `Documents\photon_meteor` on first run.
+  /// - Android / other platforms: `<ApplicationDocumentsDirectory>/photon_meteor` (sandboxed).
+  Future<Directory> appDataDir() async {
+    if (_cachedAppDataDir != null) return _cachedAppDataDir!;
+    if (Platform.isWindows) {
+      final support = await getApplicationSupportDirectory();
+      final folder = Directory('${support.path}${Platform.pathSeparator}photon_meteor');
+      if (!await folder.exists()) {
+        await folder.create(recursive: true);
+      }
+      if (!_windowsLegacyMigrated) {
+        _windowsLegacyMigrated = true;
+        await _migrateLegacyWindowsAppData(folder);
+      }
+      _cachedAppDataDir = folder;
+      return folder;
+    }
+    final docDir = await getApplicationDocumentsDirectory();
+    final folder = Directory('${docDir.path}${Platform.pathSeparator}photon_meteor');
+    if (!await folder.exists()) {
+      await folder.create(recursive: true);
+    }
+    _cachedAppDataDir = folder;
+    return folder;
+  }
+
+  Future<void> _migrateLegacyWindowsAppData(Directory targetDir) async {
+    try {
+      final docDir = await getApplicationDocumentsDirectory();
+      final legacyDir = Directory('${docDir.path}${Platform.pathSeparator}photon_meteor');
+      final legacyRootSettings = File('${docDir.path}${Platform.pathSeparator}photon_meteor_settings.json');
+      final targetSettings = File('${targetDir.path}${Platform.pathSeparator}photon_meteor_settings.json');
+      if (await legacyRootSettings.exists() && !await targetSettings.exists()) {
+        try {
+          await legacyRootSettings.copy(targetSettings.path);
+        } catch (_) {}
+      }
+      if (!await legacyDir.exists()) return;
+      const internalFiles = <String>[
+        'library.json',
+        'library.json.bak',
+        'export_settings.json',
+        'camera_export_settings.json',
+        'presets.json',
+        'camera_lens_calibration.json',
+        'photon_meteor_settings.json',
+      ];
+      for (final name in internalFiles) {
+        final src = File('${legacyDir.path}${Platform.pathSeparator}$name');
+        final dst = File('${targetDir.path}${Platform.pathSeparator}$name');
+        if (await src.exists() && !await dst.exists()) {
+          try {
+            await src.copy(dst.path);
+          } catch (_) {}
+        }
+      }
+      for (final sub in const <String>['lightplate_covers', 'reference']) {
+        final srcSub = Directory('${legacyDir.path}${Platform.pathSeparator}$sub');
+        final dstSub = Directory('${targetDir.path}${Platform.pathSeparator}$sub');
+        if (await srcSub.exists() && !await dstSub.exists()) {
+          try {
+            await dstSub.create(recursive: true);
+            await for (final entity in srcSub.list(recursive: false, followLinks: false)) {
+              if (entity is File) {
+                final baseName = entity.uri.pathSegments.isNotEmpty
+                    ? entity.uri.pathSegments.last
+                    : entity.path.split(Platform.pathSeparator).last;
+                final dstFile = File('${dstSub.path}${Platform.pathSeparator}$baseName');
+                if (!await dstFile.exists()) {
+                  await entity.copy(dstFile.path);
+                }
+              }
+            }
+          } catch (_) {}
+        }
+      }
+    } catch (_) {}
+  }
+
+  /// Resolves the user's configured Windows export directory from [AppSettingsStore],
+  /// falling back to `Pictures\Photon Meteor` only when unconfigured.
+  Future<String> resolveConfiguredWindowsExportDir() async {
+    String? configured;
+    try {
+      final settings = await AppSettingsStore.instance.load();
+      configured = settings.windowsLightplateDir;
+    } catch (_) {}
+    return resolveWindowsExportDir(configured);
+  }
+
+  /// Persists a generated `.pmdng` file (e.g. Double Exposure merge) into `PMCamera`
+  /// (`Documents/Photon Meteor/PMCamera` via MediaStore.Files on Android, or `PMCamera` folder on desktop)
+  /// and returns the canonical persisted URI or path.
+  Future<String> savePmdngToPmCamera({
+    required String srcPath,
+    required String displayName,
+  }) async {
+    if (Platform.isAndroid) {
+      final saved = await _channel.invokeMethod<String>('savePmdngToPmCamera', {
+        'srcPath': srcPath,
+        'displayName': displayName,
+      });
+      if (saved != null && saved.isNotEmpty) {
+        return saved;
+      }
+      return srcPath;
+    }
+    final baseDir = await resolveConfiguredWindowsExportDir();
+    final pmCamDir = Directory('$baseDir${Platform.pathSeparator}PMCamera');
+    if (!await pmCamDir.exists()) {
+      await pmCamDir.create(recursive: true);
+    }
+    final dst = File('${pmCamDir.path}${Platform.pathSeparator}$displayName');
+    await File(srcPath).copy(dst.path);
+    return dst.path;
+  }
+
   /// Auto-saves a legacy `.pm` packaged lightplate to Android `Download/Photon Meteor/Lightplates/`.
   Future<String> savePresetToAndroidDownloads({
     required String fileName,
@@ -466,7 +593,7 @@ class StorageService {
   /// Default Windows directory for saving exported `.png` lightplate presets:
   /// `<ExportDir>/Lightplates` (default `Pictures\Photon Meteor\Lightplates`).
   Future<String> defaultWindowsLightplateDir() async {
-    final base = await resolveWindowsExportDir(null);
+    final base = await resolveConfiguredWindowsExportDir();
     final lpDir = Directory('$base${Platform.pathSeparator}Lightplates');
     if (!await lpDir.exists()) {
       await lpDir.create(recursive: true);
@@ -510,9 +637,9 @@ class StorageService {
   /// Ensures the embedded reference image (`assets/reference/standard.png`) is extracted to app
   /// documents directory and returns its readable absolute path.
   Future<String> ensureEmbeddedReferencePath() async {
-    final docDir = await getApplicationDocumentsDirectory();
+    final dataDir = await appDataDir();
     final refDir = Directory(
-      '${docDir.path}${Platform.pathSeparator}photon_meteor${Platform.pathSeparator}reference',
+      '${dataDir.path}${Platform.pathSeparator}reference',
     );
     if (!await refDir.exists()) {
       await refDir.create(recursive: true);
@@ -569,6 +696,98 @@ class StorageService {
       } catch (_) {}
     }
     return deleted;
+  }
+
+  /// Returns the local PMRE project folder on desktop/non-Android platforms
+  /// (`<exportDir>/PMRE`), creating it if needed.
+  Future<Directory> pmreLocalDir() async {
+    final base = await resolveConfiguredWindowsExportDir();
+    final dir = Directory('$base${Platform.pathSeparator}PMRE');
+    if (!await dir.exists()) {
+      await dir.create(recursive: true);
+    }
+    return dir;
+  }
+
+  /// Saves a `.pmre` Raw Engineer project JSON file to `Documents/Photon Meteor/PMRE` (Android)
+  /// or `<exportDir>/PMRE` (Windows/Desktop). Returns the saved URI or file path.
+  Future<String> savePmreProject({
+    required String fileName,
+    required String content,
+  }) async {
+    final safeName = fileName.toLowerCase().endsWith('.pmre') ? fileName : '$fileName.pmre';
+    if (Platform.isAndroid) {
+      final saved = await _channel.invokeMethod<String>('savePmreProject', {
+        'fileName': safeName,
+        'content': content,
+      });
+      if (saved != null && saved.isNotEmpty) return saved;
+    }
+    final dir = await pmreLocalDir();
+    final file = File('${dir.path}${Platform.pathSeparator}$safeName');
+    await file.writeAsString(content);
+    return file.path;
+  }
+
+  /// Scans externally copied or previously saved `.pmre` files in the PMRE folder.
+  /// Each entry contains `{fileName, uri, modifiedMs, content}`.
+  Future<List<Map<String, dynamic>>> scanPmreProjects() async {
+    if (Platform.isAndroid) {
+      try {
+        final rawList = await _channel.invokeListMethod<dynamic>('scanPmreProjects');
+        if (rawList != null) {
+          return rawList
+              .whereType<Map<dynamic, dynamic>>()
+              .map((m) => Map<String, dynamic>.from(m))
+              .toList();
+        }
+      } catch (_) {}
+      return const <Map<String, dynamic>>[];
+    }
+    final dir = await pmreLocalDir();
+    final out = <Map<String, dynamic>>[];
+    try {
+      await for (final entity in dir.list(followLinks: false)) {
+        if (entity is File && entity.path.toLowerCase().endsWith('.pmre')) {
+          try {
+            final content = await entity.readAsString();
+            final stat = await entity.stat();
+            final name = entity.path.split(RegExp(r'[/\\]')).last;
+            out.add(<String, dynamic>{
+              'fileName': name,
+              'uri': entity.path,
+              'modifiedMs': stat.modified.millisecondsSinceEpoch,
+              'content': content,
+            });
+          } catch (_) {}
+        }
+      }
+    } catch (_) {}
+    out.sort((a, b) => ((b['modifiedMs'] as int?) ?? 0).compareTo((a['modifiedMs'] as int?) ?? 0));
+    return out;
+  }
+
+  /// Deletes a `.pmre` project file purely inside Photon Meteor's PMRE folder.
+  Future<bool> deletePmreProject(String fileName) async {
+    final safeName = fileName.toLowerCase().endsWith('.pmre') ? fileName : '$fileName.pmre';
+    if (Platform.isAndroid) {
+      try {
+        final ok = await _channel.invokeMethod<bool>('deletePmreProject', {'fileName': safeName});
+        return ok ?? false;
+      } catch (_) {
+        return false;
+      }
+    }
+    try {
+      final dir = await pmreLocalDir();
+      final f = File('${dir.path}${Platform.pathSeparator}$safeName');
+      if (await f.exists()) {
+        await f.delete();
+      }
+      return true;
+    } catch (_) {
+      return false;
+    }
   }
 
   /// Deletes a MediaStore URI or local file created by Photon Meteor (e.g., camera-captured DNG).

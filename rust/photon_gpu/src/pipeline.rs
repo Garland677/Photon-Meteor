@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use std::borrow::Cow;
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
 use bytemuck::{Pod, Zeroable};
 use photon_core::curve::{bake_circular_hue_curve_lut, bake_curve_lut, ExtrapolationMode};
@@ -15,7 +16,7 @@ use photon_core::schema::{
     LayerKind, OutputColorSpace,
 };
 use photon_core::spectral::{
-    bake_layer_hue_rec2020_lut, band_visual_visibility, band_wavelength, compute_wb_rec2020_matrix,
+    bake_layer_hue_rec2020_lut, band_visual_visibility, compute_wb_rec2020_matrix,
     evaluate_sources_base_response, evaluate_sources_response, evaluate_stray_light_weights, hybrid_spectral_basis,
     spectral_basis, HUE_SPEC_LUT_SIZE, NUM_BANDS,
 };
@@ -150,6 +151,10 @@ pub fn can_use_fused_chromo_absorb(doc: &EditDocument, bypass_imaging: bool) -> 
     (1..=8).contains(&visible_chromo)
 }
 
+fn is_luma_curve_identity(curve: &photon_core::schema::Curve1D) -> bool {
+    curve.points.iter().all(|pt| (pt.y - pt.x).abs() <= 1e-4)
+}
+
 fn build_gaussian_weights_lut(sigma: f32, radius: usize) -> Vec<f32> {
     let inv_2sig = 1.0 / (2.0 * sigma * sigma).max(1e-4);
     let len = (radius + 1).max(4);
@@ -171,46 +176,169 @@ struct PrebakedSpectralParams {
     fused_layer_resps_buf: Option<wgpu::Buffer>,
 }
 
-/// Reusable 4-octave Moffat scattering pyramid buffers sized for the largest padded export tile.
+/// Maximum pyramid depth for scale-invariant dynamic-offset Moffat scattering (2x .. 128x).
+/// Levels 5..7 consume <0.15% of full-res VRAM while enabling exact linear scale invariance up to 50MP+.
+const SCATTER_MAX_PYR_LEVELS: usize = 7;
+
+/// Reusable dynamic-offset Moffat scattering pyramid buffers sized for preview or export tiles.
+/// Slimmed layout reuses caller's `aux_spec_buf` as the full-res tail target, shares one level-0
+/// scratch buffer across separable blur & upsampling, and ping-pongs 2 raw pyramid buffers.
 struct ScatterScratchPool {
     sharp_buf: wgpu::Buffer,
-    tail_buf: wgpu::Buffer,
     pyr_down: Vec<wgpu::Buffer>,
-    pyr_raw: Vec<wgpu::Buffer>,
-    pyr_scratch: Vec<wgpu::Buffer>,
-    pyr_up: Vec<wgpu::Buffer>,
+    pyr_raw_ping: wgpu::Buffer,
+    pyr_raw_pong: wgpu::Buffer,
+    shared_scratch: wgpu::Buffer,
 }
 
 impl ScatterScratchPool {
-    fn new(device: &wgpu::Device, max_w: u32, max_h: u32) -> Self {
-        let full_bytes = ((max_w as usize) * (max_h as usize) * 16 * 4).max(64);
-        let sharp_buf = make_rw_buffer(device, "ws_scatter_sharp", full_bytes);
-        let tail_buf = make_rw_buffer(device, "ws_scatter_tail", full_bytes);
-        let mut pyr_down = Vec::with_capacity(4);
-        let mut pyr_raw = Vec::with_capacity(4);
-        let mut pyr_scratch = Vec::with_capacity(4);
-        let mut pyr_up = Vec::with_capacity(4);
-        let mut cw = max_w;
-        let mut ch = max_h;
-        for _ in 0..4 {
+    fn required_level_bytes(w: u32, h: u32) -> (usize, [usize; SCATTER_MAX_PYR_LEVELS]) {
+        let full_bytes = ((w.max(1) as usize) * (h.max(1) as usize) * 16 * 4).max(64);
+        let mut lvls = [64_usize; SCATTER_MAX_PYR_LEVELS];
+        let mut cw = w.max(1);
+        let mut ch = h.max(1);
+        for slot in &mut lvls {
             let nw = cw.div_ceil(2).max(1);
             let nh = ch.div_ceil(2).max(1);
-            let lvl_bytes = ((nw as usize) * (nh as usize) * 16 * 4).max(64);
-            pyr_down.push(make_rw_buffer(device, "ws_scatter_down", lvl_bytes));
-            pyr_raw.push(make_rw_buffer(device, "ws_scatter_raw", lvl_bytes));
-            pyr_scratch.push(make_rw_buffer(device, "ws_scatter_scratch", lvl_bytes));
-            pyr_up.push(make_rw_buffer(device, "ws_scatter_up", lvl_bytes));
+            *slot = ((nw as usize) * (nh as usize) * 16 * 4).max(64);
             cw = nw;
             ch = nh;
         }
+        (full_bytes, lvls)
+    }
+
+    fn can_fit(&self, w: u32, h: u32) -> bool {
+        let (full_bytes, lvls) = Self::required_level_bytes(w, h);
+        if (self.sharp_buf.size() as usize) < full_bytes
+            || self.pyr_down.len() < SCATTER_MAX_PYR_LEVELS
+            || (self.pyr_raw_ping.size() as usize) < lvls[0]
+            || (self.pyr_raw_pong.size() as usize) < lvls[1]
+            || (self.shared_scratch.size() as usize) < lvls[0]
+        {
+            return false;
+        }
+        for i in 0..SCATTER_MAX_PYR_LEVELS {
+            if (self.pyr_down[i].size() as usize) < lvls[i] {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn new(device: &wgpu::Device, max_w: u32, max_h: u32) -> Self {
+        let (full_bytes, raw_lvls) = Self::required_level_bytes(max_w, max_h);
+        let sharp_buf = make_rw_buffer(device, "ws_scatter_sharp", full_bytes);
+        let mut pyr_down = Vec::with_capacity(SCATTER_MAX_PYR_LEVELS);
+        let mut lvl_caps = [64_usize; SCATTER_MAX_PYR_LEVELS];
+        let mut cw = max_w.max(1);
+        let mut ch = max_h.max(1);
+        for (i, &raw_bytes) in raw_lvls.iter().enumerate() {
+            let nw = cw.div_ceil(2).max(1);
+            let nh = ch.div_ceil(2).max(1);
+            // Add +4px margin per side (clamped to full_bytes) so odd-dimension / aspect-ratio
+            // variations during gradual zoom-out still fit inside the pooled pyramid buffers.
+            let lvl_bytes = (((nw as usize) + 4) * ((nh as usize) + 4) * 16 * 4)
+                .max(raw_bytes)
+                .min(full_bytes);
+            lvl_caps[i] = lvl_bytes;
+            pyr_down.push(make_rw_buffer(device, "ws_scatter_down", lvl_bytes));
+            cw = nw;
+            ch = nh;
+        }
+        let pyr_raw_ping = make_rw_buffer(device, "ws_scatter_raw_ping", lvl_caps[0]);
+        let pyr_raw_pong = make_rw_buffer(device, "ws_scatter_raw_pong", lvl_caps[1]);
+        let shared_scratch = make_rw_buffer(device, "ws_scatter_scratch", lvl_caps[0]);
         Self {
             sharp_buf,
-            tail_buf,
             pyr_down,
-            pyr_raw,
-            pyr_scratch,
-            pyr_up,
+            pyr_raw_ping,
+            pyr_raw_pong,
+            shared_scratch,
         }
+    }
+}
+
+/// Precomputed global low-res 4-octave Moffat scattering spectral buffers for a single Filter layer.
+/// Enables seamless coarse-tail reconstruction in tiled exports (zero tile seams) and zoomed ROI previews
+/// (off-screen highlights still bleed accurately into the zoomed viewport).
+struct GlobalScatterLayerOctaves {
+    octaves: Vec<(u32, u32, wgpu::Buffer)>,
+}
+
+struct CachedGlobalScatterField {
+    key: u64,
+    /// Indexed by `doc.layers` index; `Some` for visible Filter layers with `scattering > 1e-4`.
+    per_layer: Vec<Option<GlobalScatterLayerOctaves>>,
+}
+
+#[derive(Clone, Copy)]
+struct ScatterRegionContext<'a> {
+    global_field: &'a CachedGlobalScatterField,
+    /// Normalized full-image rect `[u0, v0, u_span, v_span]` of the current tile/ROI buffer.
+    region_rect: [f32; 4],
+    /// Reliable halo margin in current tile/ROI working pixels around the visible core.
+    available_halo_px: f32,
+}
+
+/// Whole-image relative dynamic-range statistics (post input-meter & exposure_ev, in log2(Y) EV).
+/// Shared across full preview, zoomed ROI, and tiled export so relative scattering thresholds and
+/// DIR stretch remain 100% scale- and crop-invariant across SDR JPG, 12-bit RAW, and 20-EV HDR RAW.
+#[derive(Clone, Copy, Debug)]
+pub struct SceneDynamicRangeStats {
+    pub log_p05: f32,
+    pub log_geo_mean: f32,
+    pub log_p995: f32,
+}
+
+impl Default for SceneDynamicRangeStats {
+    fn default() -> Self {
+        Self {
+            log_p05: -6.44,
+            log_geo_mean: -2.44,
+            log_p995: 0.0,
+        }
+    }
+}
+
+pub fn compute_scene_dr_stats(
+    img: &DecodedImage,
+    doc: &EditDocument,
+    input_meter_gain: f32,
+) -> SceneDynamicRangeStats {
+    let n = img.linear_rec2020.len();
+    if n == 0 {
+        return SceneDynamicRangeStats::default();
+    }
+    let wb_m = compute_wb_rec2020_matrix(doc.input.temperature, doc.input.tint);
+    let exp_gain = (input_meter_gain * doc.input.exposure_ev.exp2()).max(1e-6);
+    let stride = (n / 16384).max(1);
+    let mut logs: Vec<f32> = Vec::with_capacity((n / stride) + 1);
+    let mut sum_log: f64 = 0.0;
+    let mut idx = 0_usize;
+    while idx < n {
+        let p = img.linear_rec2020[idx];
+        let r = (wb_m[0][0] * p[0] + wb_m[0][1] * p[1] + wb_m[0][2] * p[2]).max(0.0) * exp_gain;
+        let g = (wb_m[1][0] * p[0] + wb_m[1][1] * p[1] + wb_m[1][2] * p[2]).max(0.0) * exp_gain;
+        let b = (wb_m[2][0] * p[0] + wb_m[2][1] * p[1] + wb_m[2][2] * p[2]).max(0.0) * exp_gain;
+        let y = (0.26270021 * r + 0.67799807 * g + 0.05930172 * b).max(0.0);
+        let ly = y.max(1e-6).log2().clamp(-20.0, 20.0);
+        logs.push(ly);
+        sum_log += ly as f64;
+        idx += stride;
+    }
+    if logs.is_empty() {
+        return SceneDynamicRangeStats::default();
+    }
+    logs.sort_unstable_by(|a, b| a.total_cmp(b));
+    let m = logs.len();
+    let log_p05 = logs[((m - 1) as f32 * 0.05).round() as usize];
+    let log_p995_raw = logs[((m - 1) as f32 * 0.995).round() as usize];
+    let log_geo_mean = (sum_log / m as f64) as f32;
+    let log_p995 = log_p995_raw.max(log_p05 + 1.0);
+    SceneDynamicRangeStats {
+        log_p05,
+        log_geo_mean,
+        log_p995,
     }
 }
 
@@ -224,6 +352,7 @@ struct PreviewWorkspaceCache {
     work_w: u32,
     work_h: u32,
     work_px_cap: usize,
+    work_realloc_count: u64,
     work_rgb_buf: Option<wgpu::Buffer>,
     guide_a_buf: Option<wgpu::Buffer>,
     guide_b_buf: Option<wgpu::Buffer>,
@@ -240,8 +369,6 @@ struct PreviewWorkspaceCache {
     pending_up_bufs: Vec<wgpu::Buffer>,
     pending_down_bufs: Vec<wgpu::Buffer>,
 
-    scatter_cap_w: u32,
-    scatter_cap_h: u32,
     scatter_pool: Option<ScatterScratchPool>,
 
     out_w: u32,
@@ -254,6 +381,8 @@ struct PreviewWorkspaceCache {
     dummy_rgba16_buf: wgpu::Buffer,
     dummy_spec_param: wgpu::Buffer,
     dummy_curve_buf: wgpu::Buffer,
+    default_dist_buf: wgpu::Buffer,
+    luma_hist_buf: wgpu::Buffer,
     luma_partial_buf: wgpu::Buffer,
     luma_rb_buf: wgpu::Buffer,
 
@@ -266,7 +395,13 @@ struct PreviewWorkspaceCache {
     last_scaled_key: u64,
     last_scaled_img: Option<DecodedImage>,
 
+    cached_orig_meter_id: u64,
+    cached_orig_meter_w: u32,
+    cached_orig_meter_h: u32,
+    cached_orig_meter_y: f32,
+
     last_act_maps: Vec<std::sync::Arc<CachedActivationMaps>>,
+    last_global_scatter: Option<std::sync::Arc<CachedGlobalScatterField>>,
 }
 
 struct CachedActivationLayerState {
@@ -283,6 +418,7 @@ struct CachedActivationLayerState {
 
 struct CachedActivationMaps {
     key: u64,
+    tex_curve_sig: u64,
     act_w: u32,
     act_h: u32,
     /// Per-layer 3-level incremental CPU cache (L1 single_wl_b, L2 freq_map, L3 tex_maps).
@@ -337,6 +473,7 @@ fn compute_activation_cache_key(
             LayerKind::Filter(fl) => {
                 mix(&mut h, 1);
                 mix_f32(&mut h, fl.scattering);
+                mix_f32(&mut h, fl.scattering_threshold);
                 mix_f32(&mut h, fl.reflection);
                 mix(&mut h, fl.filter_curve.points.len() as u64);
                 for pt in &fl.filter_curve.points {
@@ -377,6 +514,115 @@ fn compute_activation_cache_key(
     h
 }
 
+/// Signature of image identity + texture activation curve topology only.
+/// Used during interactive dragging (`quality_level == 0`) so dragging upstream tone sliders
+/// reuses the cached full-image activation map without GPU->CPU readback stalls, while
+/// dragging `texture_activation_curve` itself still updates live via the L2 cache.
+fn compute_tex_curve_sig(ref_id: u64, doc: &EditDocument) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325_u64;
+    #[inline]
+    fn mix(h: &mut u64, v: u64) {
+        *h ^= v;
+        *h = h.wrapping_mul(0x100000001b3);
+    }
+    mix(&mut h, ref_id);
+    for layer in &doc.layers {
+        if !layer.visible {
+            continue;
+        }
+        if let LayerKind::Chromogenic(ch) = &layer.kind {
+            mix(&mut h, if ch.texture_activation_enabled { 1 } else { 0 });
+            mix(&mut h, ch.texture_activation_curve.points.len() as u64);
+            for pt in &ch.texture_activation_curve.points {
+                mix(&mut h, pt.x.to_bits() as u64);
+                mix(&mut h, pt.y.to_bits() as u64);
+            }
+        }
+    }
+    h
+}
+
+/// Scoped FNV-1a cache key for `compute_or_get_global_scatter_field`.
+/// Hashes ONLY input restore params and layers `0..=last_scatter_idx` (excluding downstream
+/// layers, chromogenic emission curves, DIR inhibition, texture activation, and print params)
+/// so dragging any downstream/grading slider hits 100% cache with zero global scatter rebuild.
+fn compute_global_scatter_cache_key(
+    ref_id: u64,
+    ref_w: u32,
+    ref_h: u32,
+    doc: &EditDocument,
+    input_meter_gain: f32,
+    last_scatter_idx: usize,
+) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325_u64;
+    #[inline]
+    fn mix(h: &mut u64, v: u64) {
+        *h ^= v;
+        *h = h.wrapping_mul(0x100000001b3);
+    }
+    #[inline]
+    fn mix_f32(h: &mut u64, v: f32) {
+        mix(h, v.to_bits() as u64);
+    }
+
+    mix(&mut h, ref_id);
+    mix(&mut h, ref_w as u64);
+    mix(&mut h, ref_h as u64);
+    mix_f32(&mut h, input_meter_gain);
+    mix_f32(&mut h, doc.input.exposure_ev);
+    mix_f32(&mut h, doc.input.temperature);
+    mix_f32(&mut h, doc.input.tint);
+    mix_f32(&mut h, doc.input.highlights);
+    mix_f32(&mut h, doc.input.shadows);
+    mix(&mut h, doc.input.luma_curve.points.len() as u64);
+    for pt in &doc.input.luma_curve.points {
+        mix_f32(&mut h, pt.x);
+        mix_f32(&mut h, pt.y);
+    }
+
+    for layer in doc.layers.iter().take(last_scatter_idx + 1) {
+        if !layer.visible {
+            continue;
+        }
+        match &layer.kind {
+            LayerKind::Filter(fl) => {
+                mix(&mut h, 1);
+                mix_f32(&mut h, fl.scattering);
+                mix_f32(&mut h, fl.scattering_threshold);
+                mix_f32(&mut h, fl.reflection);
+                mix(&mut h, fl.filter_curve.points.len() as u64);
+                for pt in &fl.filter_curve.points {
+                    mix_f32(&mut h, pt.x);
+                    mix_f32(&mut h, pt.y);
+                }
+            }
+            LayerKind::Chromogenic(ch) => {
+                mix(&mut h, 2);
+                mix(&mut h, ch.sources.len() as u64);
+                for s in &ch.sources {
+                    mix_f32(&mut h, s.wavelength_nm);
+                    mix_f32(&mut h, s.effective_left_half_nm());
+                    mix_f32(&mut h, s.effective_right_half_nm());
+                    mix_f32(&mut h, s.softness);
+                    if let Some(sc) = &s.sensitivity_curve {
+                        mix(&mut h, sc.points.len() as u64);
+                        for pt in &sc.points {
+                            mix_f32(&mut h, pt.x);
+                            mix_f32(&mut h, pt.y);
+                        }
+                    } else {
+                        mix(&mut h, 0);
+                    }
+                }
+                mix_f32(&mut h, ch.absorption);
+                mix_f32(&mut h, ch.stray_light_tolerance);
+                mix_f32(&mut h, ch.stray_light_permeability);
+            }
+        }
+    }
+    h
+}
+
 impl PreviewWorkspaceCache {
     fn new(device: &wgpu::Device) -> Self {
         let dummy_hdr_buf = make_rw_buffer(device, "cache_dummy_hdr", 16);
@@ -391,6 +637,12 @@ impl PreviewWorkspaceCache {
             contents: bytemuck::cast_slice(&[0.0_f32; CURVE_LUT_SAMPLES]),
             usage: wgpu::BufferUsages::STORAGE,
         });
+        let default_dist_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("cache_default_dist_lut"),
+            contents: bytemuck::cast_slice(&[1.0_f32; 64]),
+            usage: wgpu::BufferUsages::STORAGE,
+        });
+        let luma_hist_buf = make_rw_buffer(device, "cache_luma_hist", 64 * 256 * 4);
         let luma_partial_buf = make_rw_buffer(device, "cache_luma_partial", 64 * 16);
         let luma_rb_buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("cache_luma_rb"),
@@ -407,6 +659,7 @@ impl PreviewWorkspaceCache {
             work_w: 0,
             work_h: 0,
             work_px_cap: 0,
+            work_realloc_count: 0,
             work_rgb_buf: None,
             guide_a_buf: None,
             guide_b_buf: None,
@@ -420,8 +673,6 @@ impl PreviewWorkspaceCache {
             reflect_cap: 0,
             pending_up_bufs: Vec::new(),
             pending_down_bufs: Vec::new(),
-            scatter_cap_w: 0,
-            scatter_cap_h: 0,
             scatter_pool: None,
             out_w: 0,
             out_h: 0,
@@ -432,6 +683,8 @@ impl PreviewWorkspaceCache {
             dummy_rgba16_buf,
             dummy_spec_param,
             dummy_curve_buf,
+            default_dist_buf,
+            luma_hist_buf,
             luma_partial_buf,
             luma_rb_buf,
             hue_lut_cache: HashMap::new(),
@@ -440,8 +693,31 @@ impl PreviewWorkspaceCache {
             last_roi_img: None,
             last_scaled_key: 0,
             last_scaled_img: None,
+            cached_orig_meter_id: 0,
+            cached_orig_meter_w: 0,
+            cached_orig_meter_h: 0,
+            cached_orig_meter_y: 0.184,
             last_act_maps: Vec::with_capacity(2),
+            last_global_scatter: None,
         }
+    }
+
+    fn get_or_compute_orig_meter_y(&mut self, image_id: u64, img: &DecodedImage) -> f32 {
+        if image_id != 0
+            && self.cached_orig_meter_id == image_id
+            && self.cached_orig_meter_w == img.width
+            && self.cached_orig_meter_h == img.height
+            && self.cached_orig_meter_y > 0.0
+            && self.cached_orig_meter_y.is_finite()
+        {
+            return self.cached_orig_meter_y;
+        }
+        let y = compute_original_meter_luma(img);
+        self.cached_orig_meter_id = image_id;
+        self.cached_orig_meter_w = img.width;
+        self.cached_orig_meter_h = img.height;
+        self.cached_orig_meter_y = y;
+        y
     }
 
     fn ensure_src_buf(
@@ -461,6 +737,8 @@ impl PreviewWorkspaceCache {
             || self.cached_src_w != w
             || self.cached_src_h != h;
         if need_recreate {
+            // Drop old buffer before allocating new one to avoid 2x transient VRAM spikes on mobile.
+            self.cached_src_buf = None;
             let cap = px_count.max(1);
             let byte_len = (cap * 16).max(16) as u64;
             self.cached_src_buf = Some(device.create_buffer(&wgpu::BufferDescriptor {
@@ -493,7 +771,25 @@ impl PreviewWorkspaceCache {
         reflect_count: usize,
     ) {
         let px_count = ((w as usize) * (h as usize)).max(1);
+        // Round-98 Fix2: High-water-mark capacity reuse eliminates per-step buffer thrashing
+        // when gradual zoom-out nudges (work_w, work_h) by a few pixels at the same pixel budget.
         if self.work_rgb_buf.is_none() || px_count > self.work_px_cap {
+            // Drop ALL old GPU buffers FIRST before allocating replacements so VRAM never doubles.
+            self.work_rgb_buf = None;
+            self.guide_a_buf = None;
+            self.guide_b_buf = None;
+            self.beam_buf = None;
+            self.aux_spec_buf = None;
+            self.emitted_buf = None;
+            self.zero_scalar_buf = None;
+            self.scatter_pool = None;
+            self.chromo_latent_bufs.clear();
+            self.raw_d_bufs.clear();
+            self.diffused_b_bufs.clear();
+            self.pending_up_bufs.clear();
+            self.pending_down_bufs.clear();
+            self.reflect_cap = 0;
+
             let cap = px_count;
             let spec_byte_size = cap * 16 * 4;
             self.work_rgb_buf = Some(make_rw_buffer(device, "cache_work_rgb", cap * 16));
@@ -503,17 +799,12 @@ impl PreviewWorkspaceCache {
             self.aux_spec_buf = Some(make_rw_buffer(device, "cache_aux_spec", spec_byte_size));
             self.emitted_buf = Some(make_rw_buffer(device, "cache_emitted", cap * 16));
             self.zero_scalar_buf = Some(make_rw_buffer(device, "cache_zero_scalar", cap * 4));
-            self.chromo_latent_bufs.clear();
-            self.raw_d_bufs.clear();
-            self.diffused_b_bufs.clear();
-            self.pending_up_bufs.clear();
-            self.pending_down_bufs.clear();
-            self.reflect_cap = 0;
             self.work_px_cap = cap;
+            self.work_realloc_count = self.work_realloc_count.saturating_add(1);
         }
         self.work_w = w;
         self.work_h = h;
-        let cap = self.work_px_cap.max(1);
+        let cap = self.work_px_cap.max(px_count);
         let spec_byte_size = cap * 16 * 4;
         while self.chromo_latent_bufs.len() < chromo_count {
             self.chromo_latent_bufs.push(make_rw_buffer(
@@ -522,9 +813,9 @@ impl PreviewWorkspaceCache {
                 (cap * 4).max(16),
             ));
             self.raw_d_bufs
-                .push(make_rw_buffer(device, "cache_raw_d", cap * 4));
+                .push(make_rw_buffer(device, "cache_raw_d", (cap * 4).max(16)));
             self.diffused_b_bufs
-                .push(make_rw_buffer(device, "cache_diffused_b", cap * 4));
+                .push(make_rw_buffer(device, "cache_diffused_b", (cap * 4).max(16)));
         }
         while self.pending_up_bufs.len() < reflect_count {
             self.pending_up_bufs
@@ -535,19 +826,34 @@ impl PreviewWorkspaceCache {
         }
     }
 
-    fn ensure_scatter_pool(&mut self, device: &wgpu::Device, w: u32, h: u32) {
-        if self.scatter_pool.is_none() || w > self.scatter_cap_w || h > self.scatter_cap_h {
-            let nw = w.max(self.scatter_cap_w).max(1);
-            let nh = h.max(self.scatter_cap_h).max(1);
-            self.scatter_pool = Some(ScatterScratchPool::new(device, nw, nh));
-            self.scatter_cap_w = nw;
-            self.scatter_cap_h = nh;
+    fn ensure_scatter_pool(
+        &mut self,
+        device: &wgpu::Device,
+        w: u32,
+        h: u32,
+        doc_has_scatter: bool,
+        need_scatter_this_pass: bool,
+    ) {
+        if !doc_has_scatter {
+            self.scatter_pool = None;
+            return;
+        }
+        if !need_scatter_this_pass {
+            // Keep existing pool resident during bypass_imaging frames so graded/bypass alternation
+            // does not thrash allocations.
+            return;
+        }
+        if !self.scatter_pool.as_ref().is_some_and(|p| p.can_fit(w, h)) {
+            self.scatter_pool = None;
+            self.scatter_pool = Some(ScatterScratchPool::new(device, w, h));
         }
     }
 
     fn ensure_out_buffers(&mut self, device: &wgpu::Device, ow: u32, oh: u32) {
         let out_px = ((ow as usize) * (oh as usize)).max(1);
         if self.out_rgba8_buf.is_none() || out_px > self.out_px_cap {
+            self.out_rgba8_buf = None;
+            self.rb_rgba8_buf = None;
             let out_bytes = (out_px * 4).max(16);
             self.out_rgba8_buf = Some(make_rw_buffer(device, "cache_out_rgba8", out_bytes));
             self.rb_rgba8_buf = Some(device.create_buffer(&wgpu::BufferDescriptor {
@@ -603,6 +909,7 @@ pub struct SpectralGpuEngine {
     cie_basis_buf: wgpu::Buffer,
     hue_spec_lut_buf: wgpu::Buffer,
     d65_sum: f32,
+    cie_y_cal_vals: [f32; NUM_BANDS],
 
     // Input pipelines
     bgl_input: wgpu::BindGroupLayout,
@@ -636,7 +943,10 @@ pub struct SpectralGpuEngine {
     pipe_buffer_add: wgpu::ComputePipeline,
     pipe_spec_down: wgpu::ComputePipeline,
     pipe_spec_up: wgpu::ComputePipeline,
+    pipe_spec_up_roi_blend: wgpu::ComputePipeline,
     pipe_spec_blend: wgpu::ComputePipeline,
+    pipe_spec_extract_scatter_src: wgpu::ComputePipeline,
+    pipe_spec_scatter_thresh_blend: wgpu::ComputePipeline,
 
     // DIR & Emission
     bgl_dir: wgpu::BindGroupLayout,
@@ -652,10 +962,12 @@ pub struct SpectralGpuEngine {
     // Ideal sensor
     bgl_sensor: wgpu::BindGroupLayout,
     pipe_sensor: wgpu::ComputePipeline,
+    pipe_luma_hist_reduce: wgpu::ComputePipeline,
     pipe_luma_reduce: wgpu::ComputePipeline,
     pipe_gain_map_reduce: wgpu::ComputePipeline,
 
     preview_cache: Mutex<PreviewWorkspaceCache>,
+    gpu_faulted: Arc<AtomicBool>,
 }
 
 impl SpectralGpuEngine {
@@ -694,8 +1006,12 @@ impl SpectralGpuEngine {
         ))
         .map_err(|e| GpuError::DeviceInit(e.to_string()))?;
 
-        // Prevent uncaptured Vulkan OOM / DeviceLost errors from panicking across the FFI boundary.
-        device.on_uncaptured_error(Box::new(|err| {
+        // Prevent uncaptured Vulkan OOM / DeviceLost errors from panicking across the FFI boundary,
+        // and flag the engine as faulted so FFI can recreate a clean device instead of stalling.
+        let gpu_faulted = Arc::new(AtomicBool::new(false));
+        let fault_flag = Arc::clone(&gpu_faulted);
+        device.on_uncaptured_error(Box::new(move |err| {
+            fault_flag.store(true, Ordering::SeqCst);
             eprintln!("[photon_gpu] uncaptured wgpu error: {err}");
         }));
 
@@ -720,8 +1036,11 @@ impl SpectralGpuEngine {
         for i in 0..NUM_BANDS {
             cie_packed.push(basis.cie_x[i] * (0.95047 / basis.d65_xyz[0]));
         }
+        let mut cie_y_cal_vals = [0.0_f32; NUM_BANDS];
         for i in 0..NUM_BANDS {
-            cie_packed.push(basis.cie_y[i] * (1.00000 / basis.d65_xyz[1]));
+            let yv = basis.cie_y[i] * (1.00000 / basis.d65_xyz[1]);
+            cie_y_cal_vals[i] = yv;
+            cie_packed.push(yv);
         }
         for i in 0..NUM_BANDS {
             cie_packed.push(basis.cie_z[i] * (1.08883 / basis.d65_xyz[2]));
@@ -942,12 +1261,33 @@ impl SpectralGpuEngine {
             &mod_layer,
             "spec_upsample_bilinear",
         );
+        let pipe_spec_up_roi_blend = make_pipe(
+            &device,
+            "spec_upsample_roi_blend",
+            &bgl_layer_op,
+            &mod_layer,
+            "spec_upsample_roi_blend",
+        );
         let pipe_spec_blend = make_pipe(
             &device,
             "spec_blend_weighted",
             &bgl_layer_op,
             &mod_layer,
             "spec_blend_weighted",
+        );
+        let pipe_spec_extract_scatter_src = make_pipe(
+            &device,
+            "spec_extract_scatter_source",
+            &bgl_layer_op,
+            &mod_layer,
+            "spec_extract_scatter_source",
+        );
+        let pipe_spec_scatter_thresh_blend = make_pipe(
+            &device,
+            "spec_scatter_threshold_blend",
+            &bgl_layer_op,
+            &mod_layer,
+            "spec_scatter_threshold_blend",
         );
 
         let bgl_dir = make_bgl(
@@ -1035,6 +1375,13 @@ impl SpectralGpuEngine {
             ],
         );
         let pipe_sensor = make_pipe(&device, "ideal_sensor", &bgl_sensor, &mod_sensor, "main");
+        let pipe_luma_hist_reduce = make_pipe(
+            &device,
+            "luma_hist_reduce",
+            &bgl_sensor,
+            &mod_sensor,
+            "luma_hist_reduce",
+        );
         let pipe_luma_reduce = make_pipe(&device, "luma_reduce", &bgl_sensor, &mod_sensor, "luma_reduce");
         let pipe_gain_map_reduce = make_pipe(
             &device,
@@ -1053,6 +1400,7 @@ impl SpectralGpuEngine {
             cie_basis_buf,
             hue_spec_lut_buf,
             d65_sum,
+            cie_y_cal_vals,
             bgl_input,
             pipe_exposure,
             pipe_box_blur_h,
@@ -1080,7 +1428,10 @@ impl SpectralGpuEngine {
             pipe_buffer_add,
             pipe_spec_down,
             pipe_spec_up,
+            pipe_spec_up_roi_blend,
             pipe_spec_blend,
+            pipe_spec_extract_scatter_src,
+            pipe_spec_scatter_thresh_blend,
             bgl_dir,
             pipe_compute_inhib,
             pipe_scalar_blur_h,
@@ -1092,10 +1443,73 @@ impl SpectralGpuEngine {
             pipe_chromo_emit,
             bgl_sensor,
             pipe_sensor,
+            pipe_luma_hist_reduce,
             pipe_luma_reduce,
             pipe_gain_map_reduce,
             preview_cache,
+            gpu_faulted,
         })
+    }
+
+    /// Returns true if the underlying wgpu device reported an uncaptured error (e.g. Vulkan OOM/DeviceLost).
+    pub fn is_faulted(&self) -> bool {
+        self.gpu_faulted.load(Ordering::SeqCst)
+    }
+
+    /// Returns the number of times `PreviewWorkspaceCache` reallocated its working buffers.
+    #[cfg(test)]
+    pub(crate) fn preview_work_realloc_count(&self) -> u64 {
+        self.preview_cache.lock().unwrap().work_realloc_count
+    }
+
+    /// Computes a safe preview working-pixel cap respecting both single-buffer binding limits
+    /// and total simultaneous GPU VRAM budget (especially critical on mobile with scattering).
+    fn safe_preview_work_px(&self, doc: &EditDocument, bypass_imaging: bool) -> usize {
+        let has_any_scatter = !bypass_imaging
+            && doc.layers.iter().any(|l| {
+                l.visible && matches!(&l.kind, LayerKind::Filter(fl) if fl.scattering > 1e-4)
+            });
+        let use_fused_fast = !bypass_imaging && can_use_fused_chromo_absorb(doc, false);
+        let chromo_count = if bypass_imaging {
+            0
+        } else {
+            doc.layers
+                .iter()
+                .filter(|l| l.visible && matches!(l.kind, LayerKind::Chromogenic(_)))
+                .count()
+        };
+        let reflect_count = if bypass_imaging {
+            0
+        } else {
+            doc.layers
+                .iter()
+                .filter(|l| l.visible && matches!(&l.kind, LayerKind::Filter(fl) if fl.reflection > 1e-4))
+                .count()
+        };
+        let device_max_bind = self.device.limits().max_storage_buffer_binding_size as usize;
+        let single_buf_limit = if use_fused_fast {
+            device_max_bind.min(240 * 1024 * 1024)
+        } else {
+            device_max_bind.min(220 * 1024 * 1024)
+        };
+        let single_buf_bpp = if use_fused_fast { 20 } else { 64 };
+        let single_buf_cap_px = single_buf_limit / single_buf_bpp;
+
+        // Total simultaneous VRAM per pixel across PreviewWorkspaceCache + slimmed ScatterScratchPool:
+        // Base cache: src(16) + work_rgb(16) + guide_a/b(16) + beam(64) + aux(64) + emitted(16) + zero(4) = 196 B/px.
+        // Slimmed ScatterScratchPool: sharp(64) + pyr_down(22) + raw_ping/pong(20) + scratch(16) ~= 124 B/px.
+        let base_bpp = if use_fused_fast { 128 } else { 196 };
+        let total_bpp = base_bpp
+            + chromo_count * 12
+            + reflect_count * 128
+            + if has_any_scatter { 124 } else { 0 };
+        #[cfg(target_os = "android")]
+        let total_vram_budget: usize = 256 * 1024 * 1024;
+        #[cfg(not(target_os = "android"))]
+        let total_vram_budget: usize = 512 * 1024 * 1024;
+
+        let total_vram_cap_px = total_vram_budget / total_bpp.max(64);
+        single_buf_cap_px.min(total_vram_cap_px).max(65_536)
     }
 
     pub fn render_frame(
@@ -1115,16 +1529,26 @@ impl SpectralGpuEngine {
             })
             .fold(0.0_f32, f32::max);
         let sigma_max = max_scatter * short_side * 0.0375;
-        let has_hi_sh =
-            doc.input.highlights.abs() > 1e-4 || doc.input.shadows.abs() > 1e-4;
+        let has_hi_sh = doc.input.highlights.abs() > 1e-4
+            || doc.input.shadows.abs() > 1e-4;
         let guide_halo = if has_hi_sh {
-            let rad = (short_side * 0.015).round().clamp(4.0, 20.0);
+            let rad = (short_side * 0.015).round().max(1.0);
             (rad * 2.0 + 4.0).ceil() as u32
+        } else {
+            0
+        };
+        let has_dir_diff = doc.layers.iter().any(|l| {
+            l.visible
+                && matches!(&l.kind, LayerKind::Chromogenic(ch) if ch.inhibition_tolerance.clamp(0.0, 1.0) > 1e-5)
+        });
+        let dir_halo = if has_dir_diff {
+            ((short_side * 0.004).max(0.5) * 2.0 + 4.0).ceil() as u32
         } else {
             0
         };
         let dynamic_halo = ((sigma_max * 2.0).ceil() as u32)
             .max(guide_halo)
+            .max(dir_halo)
             .clamp(DEFAULT_TILE_HALO, 192);
         let tile_size = if dynamic_halo > 64 {
             768
@@ -1160,16 +1584,26 @@ impl SpectralGpuEngine {
             })
             .fold(0.0_f32, f32::max);
         let sigma_max = max_scatter * short_side * 0.0375;
-        let has_hi_sh =
-            doc.input.highlights.abs() > 1e-4 || doc.input.shadows.abs() > 1e-4;
+        let has_hi_sh = doc.input.highlights.abs() > 1e-4
+            || doc.input.shadows.abs() > 1e-4;
         let guide_halo = if has_hi_sh {
-            let rad = (short_side * 0.015).round().clamp(4.0, 20.0);
+            let rad = (short_side * 0.015).round().max(1.0);
             (rad * 2.0 + 4.0).ceil() as u32
+        } else {
+            0
+        };
+        let has_dir_diff = doc.layers.iter().any(|l| {
+            l.visible
+                && matches!(&l.kind, LayerKind::Chromogenic(ch) if ch.inhibition_tolerance.clamp(0.0, 1.0) > 1e-5)
+        });
+        let dir_halo = if has_dir_diff {
+            ((short_side * 0.004).max(0.5) * 2.0 + 4.0).ceil() as u32
         } else {
             0
         };
         let dynamic_halo = ((sigma_max * 2.0).ceil() as u32)
             .max(guide_halo)
+            .max(dir_halo)
             .clamp(DEFAULT_TILE_HALO, 192);
         let throttled = photon_core::is_background_throttled();
         let use_fused_fast = can_use_fused_chromo_absorb(doc, false);
@@ -1188,11 +1622,7 @@ impl SpectralGpuEngine {
         let max_padded_side = (((safe_spec_bytes / bytes_per_px_budget) as f64).sqrt().floor() as u32).max(320);
         let max_tile_by_limit = max_padded_side.saturating_sub(dynamic_halo * 2).max(256);
         let target_tile = if throttled {
-            if use_fused_fast && device_max_bind >= 64 * 1024 * 1024 {
-                1536_u32
-            } else {
-                1280_u32
-            }
+            1280_u32
         } else {
             1536_u32
         };
@@ -1212,7 +1642,7 @@ impl SpectralGpuEngine {
             && (total_px * 64) <= safe_spec_bytes
         {
             let _gpu_slot = photon_core::acquire_export_gpu_slot();
-            let act_maps: Option<std::sync::Arc<CachedActivationMaps>> = None;
+            let act_maps = self.compute_or_get_activation_at_res(img, 0, doc, input_meter_gain, false);
             self.render_emitted_region(
                 &img.linear_rec2020,
                 img.width,
@@ -1311,7 +1741,7 @@ impl SpectralGpuEngine {
 
         let input_meter_gain = compute_input_meter_gain(img, doc);
         let emitted_full = if total_px <= single_pass_max_pixels && visible_chromo_count <= 6 {
-            let act_maps: Option<std::sync::Arc<CachedActivationMaps>> = None;
+            let act_maps = self.compute_or_get_activation_at_res(img, 0, doc, input_meter_gain, false);
             self.render_emitted_region(
                 &img.linear_rec2020,
                 img.width,
@@ -1338,7 +1768,7 @@ impl SpectralGpuEngine {
         request_high_bit: bool,
     ) -> Result<RenderOutput, GpuError> {
         let input_meter_gain = compute_input_meter_gain(img, doc);
-        let act_maps: Option<std::sync::Arc<CachedActivationMaps>> = None;
+        let act_maps = self.compute_or_get_activation_at_res(img, 0, doc, input_meter_gain, false);
         let emitted_full = self.render_emitted_region(
             &img.linear_rec2020,
             img.width,
@@ -1382,6 +1812,9 @@ impl SpectralGpuEngine {
         input_meter_gain: f32,
         bypass_imaging: bool,
     ) -> Result<f32, GpuError> {
+        if self.is_faulted() {
+            return Err(GpuError::DeviceError("GPU device previously faulted".into()));
+        }
         let w = img.width;
         let h = img.height;
         let visible_chromo_count = if bypass_imaging {
@@ -1404,18 +1837,16 @@ impl SpectralGpuEngine {
         let act_maps = if bypass_imaging {
             None
         } else {
-            self.compute_or_get_activation_at_res(img, image_id, doc, input_meter_gain)
+            self.compute_or_get_activation_at_res(img, image_id, doc, input_meter_gain, false)
         };
-        let has_scatter = !bypass_imaging
-            && doc.layers.iter().any(|l| {
-                l.visible && matches!(&l.kind, LayerKind::Filter(fl) if fl.scattering > 1e-4)
-            });
+        let doc_has_scatter = doc.layers.iter().any(|l| {
+            l.visible && matches!(&l.kind, LayerKind::Filter(fl) if fl.scattering > 1e-4)
+        });
         let mut cache = self.preview_cache.lock().unwrap();
+        let target_y = cache.get_or_compute_orig_meter_y(image_id, img);
         cache.ensure_src_buf(&self.device, &self.queue, image_id, w, h, &img.linear_rec2020);
         cache.ensure_work_buffers(&self.device, w, h, visible_chromo_count, reflect_count);
-        if has_scatter {
-            cache.ensure_scatter_pool(&self.device, w, h);
-        }
+        cache.ensure_scatter_pool(&self.device, w, h, doc_has_scatter, doc_has_scatter && !bypass_imaging);
 
         let hue_frame_ts = cache.begin_hue_lut_frame();
         let mut hue_keys = Vec::with_capacity(visible_chromo_count);
@@ -1441,6 +1872,7 @@ impl SpectralGpuEngine {
         let c = &*cache;
         let hue_bufs: Vec<&wgpu::Buffer> =
             hue_keys.iter().map(|k| &c.hue_lut_cache[k].1).collect();
+        let scene_dr = compute_scene_dr_stats(img, doc, input_meter_gain);
         self.encode_spectral_passes(
             &mut enc,
             c.cached_src_buf.as_ref().unwrap(),
@@ -1464,11 +1896,14 @@ impl SpectralGpuEngine {
             doc,
             w.min(h) as f32,
             input_meter_gain,
+            scene_dr,
             2,
             bypass_imaging,
             act_maps.as_deref().map(|m| (m, [0.0, 0.0, 1.0, 1.0])),
             None,
-            if has_scatter { c.scatter_pool.as_ref() } else { None },
+            c.scatter_pool.as_ref(),
+            None,
+            false,
         );
 
         let reduce_u = make_uniform_buf(
@@ -1492,10 +1927,16 @@ impl SpectralGpuEngine {
                 entry_buf(1, c.emitted_buf.as_ref().unwrap()),
                 entry_buf(2, &c.dummy_spec_param),
                 entry_buf(3, &c.luma_partial_buf),
-                entry_buf(4, &c.dummy_hdr_buf),
+                entry_buf(4, &c.luma_hist_buf),
                 entry_buf(5, &c.dummy_rgba16_buf),
             ],
         });
+        {
+            let mut pass = enc.begin_compute_pass(&Default::default());
+            pass.set_pipeline(&self.pipe_luma_hist_reduce);
+            pass.set_bind_group(0, &bg_reduce, &[]);
+            pass.dispatch_workgroups(64, 1, 1);
+        }
         {
             let mut pass = enc.begin_compute_pass(&Default::default());
             pass.set_pipeline(&self.pipe_luma_reduce);
@@ -1505,10 +1946,15 @@ impl SpectralGpuEngine {
         enc.copy_buffer_to_buffer(&c.luma_partial_buf, 0, &c.luma_rb_buf, 0, 64 * 16);
         self.queue.submit(Some(enc.finish()));
         let partials: Vec<[f32; 4]> = readback_vec(&self.device, &c.luma_rb_buf)?;
-        let sum_y: f64 = partials.iter().map(|v| v[0] as f64).sum();
-        let mean_y = (sum_y / ((w as usize) * (h as usize)).max(1) as f64) as f32;
-        if mean_y > 1e-5 {
-            Ok((0.184 / mean_y).clamp(1e-3, 1e3))
+        let sum_p: f64 = partials.iter().map(|v| v[0] as f64).sum();
+        let mean_p = (sum_p / ((w as usize) * (h as usize)).max(1) as f64) as f32;
+        let mean_y = if mean_p > 0.0 && mean_p.is_finite() {
+            mean_p.powf(1.0 / 0.6)
+        } else {
+            0.0
+        };
+        if mean_y > 1e-9 && mean_y.is_finite() {
+            Ok((target_y / mean_y).clamp(1e-6, 1e6))
         } else {
             Ok(1.0)
         }
@@ -1538,6 +1984,41 @@ impl SpectralGpuEngine {
             2,
             false,
             None,
+            None,
+            None,
+            false,
+        )
+    }
+
+    /// Lightweight single-submission preview path for live camera sub-preview streaming.
+    /// Uses `quality_level = 0` (fast scattering pyramid) and skips multi-pass GPU->CPU
+    /// texture activation readbacks that would otherwise stall every frame to 2-3 fps.
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_preview_cached_fast_stream(
+        &self,
+        img: &DecodedImage,
+        image_id: u64,
+        doc: &EditDocument,
+        global_input_meter_gain: Option<f32>,
+        sensor_auto_gain_override: Option<f32>,
+        full_short_side_override: Option<f32>,
+        target_output_short_px: Option<u32>,
+    ) -> Result<RenderOutput, GpuError> {
+        self.render_preview_cached_inner(
+            img,
+            image_id,
+            doc,
+            global_input_meter_gain,
+            sensor_auto_gain_override,
+            full_short_side_override,
+            target_output_short_px,
+            None,
+            0,
+            false,
+            None,
+            None,
+            None,
+            true,
         )
     }
 
@@ -1555,12 +2036,40 @@ impl SpectralGpuEngine {
         quality_level: u8,
         bypass_imaging: bool,
         precomputed_act: Option<(std::sync::Arc<CachedActivationMaps>, [f32; 4])>,
+        precomputed_scatter: Option<(std::sync::Arc<CachedGlobalScatterField>, [f32; 4], f32)>,
+        scene_dr_override: Option<SceneDynamicRangeStats>,
+        skip_activation: bool,
     ) -> Result<RenderOutput, GpuError> {
+        if self.is_faulted() {
+            return Err(GpuError::DeviceError("GPU device previously faulted".into()));
+        }
+        let orig_w = img.width.max(1);
+        let orig_h = img.height.max(1);
+        let doc_has_scatter = doc.layers.iter().any(|l| {
+            l.visible && matches!(&l.kind, LayerKind::Filter(fl) if fl.scattering > 1e-4)
+        });
+        let safe_work_px = self.safe_preview_work_px(doc, bypass_imaging);
+        let clamped_img;
+        let (img, image_id) = if (orig_w as usize) * (orig_h as usize) > safe_work_px {
+            let s = (safe_work_px as f64 / ((orig_w as f64) * (orig_h as f64))).sqrt();
+            let nw = ((orig_w as f64 * s).floor() as u32).max(64);
+            let nh = ((orig_h as f64 * s).floor() as u32).max(64);
+            clamped_img = resample_decoded_subrect(img, 0.0, 0.0, 1.0, 1.0, nw, nh);
+            let clamped_id =
+                image_id.wrapping_mul(0x100000001b3) ^ ((nw as u64) << 32) ^ (nh as u64);
+            (&clamped_img, clamped_id)
+        } else {
+            (img, image_id)
+        };
         let w = img.width.max(1);
         let h = img.height.max(1);
         let input_meter_gain =
             global_input_meter_gain.unwrap_or_else(|| compute_input_meter_gain(img, doc));
-        let full_short_side = full_short_side_override.unwrap_or_else(|| w.min(h) as f32);
+        let full_short_side = match full_short_side_override {
+            Some(fs) if w != orig_w || h != orig_h => fs * (w as f32 / orig_w as f32),
+            Some(fs) => fs,
+            None => w.min(h) as f32,
+        };
 
         let visible_chromo_count = if bypass_imaging {
             0
@@ -1607,25 +2116,19 @@ impl SpectralGpuEngine {
             )
         };
 
-        let resolved_act = if bypass_imaging {
+        let resolved_act = if bypass_imaging || skip_activation {
             None
         } else if precomputed_act.is_some() {
             precomputed_act
         } else {
-            self.compute_or_get_activation_at_res(img, image_id, doc, input_meter_gain)
+            self.compute_or_get_activation_at_res(img, image_id, doc, input_meter_gain, quality_level == 0)
                 .map(|m| (m, [0.0, 0.0, 1.0, 1.0]))
         };
 
-        let has_scatter = !bypass_imaging
-            && doc.layers.iter().any(|l| {
-                l.visible && matches!(&l.kind, LayerKind::Filter(fl) if fl.scattering > 1e-4)
-            });
         let mut cache = self.preview_cache.lock().unwrap();
         cache.ensure_src_buf(&self.device, &self.queue, image_id, w, h, &img.linear_rec2020);
         cache.ensure_work_buffers(&self.device, w, h, visible_chromo_count, reflect_count);
-        if has_scatter {
-            cache.ensure_scatter_pool(&self.device, w, h);
-        }
+        cache.ensure_scatter_pool(&self.device, w, h, doc_has_scatter, doc_has_scatter && !bypass_imaging);
         cache.ensure_out_buffers(&self.device, ow, oh);
 
         let hue_frame_ts = cache.begin_hue_lut_frame();
@@ -1644,18 +2147,18 @@ impl SpectralGpuEngine {
             }
         }
 
-        let (dist_lut_vec, dist_center, dist_tan) = if let Some(d) = &img.distortion {
-            (d.radial_scale_lut.clone(), d.center, d.tangential)
+        let (custom_dist_buf, dist_center, dist_tan) = if let Some(d) = &img.distortion {
+            let buf = self
+                .device
+                .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some("preview_dist_lut"),
+                    contents: bytemuck::cast_slice(&d.radial_scale_lut),
+                    usage: wgpu::BufferUsages::STORAGE,
+                });
+            (Some(buf), d.center, d.tangential)
         } else {
-            (vec![1.0_f32; 64], [0.5, 0.5], [0.0, 0.0])
+            (None, [0.5, 0.5], [0.0, 0.0])
         };
-        let dist_buf = self
-            .device
-            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("preview_dist_lut"),
-                contents: bytemuck::cast_slice(&dist_lut_vec),
-                usage: wgpu::BufferUsages::STORAGE,
-            });
 
         let cs_id = match doc.print.output_color_space {
             OutputColorSpace::SRgb => 0.0,
@@ -1665,14 +2168,24 @@ impl SpectralGpuEngine {
         let (q_turns, fine_deg) = doc.print.effective_rotation();
         let rot_rad = fine_deg.to_radians();
 
+        let gpu_scene_avg_target_y = if sensor_auto_gain_override.is_none()
+            && doc.print.auto_exposure_mode == AutoExposureMode::SceneAverage
+        {
+            cache.get_or_compute_orig_meter_y(image_id, img)
+        } else {
+            0.0
+        };
         let mut enc = self
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("fast_preview_enc"),
             });
         let c = &*cache;
+        let dist_buf: &wgpu::Buffer = custom_dist_buf.as_ref().unwrap_or(&c.default_dist_buf);
         let hue_bufs: Vec<&wgpu::Buffer> =
             hue_keys.iter().map(|k| &c.hue_lut_cache[k].1).collect();
+        let scene_dr =
+            scene_dr_override.unwrap_or_else(|| compute_scene_dr_stats(img, doc, input_meter_gain));
         self.encode_spectral_passes(
             &mut enc,
             c.cached_src_buf.as_ref().unwrap(),
@@ -1696,11 +2209,25 @@ impl SpectralGpuEngine {
             doc,
             full_short_side,
             input_meter_gain,
+            scene_dr,
             quality_level,
             bypass_imaging,
             resolved_act.as_ref().map(|(m, rect)| (m.as_ref(), *rect)),
             None,
-            if has_scatter { c.scatter_pool.as_ref() } else { None },
+            c.scatter_pool.as_ref(),
+            precomputed_scatter.as_ref().map(|(field, rect, halo_px)| {
+                let scaled_halo = if w != orig_w || h != orig_h {
+                    halo_px * (w as f32 / orig_w as f32)
+                } else {
+                    *halo_px
+                };
+                ScatterRegionContext {
+                    global_field: field.as_ref(),
+                    region_rect: *rect,
+                    available_halo_px: scaled_halo,
+                }
+            }),
+            false,
         );
 
         let mut use_gpu_scene_avg = false;
@@ -1729,12 +2256,18 @@ impl SpectralGpuEngine {
                         entries: &[
                             entry_buf(0, &reduce_u),
                             entry_buf(1, c.emitted_buf.as_ref().unwrap()),
-                            entry_buf(2, &dist_buf),
+                            entry_buf(2, dist_buf),
                             entry_buf(3, &c.luma_partial_buf),
-                            entry_buf(4, &c.dummy_hdr_buf),
+                            entry_buf(4, &c.luma_hist_buf),
                             entry_buf(5, &c.dummy_rgba16_buf),
                         ],
                     });
+                    {
+                        let mut pass = enc.begin_compute_pass(&Default::default());
+                        pass.set_pipeline(&self.pipe_luma_hist_reduce);
+                        pass.set_bind_group(0, &bg_reduce, &[]);
+                        pass.dispatch_workgroups(64, 1, 1);
+                    }
                     {
                         let mut pass = enc.begin_compute_pass(&Default::default());
                         pass.set_pipeline(&self.pipe_luma_reduce);
@@ -1749,7 +2282,7 @@ impl SpectralGpuEngine {
 
         let total_gain = auto_gain * doc.print.exposure_ev.exp2();
         let eff_dr_stops = if bypass_imaging {
-            11.0
+            12.0
         } else {
             doc.print.dynamic_range_stops.clamp(3.0, 32.0)
         };
@@ -1786,7 +2319,7 @@ impl SpectralGpuEngine {
                         full_dims[0],
                         full_dims[1],
                         zoom_in,
-                        if use_gpu_scene_avg { 1.0 } else { 0.0 },
+                        if use_gpu_scene_avg { gpu_scene_avg_target_y } else { 0.0 },
                     ]
                 },
             },
@@ -1797,7 +2330,7 @@ impl SpectralGpuEngine {
             entries: &[
                 entry_buf(0, &sensor_u_buf),
                 entry_buf(1, c.emitted_buf.as_ref().unwrap()),
-                entry_buf(2, &dist_buf),
+                entry_buf(2, dist_buf),
                 entry_buf(
                     3,
                     if use_gpu_scene_avg {
@@ -1831,6 +2364,9 @@ impl SpectralGpuEngine {
             c.rb_rgba8_buf.as_ref().unwrap(),
             rb_bytes,
         )?;
+        if self.is_faulted() {
+            return Err(GpuError::DeviceError("GPU uncaptured error during preview render".into()));
+        }
         Ok(RenderOutput {
             width: ow,
             height: oh,
@@ -1907,11 +2443,13 @@ impl SpectralGpuEngine {
         let roi_w = spec.roi_w.clamp(0.01, 1.0 - roi_l);
         let roi_h = spec.roi_h.clamp(0.01, 1.0 - roi_t);
         let q_level = spec.quality_level.min(2);
+        let safe_gpu_px = self.safe_preview_work_px(doc, bypass_imaging);
         let work_px_cap = if spec.max_work_px == 0 {
             1_500_000_usize
         } else {
             (spec.max_work_px as usize).clamp(80_000, 3_600_000)
-        };
+        }
+        .min(safe_gpu_px);
         if !spec.is_zoomed || (roi_w >= 0.98 && roi_h >= 0.98) {
             let base_short = base_preview.width.min(base_preview.height);
             let base_px = (base_preview.width.max(1) as usize) * (base_preview.height.max(1) as usize);
@@ -1960,6 +2498,18 @@ impl SpectralGpuEngine {
                     cache.last_scaled_img = Some(res.clone());
                     res
                 });
+                let full_act = if bypass_imaging {
+                    None
+                } else {
+                    self.compute_or_get_activation_at_res(
+                        base_preview,
+                        base_id,
+                        doc,
+                        global_input_meter_gain,
+                        q_level == 0,
+                    )
+                    .map(|m| (m, [0.0, 0.0, 1.0, 1.0]))
+                };
                 return self.render_preview_cached_inner(
                     &scaled_img,
                     scaled_key,
@@ -1971,7 +2521,10 @@ impl SpectralGpuEngine {
                     None,
                     q_level,
                     bypass_imaging,
+                    full_act,
                     None,
+                    None,
+                    false,
                 );
             }
             return self.render_preview_cached_inner(
@@ -1986,6 +2539,9 @@ impl SpectralGpuEngine {
                 q_level,
                 bypass_imaging,
                 None,
+                None,
+                None,
+                false,
             );
         }
 
@@ -2058,13 +2614,16 @@ impl SpectralGpuEngine {
                 LayerKind::Chromogenic(_) => None,
             })
             .fold(0.0_f32, f32::max);
+        let has_hi_sh = !bypass_imaging
+            && (doc.input.highlights.abs() > 1e-4 || doc.input.shadows.abs() > 1e-4);
+        let min_halo = if has_hi_sh { 0.032_f32 } else { 0.012_f32 };
         let span_min = (max_sx - min_sx).min(max_sy - min_sy).max(0.01);
         let halo_norm = if max_scatter <= 1e-4 {
-            0.012_f32
+            min_halo
         } else {
             (0.018 + max_scatter * 0.075)
                 .min((span_min * 0.65).max(0.024))
-                .clamp(0.018, 0.12)
+                .clamp(min_halo.max(0.018), 0.12)
         };
         let mut sub_x0 = (min_sx - halo_norm).clamp(0.0, 0.98);
         let mut sub_y0 = (min_sy - halo_norm).clamp(0.0, 0.98);
@@ -2082,7 +2641,8 @@ impl SpectralGpuEngine {
             work_px_cap.max(3_600_000_usize)
         } else {
             work_px_cap
-        };
+        }
+        .min(safe_gpu_px);
         let target_short = (spec.viewport_short_px.clamp(240, 2200) as f32)
             .min((native_vis_short * 1.15).max(240.0));
         let (mut ow, mut oh) = if vis_aspect >= 1.0 {
@@ -2188,6 +2748,31 @@ impl SpectralGpuEngine {
         let eq_full_sw = work_w as f32 / sub_w;
         let eq_full_sh = work_h as f32 / sub_h;
         let equiv_full_short_side = eq_full_sw.min(eq_full_sh);
+        let full_scene_dr = compute_scene_dr_stats(base_preview, doc, global_input_meter_gain);
+        let global_scatter = if bypass_imaging || max_scatter <= 1e-4 {
+            None
+        } else {
+            self.compute_or_get_global_scatter_field(
+                base_preview,
+                base_id,
+                doc,
+                global_input_meter_gain,
+                full_scene_dr,
+            )
+        };
+        let roi_halo_px = halo_norm * equiv_full_short_side;
+        let global_act = if bypass_imaging {
+            None
+        } else {
+            self.compute_or_get_activation_at_res(
+                base_preview,
+                base_id,
+                doc,
+                global_input_meter_gain,
+                q_level == 0,
+            )
+            .map(|m| (m, [sub_x0, sub_y0, sub_w, sub_h]))
+        };
 
         self.render_preview_cached_inner(
             &cropped,
@@ -2206,7 +2791,10 @@ impl SpectralGpuEngine {
             }),
             q_level,
             bypass_imaging,
-            None,
+            global_act,
+            global_scatter.map(|f| (f, [sub_x0, sub_y0, sub_w, sub_h], roi_halo_px)),
+            Some(full_scene_dr),
+            false,
         )
     }
 
@@ -2339,17 +2927,7 @@ impl SpectralGpuEngine {
                     ));
                 }
                 LayerKind::Filter(fl) => {
-                    let mut trans = [1.0_f32; NUM_BANDS];
-                    for (k, tr) in trans.iter_mut().enumerate() {
-                        let abs = bake_curve_lut(
-                            &fl.filter_curve,
-                            band_wavelength(k),
-                            band_wavelength(k),
-                            2,
-                            ExtrapolationMode::HorizontalClamp { min: 0.0, max: 1.0 },
-                        )[0];
-                        *tr = (1.0 - abs).clamp(0.0, 1.0);
-                    }
+                    let trans = photon_core::curve::eval_filter_emphasis_transmission(&fl.filter_curve);
                     let buf = self
                         .device
                         .create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -2405,17 +2983,8 @@ impl SpectralGpuEngine {
                 && matches!(&l.kind, LayerKind::Chromogenic(ch) if ch.has_active_texture_activation())
         });
         let act_maps: Option<std::sync::Arc<CachedActivationMaps>> = if has_active_tex {
-            let long = w.max(h).max(1);
-            let act_scale = if long > 1024 { 1024.0 / long as f32 } else { 1.0 };
-            let act_w = ((w as f32 * act_scale).round() as u32).max(64).min(w);
-            let act_h = ((h as f32 * act_scale).round() as u32).max(64).min(h);
-            let small_img = if act_w == w && act_h == h {
-                img.clone()
-            } else {
-                resample_decoded_subrect(img, 0.0, 0.0, 1.0, 1.0, act_w, act_h)
-            };
             let _gpu_slot = photon_core::acquire_export_gpu_slot();
-            self.compute_or_get_activation_at_res(&small_img, 0, doc, input_meter_gain)
+            self.compute_or_get_activation_at_res(img, 0, doc, input_meter_gain, false)
         } else {
             None
         };
@@ -2587,6 +3156,12 @@ impl SpectralGpuEngine {
         let hue_refs: Vec<&wgpu::Buffer> = ws_hue_lut_bufs.iter().collect();
         let prebaked = self.prebake_spectral_params(doc, false);
         let scatter_pool = has_any_scatter.then(|| ScatterScratchPool::new(&self.device, max_rw, max_rh));
+        let scene_dr = compute_scene_dr_stats(img, doc, input_meter_gain);
+        let global_scatter = if has_any_scatter {
+            self.compute_or_get_global_scatter_field(img, 0, doc, input_meter_gain, scene_dr)
+        } else {
+            None
+        };
         let short_side = w.min(h) as f32;
 
         let mut src_vec4: Vec<[f32; 4]> = Vec::with_capacity(max_px);
@@ -2638,11 +3213,18 @@ impl SpectralGpuEngine {
                 doc,
                 short_side,
                 input_meter_gain,
+                scene_dr,
                 2,
                 false,
                 act_maps.as_deref().map(|m| (m, tile_sub)),
                 Some(&prebaked),
                 scatter_pool.as_ref(),
+                global_scatter.as_deref().map(|field| ScatterRegionContext {
+                    global_field: field,
+                    region_rect: tile_sub,
+                    available_halo_px: tile_halo as f32,
+                }),
+                photon_core::is_background_throttled() || photon_core::is_ui_yield_mode(),
             );
             let copy_bytes = (px_count * 16) as u64;
             enc.copy_buffer_to_buffer(&ws_emitted_buf, 0, &ws_readbacks[slot], 0, copy_bytes);
@@ -2709,6 +3291,8 @@ impl SpectralGpuEngine {
             drop(gpu_slot);
             if photon_core::has_subpreview_waiter() {
                 std::thread::sleep(std::time::Duration::from_millis(2));
+            } else if photon_core::is_ui_yield_mode() {
+                std::thread::yield_now();
             }
             gpu_slot = photon_core::acquire_export_gpu_slot();
             pending = Some((next_slot, next_tile, submit_tile(next_slot, &next_tile)));
@@ -2721,29 +3305,36 @@ impl SpectralGpuEngine {
         Ok(full_emitted)
     }
 
-    /// Dispatches energy-conserving 4-octave Moffat heavy-tail optical scattering PSF.
-    /// Keeps a crisp 18%+ unblurred center core blended with 4 geometric-octave halos so lights
-    /// bloom with a long filmic tail instead of looking blurry / out-of-focus.
+    /// Dispatches energy-conserving scale-invariant 4-octave Moffat heavy-tail optical scattering PSF.
+    /// Round-99: Defines all 4 geometric octaves strictly as linear fractions of `short_side`
+    /// (`0.72% / 1.44% / 2.88% / 5.76%` at `s = 1.0`) via dynamic pyramid base-level shifting (`2x..128x`),
+    /// and seamlessly delegates coarse octaves exceeding tile/ROI halo margins to a precomputed
+    /// low-res full-image global scatter field when provided.
     #[allow(clippy::too_many_arguments)]
     fn dispatch_spectral_scattering(
         &self,
         enc: &mut wgpu::CommandEncoder,
         beam_buf: &wgpu::Buffer,
-        _aux_spec_buf: &wgpu::Buffer,
+        aux_spec_buf: &wgpu::Buffer,
         dummy_spec_param: &wgpu::Buffer,
         w: u32,
         h: u32,
         scattering: f32,
+        scattering_threshold: f32,
+        scene_dr: SceneDynamicRangeStats,
+        spec_norm_scale: f32,
         short_side: f32,
         quality_level: u8,
         scatter_pool: Option<&ScatterScratchPool>,
+        region_ctx: Option<(ScatterRegionContext<'_>, usize)>,
+        mut capture_octaves: Option<&mut Vec<(u32, u32, wgpu::Buffer)>>,
     ) {
         let s = scattering.clamp(0.0, 1.0);
         if s <= 1e-4 {
             return;
         }
         let owned_pool;
-        let pool = match scatter_pool {
+        let pool = match scatter_pool.filter(|p| p.can_fit(w, h)) {
             Some(p) => p,
             None => {
                 owned_pool = ScatterScratchPool::new(&self.device, w, h);
@@ -2752,18 +3343,135 @@ impl SpectralGpuEngine {
         };
 
         let full_bytes = (w as usize) * (h as usize) * 16 * 4;
+        let fallback_tail;
+        let tail_buf: &wgpu::Buffer = if (aux_spec_buf.size() as usize) >= full_bytes {
+            aux_spec_buf
+        } else {
+            fallback_tail = make_rw_buffer(&self.device, "scatter_tail_fallback", full_bytes);
+            &fallback_tail
+        };
         enc.copy_buffer_to_buffer(beam_buf, 0, &pool.sharp_buf, 0, full_bytes as u64);
 
-        // Build up to 4 octave pyramid levels normalized by resolution (independent of interactive tier)
-        let _ = quality_level;
-        let scale_factor = (short_side / 800.0).clamp(0.35, 3.0);
-        let max_levels = 4_usize;
-        let max_rad = 12.0;
+        let thresh_norm = scattering_threshold.clamp(0.0, 1.0);
+        let use_thresh = thresh_norm > 1e-4;
+        let (y_thresh_beam, thresh_param_buf): (f32, Option<wgpu::Buffer>) = if use_thresh {
+            let log_t = scene_dr.log_p05 + thresh_norm * (scene_dr.log_p995 - scene_dr.log_p05);
+            let yt = (log_t.exp2() * spec_norm_scale).max(1e-6);
+            let knee = (yt * 0.45).max(1e-5 * spec_norm_scale);
+            let mut param_vals = [0.0_f32; NUM_BANDS + 1];
+            param_vals[..NUM_BANDS].copy_from_slice(&self.cie_y_cal_vals);
+            param_vals[NUM_BANDS] = knee;
+            let pbuf = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("scatter_thresh_y_param"),
+                contents: bytemuck::cast_slice(&param_vals),
+                usage: wgpu::BufferUsages::STORAGE,
+            });
+            let u_ext = make_uniform_buf(
+                &self.device,
+                "scatter_extract_u",
+                &LayerOpUniforms {
+                    params: [w as f32, h as f32, yt, knee],
+                },
+            );
+            let bg_ext = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("bg_scatter_extract"),
+                layout: &self.bgl_layer_op,
+                entries: &[
+                    entry_buf(0, &u_ext),
+                    entry_buf(1, &pbuf),
+                    entry_buf(2, beam_buf),
+                    entry_buf(3, tail_buf),
+                ],
+            });
+            {
+                let mut pass = enc.begin_compute_pass(&Default::default());
+                pass.set_pipeline(&self.pipe_spec_extract_scatter_src);
+                pass.set_bind_group(0, &bg_ext, &[]);
+                pass.dispatch_workgroups(w.div_ceil(8), h.div_ceil(8), 1);
+            }
+            (yt, Some(pbuf))
+        } else {
+            (0.0, None)
+        };
+
+        const MOFFAT_WEIGHTS: [f32; 4] = [0.38, 0.28, 0.20, 0.14];
+        let fast_interactive = quality_level == 0 && capture_octaves.is_none();
+        let max_rad: f32 = if fast_interactive { 6.0 } else { 12.0 };
+
+        // Scale-invariant physical Moffat octaves: linear in `short_side` with zero sqrt/clamp collapse.
+        // At s = 1.0, target_sigma0 = 0.72% of short_side -> 4 octaves = 0.72%, 1.44%, 2.88%, 5.76%.
+        let eff_short = short_side.max(64.0);
+        let target_sigma0 = eff_short * (2.0 + 1.6 * s) / 500.0;
+        let mut k_base: usize = 0;
+        while k_base < (SCATTER_MAX_PYR_LEVELS - 4)
+            && (target_sigma0 / (1_u32 << (k_base + 1)) as f32) > 3.6
+        {
+            k_base += 1;
+        }
+        // Round 121: During interactive slider drag (quality_level == 0), shift pyramid 1 level
+        // coarser (4x fewer pixels) and tighten blur cutoff so mobile dragging stays responsive.
+        if fast_interactive && k_base < (SCATTER_MAX_PYR_LEVELS - 4) && (w >> (k_base + 2)) >= 12 && (h >> (k_base + 2)) >= 12 {
+            k_base += 1;
+        }
+        let sig_local = target_sigma0 / (1_u32 << (k_base + 1)) as f32;
+        // Compensate the ~0.30 px^2 spatial variance introduced by 2x box downsampling so level
+        // transitions across k_base = 0 -> 1 -> 2 -> 3 stay continuous and smooth.
+        let sig_blur = (sig_local * sig_local - 0.30).max(0.55 * 0.55).sqrt().min(5.5);
+        let rad_mult = if fast_interactive { 1.6 } else { 2.2 };
+        let rad = (sig_blur * rad_mult).ceil().clamp(1.0, max_rad);
+        let scatter_gauss_weights = build_gaussian_weights_lut(sig_blur, rad as usize);
+        let scatter_gauss_weights_buf = self
+            .device
+            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("scatter_gauss_weights"),
+                contents: bytemuck::cast_slice(&scatter_gauss_weights),
+                usage: wgpu::BufferUsages::STORAGE,
+            });
+
+        // Determine if a global low-res scatter field is available for this layer and how many
+        // fine octaves safely fit inside the current tile/ROI halo margin.
+        let global_layer_octs: Option<(&GlobalScatterLayerOctaves, [f32; 4])> =
+            region_ctx.and_then(|(ctx, layer_idx)| {
+                ctx.global_field
+                    .per_layer
+                    .get(layer_idx)
+                    .and_then(|o| o.as_ref())
+                    .filter(|g| !g.octaves.is_empty())
+                    .map(|g| (g, ctx.region_rect))
+            });
+
+        let local_target_count: usize = if let Some((ctx, _)) = region_ctx {
+            if global_layer_octs.is_some() {
+                let mut cnt = 0_usize;
+                for oct_i in 0..4 {
+                    let oct_sigma_px = target_sigma0 * (1_u32 << oct_i) as f32;
+                    let lvl_shift = k_base + 1 + oct_i;
+                    let dim_ok = (w >> lvl_shift) >= 6 && (h >> lvl_shift) >= 6;
+                    if dim_ok && oct_sigma_px * 2.0 <= ctx.available_halo_px {
+                        cnt = oct_i + 1;
+                    } else {
+                        break;
+                    }
+                }
+                cnt
+            } else {
+                4
+            }
+        } else {
+            4
+        };
+
+        let max_build_levels = if local_target_count == 0 {
+            0
+        } else {
+            (k_base + local_target_count).min(SCATTER_MAX_PYR_LEVELS)
+        };
+
         let mut level_dims: Vec<(u32, u32)> = vec![(w, h)];
         let mut cw = w;
         let mut ch = h;
 
-        for lvl_idx in 0..max_levels {
+        for lvl_idx in 0..max_build_levels {
             if cw <= 8 || ch <= 8 {
                 break;
             }
@@ -2771,12 +3479,16 @@ impl SpectralGpuEngine {
             let nh = ch.div_ceil(2).max(1);
             let lvl_bytes = (nw as usize) * (nh as usize) * 16 * 4;
             let dst = &pool.pyr_down[lvl_idx];
-            let scratch = &pool.pyr_scratch[lvl_idx];
-            let next_raw = &pool.pyr_raw[lvl_idx];
-            let src_ref = if lvl_idx == 0 {
-                beam_buf
+            let scratch = &pool.shared_scratch;
+            let src_ref = match lvl_idx {
+                0 => if use_thresh { tail_buf } else { beam_buf },
+                _ if lvl_idx % 2 == 1 => &pool.pyr_raw_ping,
+                _ => &pool.pyr_raw_pong,
+            };
+            let next_raw = if lvl_idx % 2 == 0 {
+                &pool.pyr_raw_ping
             } else {
-                &pool.pyr_raw[lvl_idx - 1]
+                &pool.pyr_raw_pong
             };
 
             let u_down = make_uniform_buf(
@@ -2804,35 +3516,47 @@ impl SpectralGpuEngine {
             }
 
             // Copy downsampled level before blurring so next level builds from crisp box pyramid
-            enc.copy_buffer_to_buffer(dst, 0, next_raw, 0, lvl_bytes as u64);
+            if lvl_idx + 1 < max_build_levels && nw > 8 && nh > 8 {
+                enc.copy_buffer_to_buffer(dst, 0, next_raw, 0, lvl_bytes as u64);
+            }
 
-            // Clear separable blur at this octave (covering 2px -> 8px -> 28px -> 96px tails)
-            let sig = ((2.0 + 1.6 * s) * scale_factor.sqrt()).clamp(1.2, 5.5);
-            let rad = (sig * 2.2).ceil().clamp(2.0, max_rad);
-            let u_blur = make_uniform_buf(
-                &self.device,
-                "scatter_oct_blur_u",
-                &LayerOpUniforms {
-                    params: [nw as f32, nh as f32, rad, sig],
-                },
-            );
-            let bg_blur = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("bg_scatter_oct_blur"),
-                layout: &self.bgl_layer_op,
-                entries: &[
-                    entry_buf(0, &u_blur),
-                    entry_buf(1, dummy_spec_param),
-                    entry_buf(2, dst),
-                    entry_buf(3, scratch),
-                ],
-            });
-            {
-                let mut pass = enc.begin_compute_pass(&Default::default());
-                pass.set_bind_group(0, &bg_blur, &[]);
-                pass.set_pipeline(&self.pipe_spec_blur_h);
-                pass.dispatch_workgroups(nw.div_ceil(8), nh.div_ceil(8), 1);
-                pass.set_pipeline(&self.pipe_spec_blur_v);
-                pass.dispatch_workgroups(nw.div_ceil(8), nh.div_ceil(8), 1);
+            // Levels below `k_base` are pure cheap 2x downsampling steps; only the 4 active
+            // Moffat octaves (`lvl_idx >= k_base`) run separable Gaussian blur passes.
+            if lvl_idx >= k_base {
+                let u_blur = make_uniform_buf(
+                    &self.device,
+                    "scatter_oct_blur_u",
+                    &LayerOpUniforms {
+                        params: [nw as f32, nh as f32, rad, sig_blur],
+                    },
+                );
+                let bg_blur = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("bg_scatter_oct_blur"),
+                    layout: &self.bgl_layer_op,
+                    entries: &[
+                        entry_buf(0, &u_blur),
+                        entry_buf(1, &scatter_gauss_weights_buf),
+                        entry_buf(2, dst),
+                        entry_buf(3, scratch),
+                    ],
+                });
+                {
+                    let mut pass = enc.begin_compute_pass(&Default::default());
+                    pass.set_bind_group(0, &bg_blur, &[]);
+                    pass.set_pipeline(&self.pipe_spec_blur_h);
+                    pass.dispatch_workgroups(nw.div_ceil(8), nh.div_ceil(8), 1);
+                }
+                {
+                    let mut pass = enc.begin_compute_pass(&Default::default());
+                    pass.set_bind_group(0, &bg_blur, &[]);
+                    pass.set_pipeline(&self.pipe_spec_blur_v);
+                    pass.dispatch_workgroups(nw.div_ceil(8), nh.div_ceil(8), 1);
+                }
+                if let Some(cap_vec) = capture_octaves.as_deref_mut() {
+                    let oct_buf = make_rw_buffer(&self.device, "global_scatter_oct", lvl_bytes);
+                    enc.copy_buffer_to_buffer(dst, 0, &oct_buf, 0, lvl_bytes as u64);
+                    cap_vec.push((nw, nh, oct_buf));
+                }
             }
 
             level_dims.push((nw, nh));
@@ -2840,153 +3564,532 @@ impl SpectralGpuEngine {
             ch = nh;
         }
 
-        let k = level_dims.len() - 1;
-        if k == 0 {
+        let total_built = level_dims.len() - 1;
+        let built_local = total_built.saturating_sub(k_base).min(4);
+        if built_local == 0 && global_layer_octs.is_none() {
             return;
         }
 
-        // Progressive Moffat heavy-tail reconstruction from coarsest -> finest
-        const MOFFAT_WEIGHTS: [f32; 4] = [0.38, 0.28, 0.20, 0.14];
-        let w_slice = &MOFFAT_WEIGHTS[..k];
-        let w_sum: f32 = w_slice.iter().sum();
+        let use_global_tail = global_layer_octs.is_some() && built_local < 4;
 
-        let mut cur_acc: &wgpu::Buffer = &pool.pyr_down[k - 1];
-        let cur_weight = w_slice[k - 1] / w_sum;
+        // 1) Reconstruct locally computed fine octaves into `tail_buf`.
+        if built_local > 0 {
+            let w_norm: f32 = if use_global_tail {
+                1.0
+            } else {
+                MOFFAT_WEIGHTS[..built_local].iter().sum::<f32>().max(1e-6)
+            };
+            let first_oct_lvl = k_base + 1; // 1-indexed in `level_dims`
+            let top_lvl = k_base + built_local;
+            let mut cur_acc: &wgpu::Buffer = &pool.pyr_down[top_lvl - 1];
+            let top_weight = MOFFAT_WEIGHTS[built_local - 1] / w_norm;
 
-        // Scale coarsest level by its Moffat weight
-        let (c_w, c_h) = level_dims[k];
-        {
-            let u_scale = make_uniform_buf(
+            let (c_w, c_h) = level_dims[top_lvl];
+            {
+                let u_scale = make_uniform_buf(
+                    &self.device,
+                    "scatter_scale_coarse",
+                    &LayerOpUniforms {
+                        params: [c_w as f32, c_h as f32, top_weight, 0.0],
+                    },
+                );
+                let bg_scale = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("bg_scatter_scale_coarse"),
+                    layout: &self.bgl_layer_op,
+                    entries: &[
+                        entry_buf(0, &u_scale),
+                        entry_buf(1, dummy_spec_param),
+                        entry_buf(2, cur_acc),
+                        entry_buf(3, tail_buf),
+                    ],
+                });
+                let mut pass = enc.begin_compute_pass(&Default::default());
+                pass.set_pipeline(&self.pipe_spec_blend);
+                pass.set_bind_group(0, &bg_scale, &[]);
+                pass.dispatch_workgroups(c_w.div_ceil(8), c_h.div_ceil(8), 1);
+            }
+
+            // Step down through blurred octaves: top_lvl - 1 ..= first_oct_lvl
+            for lvl in (first_oct_lvl..top_lvl).rev() {
+                let (sw_l, sh_l) = level_dims[lvl + 1];
+                let (dw_l, dh_l) = level_dims[lvl];
+                let dst_buf = &pool.pyr_down[lvl - 1];
+                let upsampled = &pool.shared_scratch;
+
+                let u_up = make_uniform_buf(
+                    &self.device,
+                    "scatter_up_u",
+                    &LayerOpUniforms {
+                        params: [sw_l as f32, sh_l as f32, dw_l as f32, dh_l as f32],
+                    },
+                );
+                let bg_up = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("bg_scatter_up"),
+                    layout: &self.bgl_layer_op,
+                    entries: &[
+                        entry_buf(0, &u_up),
+                        entry_buf(1, dummy_spec_param),
+                        entry_buf(2, cur_acc),
+                        entry_buf(3, upsampled),
+                    ],
+                });
+                {
+                    let mut pass = enc.begin_compute_pass(&Default::default());
+                    pass.set_pipeline(&self.pipe_spec_up);
+                    pass.set_bind_group(0, &bg_up, &[]);
+                    pass.dispatch_workgroups(dw_l.div_ceil(8), dh_l.div_ceil(8), 1);
+                }
+
+                let oct_idx = lvl - first_oct_lvl;
+                let fine_w = MOFFAT_WEIGHTS[oct_idx] / w_norm;
+                let u_mix = make_uniform_buf(
+                    &self.device,
+                    "scatter_mix_u",
+                    &LayerOpUniforms {
+                        params: [dw_l as f32, dh_l as f32, fine_w, 1.0],
+                    },
+                );
+                let bg_mix = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("bg_scatter_mix"),
+                    layout: &self.bgl_layer_op,
+                    entries: &[
+                        entry_buf(0, &u_mix),
+                        entry_buf(1, dummy_spec_param),
+                        entry_buf(2, dst_buf),
+                        entry_buf(3, upsampled),
+                    ],
+                });
+                {
+                    let mut pass = enc.begin_compute_pass(&Default::default());
+                    pass.set_pipeline(&self.pipe_spec_blend);
+                    pass.set_bind_group(0, &bg_mix, &[]);
+                    pass.dispatch_workgroups(dw_l.div_ceil(8), dh_l.div_ceil(8), 1);
+                }
+                cur_acc = dst_buf;
+            }
+
+            // Progressive 2x bilinear upsample through skipped unblurred base levels (k_base ..= 1)
+            for lvl in (1..first_oct_lvl).rev() {
+                let (sw_l, sh_l) = level_dims[lvl + 1];
+                let (dw_l, dh_l) = level_dims[lvl];
+                let dst_buf = &pool.pyr_down[lvl - 1];
+                let u_up = make_uniform_buf(
+                    &self.device,
+                    "scatter_up_base_u",
+                    &LayerOpUniforms {
+                        params: [sw_l as f32, sh_l as f32, dw_l as f32, dh_l as f32],
+                    },
+                );
+                let bg_up = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("bg_scatter_up_base"),
+                    layout: &self.bgl_layer_op,
+                    entries: &[
+                        entry_buf(0, &u_up),
+                        entry_buf(1, dummy_spec_param),
+                        entry_buf(2, cur_acc),
+                        entry_buf(3, dst_buf),
+                    ],
+                });
+                {
+                    let mut pass = enc.begin_compute_pass(&Default::default());
+                    pass.set_pipeline(&self.pipe_spec_up);
+                    pass.set_bind_group(0, &bg_up, &[]);
+                    pass.dispatch_workgroups(dw_l.div_ceil(8), dh_l.div_ceil(8), 1);
+                }
+                cur_acc = dst_buf;
+            }
+
+            // Final 2x upsample level 1 -> full resolution (`tail_buf`)
+            let (s1w, s1h) = level_dims[1];
+            let u_up_full = make_uniform_buf(
                 &self.device,
-                "scatter_scale_coarse",
+                "scatter_up_full_u",
                 &LayerOpUniforms {
-                    params: [c_w as f32, c_h as f32, cur_weight, 0.0],
+                    params: [s1w as f32, s1h as f32, w as f32, h as f32],
                 },
             );
-            let bg_scale = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("bg_scatter_scale_coarse"),
+            let bg_up_full = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("bg_scatter_up_full"),
                 layout: &self.bgl_layer_op,
                 entries: &[
-                    entry_buf(0, &u_scale),
+                    entry_buf(0, &u_up_full),
                     entry_buf(1, dummy_spec_param),
                     entry_buf(2, cur_acc),
-                    entry_buf(3, &pool.tail_buf),
-                ],
-            });
-            let mut pass = enc.begin_compute_pass(&Default::default());
-            pass.set_pipeline(&self.pipe_spec_blend);
-            pass.set_bind_group(0, &bg_scale, &[]);
-            pass.dispatch_workgroups(c_w.div_ceil(8), c_h.div_ceil(8), 1);
-        }
-
-        // Step up from level k -> k-1 -> ... -> 1, blending each finer octave with Moffat weight
-        for lvl in (1..=k - 1).rev() {
-            let (sw_l, sh_l) = level_dims[lvl + 1];
-            let (dw_l, dh_l) = level_dims[lvl];
-            let dst_buf = &pool.pyr_down[lvl - 1];
-            let upsampled = &pool.pyr_up[lvl - 1];
-
-            let u_up = make_uniform_buf(
-                &self.device,
-                "scatter_up_u",
-                &LayerOpUniforms {
-                    params: [sw_l as f32, sh_l as f32, dw_l as f32, dh_l as f32],
-                },
-            );
-            let bg_up = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("bg_scatter_up"),
-                layout: &self.bgl_layer_op,
-                entries: &[
-                    entry_buf(0, &u_up),
-                    entry_buf(1, dummy_spec_param),
-                    entry_buf(2, cur_acc),
-                    entry_buf(3, upsampled),
+                    entry_buf(3, tail_buf),
                 ],
             });
             {
                 let mut pass = enc.begin_compute_pass(&Default::default());
                 pass.set_pipeline(&self.pipe_spec_up);
-                pass.set_bind_group(0, &bg_up, &[]);
-                pass.dispatch_workgroups(dw_l.div_ceil(8), dh_l.div_ceil(8), 1);
+                pass.set_bind_group(0, &bg_up_full, &[]);
+                pass.dispatch_workgroups(w.div_ceil(8), h.div_ceil(8), 1);
             }
-
-            let fine_w = w_slice[lvl - 1] / w_sum;
-            let u_mix = make_uniform_buf(
-                &self.device,
-                "scatter_mix_u",
-                &LayerOpUniforms {
-                    params: [dw_l as f32, dh_l as f32, fine_w, 1.0],
-                },
-            );
-            let bg_mix = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("bg_scatter_mix"),
-                layout: &self.bgl_layer_op,
-                entries: &[
-                    entry_buf(0, &u_mix),
-                    entry_buf(1, dummy_spec_param),
-                    entry_buf(2, dst_buf),
-                    entry_buf(3, upsampled),
-                ],
-            });
-            {
-                let mut pass = enc.begin_compute_pass(&Default::default());
-                pass.set_pipeline(&self.pipe_spec_blend);
-                pass.set_bind_group(0, &bg_mix, &[]);
-                pass.dispatch_workgroups(dw_l.div_ceil(8), dh_l.div_ceil(8), 1);
-            }
-            cur_acc = dst_buf;
         }
 
-        // Upsample level 1 -> full resolution (pool.tail_buf)
-        let (s1w, s1h) = level_dims[1];
-        let u_up_full = make_uniform_buf(
-            &self.device,
-            "scatter_up_full_u",
-            &LayerOpUniforms {
-                params: [s1w as f32, s1h as f32, w as f32, h as f32],
-            },
-        );
-        let bg_up_full = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("bg_scatter_up_full"),
-            layout: &self.bgl_layer_op,
-            entries: &[
-                entry_buf(0, &u_up_full),
-                entry_buf(1, dummy_spec_param),
-                entry_buf(2, cur_acc),
-                entry_buf(3, &pool.tail_buf),
-            ],
-        });
-        {
-            let mut pass = enc.begin_compute_pass(&Default::default());
-            pass.set_pipeline(&self.pipe_spec_up);
-            pass.set_bind_group(0, &bg_up_full, &[]);
-            pass.dispatch_workgroups(w.div_ceil(8), h.div_ceil(8), 1);
+        // 2) Seamlessly accumulate any remaining coarse octaves from the global low-res scatter field.
+        if let Some((g_octs, rect)) = global_layer_octs {
+            if built_local < 4 {
+                let mut wrote_tail = built_local > 0;
+                for oct_idx in built_local..4 {
+                    let g_idx = oct_idx.min(g_octs.octaves.len() - 1);
+                    let (gw, gh, g_buf) = &g_octs.octaves[g_idx];
+                    let w_dst = if wrote_tail { 1.0_f32 } else { 0.0_f32 };
+                    let w_src = MOFFAT_WEIGHTS[oct_idx];
+                    let u_roi = make_uniform_buf(
+                        &self.device,
+                        "scatter_roi_up_u",
+                        &LayerOpUniforms {
+                            params: [*gw as f32, *gh as f32, w as f32, h as f32],
+                        },
+                    );
+                    let roi_param_buf = self.device.create_buffer_init(
+                        &wgpu::util::BufferInitDescriptor {
+                            label: Some("scatter_roi_param"),
+                            contents: bytemuck::cast_slice(&[
+                                rect[0], rect[1], rect[2], rect[3], w_dst, w_src, 0.0_f32, 0.0_f32,
+                            ]),
+                            usage: wgpu::BufferUsages::STORAGE,
+                        },
+                    );
+                    let bg_roi = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                        label: Some("bg_scatter_roi_up"),
+                        layout: &self.bgl_layer_op,
+                        entries: &[
+                            entry_buf(0, &u_roi),
+                            entry_buf(1, &roi_param_buf),
+                            entry_buf(2, tail_buf),
+                            entry_buf(3, g_buf),
+                        ],
+                    });
+                    let mut pass = enc.begin_compute_pass(&Default::default());
+                    pass.set_pipeline(&self.pipe_spec_up_roi_blend);
+                    pass.set_bind_group(0, &bg_roi, &[]);
+                    pass.dispatch_workgroups(w.div_ceil(8), h.div_ceil(8), 1);
+                    wrote_tail = true;
+                }
+            }
         }
 
         // Blend sharp center core with heavy-tail Moffat halo: alpha = 0.82 * s^0.85 (keeps 18% sharp core at s=1.0)
         let alpha = (0.82 * s.powf(0.85)).clamp(0.0, 0.82);
         enc.copy_buffer_to_buffer(&pool.sharp_buf, 0, beam_buf, 0, full_bytes as u64);
-        let u_final = make_uniform_buf(
+        if let Some(ref pbuf) = thresh_param_buf {
+            let u_final = make_uniform_buf(
+                &self.device,
+                "scatter_thresh_blend_u",
+                &LayerOpUniforms {
+                    params: [w as f32, h as f32, alpha, y_thresh_beam],
+                },
+            );
+            let bg_final = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("bg_scatter_thresh_blend"),
+                layout: &self.bgl_layer_op,
+                entries: &[
+                    entry_buf(0, &u_final),
+                    entry_buf(1, pbuf),
+                    entry_buf(2, beam_buf),
+                    entry_buf(3, tail_buf),
+                ],
+            });
+            let mut pass = enc.begin_compute_pass(&Default::default());
+            pass.set_pipeline(&self.pipe_spec_scatter_thresh_blend);
+            pass.set_bind_group(0, &bg_final, &[]);
+            pass.dispatch_workgroups(w.div_ceil(8), h.div_ceil(8), 1);
+        } else {
+            let u_final = make_uniform_buf(
+                &self.device,
+                "scatter_final_blend_u",
+                &LayerOpUniforms {
+                    params: [w as f32, h as f32, 1.0 - alpha, alpha],
+                },
+            );
+            let bg_final = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("bg_scatter_final_blend"),
+                layout: &self.bgl_layer_op,
+                entries: &[
+                    entry_buf(0, &u_final),
+                    entry_buf(1, dummy_spec_param),
+                    entry_buf(2, beam_buf),
+                    entry_buf(3, tail_buf),
+                ],
+            });
+            let mut pass = enc.begin_compute_pass(&Default::default());
+            pass.set_pipeline(&self.pipe_spec_blend);
+            pass.set_bind_group(0, &bg_final, &[]);
+            pass.dispatch_workgroups(w.div_ceil(8), h.div_ceil(8), 1);
+        }
+    }
+
+    /// Computes (or fetches from cache) a lightweight low-res full-image 4-octave Moffat scatter
+    /// field for all visible Filter layers with `scattering > 1e-4` (short_side <= 384, ~4.6 MB GPU).
+    /// Zero CPU readback; cached across zoom/pan so ROI previews hit 100% cache.
+    fn compute_or_get_global_scatter_field(
+        &self,
+        ref_img: &DecodedImage,
+        ref_id: u64,
+        doc: &EditDocument,
+        input_meter_gain: f32,
+        scene_dr: SceneDynamicRangeStats,
+    ) -> Option<std::sync::Arc<CachedGlobalScatterField>> {
+        let last_scatter_idx = doc.layers.iter().enumerate().rev().find_map(|(i, l)| {
+            if l.visible && matches!(&l.kind, LayerKind::Filter(fl) if fl.scattering > 1e-4) {
+                Some(i)
+            } else {
+                None
+            }
+        })?;
+
+        let key = compute_global_scatter_cache_key(
+            ref_id,
+            ref_img.width,
+            ref_img.height,
+            doc,
+            input_meter_gain,
+            last_scatter_idx,
+        );
+        if ref_id != 0 {
+            let cache = self.preview_cache.lock().unwrap();
+            if let Some(existing) = &cache.last_global_scatter {
+                if existing.key == key {
+                    return Some(std::sync::Arc::clone(existing));
+                }
+            }
+        }
+
+        const GLOBAL_SCATTER_MAX_SHORT: u32 = 384;
+        let orig_w = ref_img.width.max(1);
+        let orig_h = ref_img.height.max(1);
+        let orig_short = orig_w.min(orig_h);
+        let downsampled;
+        let low_img = if orig_short > GLOBAL_SCATTER_MAX_SHORT {
+            let s = GLOBAL_SCATTER_MAX_SHORT as f32 / orig_short as f32;
+            let nw = ((orig_w as f32 * s).round() as u32).max(32);
+            let nh = ((orig_h as f32 * s).round() as u32).max(32);
+            downsampled = resample_decoded_subrect(ref_img, 0.0, 0.0, 1.0, 1.0, nw, nh);
+            &downsampled
+        } else {
+            ref_img
+        };
+
+        let w = low_img.width.max(1);
+        let h = low_img.height.max(1);
+        let px_count = (w as usize) * (h as usize);
+        let spec_bytes = (px_count * 16 * 4).max(64);
+        let short_side = w.min(h) as f32;
+        let wg_x = w.div_ceil(8);
+        let wg_y = h.div_ceil(8);
+
+        let src_vec4: Vec<[f32; 4]> = low_img
+            .linear_rec2020
+            .iter()
+            .map(|p| [p[0], p[1], p[2], 1.0])
+            .collect();
+        let src_buf = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("gs_src_rgb"),
+            contents: bytemuck::cast_slice(&src_vec4),
+            usage: wgpu::BufferUsages::STORAGE,
+        });
+        let work_rgb_buf = make_rw_buffer(&self.device, "gs_work_rgb", px_count * 16);
+        let guide_a_buf = make_rw_buffer(&self.device, "gs_guide_a", px_count * 8);
+        let guide_b_buf = make_rw_buffer(&self.device, "gs_guide_b", px_count * 8);
+        let beam_buf = make_rw_buffer(&self.device, "gs_beam", spec_bytes);
+        let aux_spec_buf = make_rw_buffer(&self.device, "gs_aux", spec_bytes);
+        let dummy_latent_buf = make_rw_buffer(&self.device, "gs_dummy_latent", (px_count * 4).max(16));
+        let dummy_spec_param = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("gs_dummy_spec_param"),
+            contents: bytemuck::cast_slice(&[1.0_f32; NUM_BANDS * 3]),
+            usage: wgpu::BufferUsages::STORAGE,
+        });
+        let prebaked = self.prebake_spectral_params(doc, false);
+        let pool = ScatterScratchPool::new(&self.device, w, h);
+
+        let mut enc = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("global_scatter_field_enc"),
+        });
+
+        // Step 1: Input Restore (exposure/WB/highlights/shadows/luma curve)
+        let has_hi_sh = doc.input.highlights.abs() > 1e-4
+            || doc.input.shadows.abs() > 1e-4;
+        let blur_rad = if has_hi_sh {
+            (short_side * 0.015).round().max(1.0)
+        } else {
+            0.0
+        };
+        let skip_input_tone = !has_hi_sh && prebaked.luma_curve_is_identity;
+        let wb_m = compute_wb_rec2020_matrix(doc.input.temperature, doc.input.tint);
+        let input_u = make_uniform_buf(
             &self.device,
-            "scatter_final_blend_u",
-            &LayerOpUniforms {
-                params: [w as f32, h as f32, 1.0 - alpha, alpha],
+            "gs_input_u",
+            &InputUniforms {
+                dims_exp_hi: [
+                    w as f32,
+                    h as f32,
+                    input_meter_gain * doc.input.exposure_ev.exp2(),
+                    doc.input.highlights,
+                ],
+                sh_curve: [
+                    doc.input.shadows,
+                    CURVE_LUT_SAMPLES as f32,
+                    CURVE_X_MIN,
+                    CURVE_X_MAX,
+                ],
+                blur: [blur_rad, 0.06, 0.0, 0.0],
+                wb_row0: [wb_m[0][0], wb_m[0][1], wb_m[0][2], 0.0],
+                wb_row1: [wb_m[1][0], wb_m[1][1], wb_m[1][2], 0.0],
+                wb_row2: [wb_m[2][0], wb_m[2][1], wb_m[2][2], 0.0],
             },
         );
-        let bg_final = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("bg_scatter_final_blend"),
-            layout: &self.bgl_layer_op,
+        let bg_in = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("gs_bg_input"),
+            layout: &self.bgl_input,
             entries: &[
-                entry_buf(0, &u_final),
-                entry_buf(1, dummy_spec_param),
-                entry_buf(2, beam_buf),
-                entry_buf(3, &pool.tail_buf),
+                entry_buf(0, &input_u),
+                entry_buf(1, &src_buf),
+                entry_buf(2, &work_rgb_buf),
+                entry_buf(3, &guide_a_buf),
+                entry_buf(4, &guide_b_buf),
+                entry_buf(5, &prebaked.luma_curve_buf),
             ],
         });
-        let mut pass = enc.begin_compute_pass(&Default::default());
-        pass.set_pipeline(&self.pipe_spec_blend);
-        pass.set_bind_group(0, &bg_final, &[]);
-        pass.dispatch_workgroups(w.div_ceil(8), h.div_ceil(8), 1);
+
+        // Step 2: RGB -> 32-band spectrum (same dynamic f16 centering scale as encode_spectral_passes)
+        let gs_spec_norm_scale =
+            (1.0 / (input_meter_gain * doc.input.exposure_ev.exp2()).max(1e-6))
+                .clamp(1.0 / 256.0, 256.0);
+        let rgb2spec_u = make_uniform_buf(
+            &self.device,
+            "gs_rgb2spec_u",
+            &SpectralUniforms {
+                dims_lut: [w as f32, h as f32, gs_spec_norm_scale, 0.0],
+            },
+        );
+        let bg_r2s = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("gs_bg_r2s"),
+            layout: &self.bgl_rgb2spec,
+            entries: &[
+                entry_buf(0, &rgb2spec_u),
+                entry_buf(1, &work_rgb_buf),
+                entry_buf(2, &self.hybrid_basis_buf),
+                entry_buf(3, &self.d65_buf),
+                entry_buf(4, &beam_buf),
+            ],
+        });
+        {
+            let mut pass = enc.begin_compute_pass(&Default::default());
+            pass.set_bind_group(0, &bg_in, &[]);
+            pass.set_pipeline(&self.pipe_exposure);
+            pass.dispatch_workgroups(wg_x, wg_y, 1);
+            if has_hi_sh {
+                pass.set_pipeline(&self.pipe_box_blur_h);
+                pass.dispatch_workgroups(wg_x, wg_y, 1);
+                pass.set_pipeline(&self.pipe_box_blur_v);
+                pass.dispatch_workgroups(wg_x, wg_y, 1);
+                pass.set_pipeline(&self.pipe_guide_ab);
+                pass.dispatch_workgroups(wg_x, wg_y, 1);
+                pass.set_pipeline(&self.pipe_box_blur_h);
+                pass.dispatch_workgroups(wg_x, wg_y, 1);
+                pass.set_pipeline(&self.pipe_box_blur_v);
+                pass.dispatch_workgroups(wg_x, wg_y, 1);
+            }
+            if !skip_input_tone {
+                pass.set_pipeline(&self.pipe_input_tone);
+                pass.dispatch_workgroups(wg_x, wg_y, 1);
+            }
+            pass.set_pipeline(&self.pipe_rgb2spec);
+            pass.set_bind_group(0, &bg_r2s, &[]);
+            pass.dispatch_workgroups(wg_x, wg_y, 1);
+        }
+
+        // Step 3: Walk layers downward up to `last_scatter_idx`, capturing each scattering layer's 4 octaves.
+        let mut per_layer: Vec<Option<GlobalScatterLayerOctaves>> =
+            (0..doc.layers.len()).map(|_| None).collect();
+        let mut chromo_cursor = 0_usize;
+
+        for (idx, layer) in doc.layers.iter().enumerate() {
+            if idx > last_scatter_idx {
+                break;
+            }
+            if !layer.visible {
+                continue;
+            }
+            match &layer.kind {
+                LayerKind::Chromogenic(ch) => {
+                    let c_idx = chromo_cursor;
+                    chromo_cursor += 1;
+                    self.dispatch_chromogenic_absorb(
+                        &mut enc,
+                        w,
+                        h,
+                        ch,
+                        prebaked.chromo_ref_energies[c_idx] * gs_spec_norm_scale,
+                        prebaked.layer_resps[idx].as_ref().unwrap(),
+                        &dummy_spec_param,
+                        &beam_buf,
+                        &dummy_latent_buf,
+                        &guide_a_buf,
+                        &guide_b_buf,
+                        None,
+                        2,
+                    );
+                }
+                LayerKind::Filter(fl) => {
+                    let u_filt = make_uniform_buf(
+                        &self.device,
+                        "gs_filt_abs_u",
+                        &LayerOpUniforms {
+                            params: [w as f32, h as f32, 0.0, 0.0],
+                        },
+                    );
+                    let bg_filt = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                        label: Some("gs_bg_filt_abs"),
+                        layout: &self.bgl_layer_op,
+                        entries: &[
+                            entry_buf(0, &u_filt),
+                            entry_buf(1, prebaked.filter_trans_bufs[idx].as_ref().unwrap()),
+                            entry_buf(2, &beam_buf),
+                            entry_buf(3, &aux_spec_buf),
+                        ],
+                    });
+                    {
+                        let mut pass = enc.begin_compute_pass(&Default::default());
+                        pass.set_pipeline(&self.pipe_filter_absorb);
+                        pass.set_bind_group(0, &bg_filt, &[]);
+                        pass.dispatch_workgroups(wg_x, wg_y, 1);
+                    }
+                    if fl.scattering > 1e-4 {
+                        let mut captured = Vec::with_capacity(4);
+                        self.dispatch_spectral_scattering(
+                            &mut enc,
+                            &beam_buf,
+                            &aux_spec_buf,
+                            &dummy_spec_param,
+                            w,
+                            h,
+                            fl.scattering,
+                            fl.scattering_threshold,
+                            scene_dr,
+                            gs_spec_norm_scale,
+                            short_side,
+                            2,
+                            Some(&pool),
+                            None,
+                            Some(&mut captured),
+                        );
+                        if !captured.is_empty() {
+                            per_layer[idx] = Some(GlobalScatterLayerOctaves { octaves: captured });
+                        }
+                    }
+                }
+            }
+        }
+
+        self.queue.submit(Some(enc.finish()));
+        let field = std::sync::Arc::new(CachedGlobalScatterField { key, per_layer });
+        if ref_id != 0 {
+            let mut cache = self.preview_cache.lock().unwrap();
+            cache.last_global_scatter = Some(std::sync::Arc::clone(&field));
+        }
+        Some(field)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3087,6 +4190,17 @@ impl SpectralGpuEngine {
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("spectral_region_enc"),
             });
+        let region_dr_img = DecodedImage {
+            width: w,
+            height: h,
+            linear_rec2020: pixels.to_vec(),
+            is_raw: false,
+            camera_make: None,
+            camera_model: None,
+            distortion: None,
+            detected_color_space: None,
+        };
+        let scene_dr = compute_scene_dr_stats(&region_dr_img, doc, input_meter_gain);
         self.encode_spectral_passes(
             &mut enc,
             &src_buf,
@@ -3110,11 +4224,14 @@ impl SpectralGpuEngine {
             doc,
             short_side,
             input_meter_gain,
+            scene_dr,
             2,
             false,
             precomputed_act,
             None,
             None,
+            None,
+            false,
         );
 
         let readback_len = (px_count * 16) as u64;
@@ -3140,6 +4257,7 @@ impl SpectralGpuEngine {
         ref_id: u64,
         doc: &EditDocument,
         input_meter_gain: f32,
+        allow_stale_reuse: bool,
     ) -> Option<std::sync::Arc<CachedActivationMaps>> {
         let has_active_tex = doc.layers.iter().any(|l| {
             l.visible
@@ -3169,6 +4287,7 @@ impl SpectralGpuEngine {
             doc,
             input_meter_gain,
         );
+        let tex_curve_sig = compute_tex_curve_sig(ref_id, doc);
         let mut prev_cached: Option<std::sync::Arc<CachedActivationMaps>> = None;
 
         if ref_id != 0 {
@@ -3178,6 +4297,19 @@ impl SpectralGpuEngine {
                 let out = std::sync::Arc::clone(&hit);
                 cache.last_act_maps.push(hit);
                 return Some(out);
+            }
+            // Round 121: During interactive slider drag (quality_level == 0), if the user is
+            // dragging an upstream tone slider (not texture_activation_curve itself), reuse
+            // the cached full-image activation maps to avoid GPU->CPU readback stalls.
+            if allow_stale_reuse {
+                if let Some(stale) = cache
+                    .last_act_maps
+                    .iter()
+                    .rev()
+                    .find(|c| c.act_w == act_w && c.act_h == act_h && c.tex_curve_sig == tex_curve_sig)
+                {
+                    return Some(std::sync::Arc::clone(stale));
+                }
             }
             if let Some(same_res) = cache
                 .last_act_maps
@@ -3433,9 +4565,11 @@ impl SpectralGpuEngine {
                 usage: wgpu::BufferUsages::STORAGE,
             });
 
-            let has_hi_sh = doc.input.highlights.abs() > 1e-4 || doc.input.shadows.abs() > 1e-4;
+            let has_hi_sh = doc.input.highlights.abs() > 1e-4
+                || doc.input.shadows.abs() > 1e-4;
+            let skip_input_tone = !has_hi_sh && is_luma_curve_identity(&doc.input.luma_curve);
             let blur_rad = if has_hi_sh {
-                (short_side * 0.015).round().clamp(4.0, 20.0)
+                (short_side * 0.015).round().max(1.0)
             } else {
                 0.0
             };
@@ -3474,11 +4608,14 @@ impl SpectralGpuEngine {
                     entry_buf(5, &luma_curve_buf),
                 ],
             });
+            let act_spec_norm_scale =
+                (1.0 / (input_meter_gain * doc.input.exposure_ev.exp2()).max(1e-6))
+                    .clamp(1.0 / 256.0, 256.0);
             let spec_u_buf = make_uniform_buf(
                 &self.device,
                 "act_q_spec_u",
                 &SpectralUniforms {
-                    dims_lut: [w as f32, h as f32, 0.0, 0.0],
+                    dims_lut: [w as f32, h as f32, act_spec_norm_scale, 0.0],
                 },
             );
             let bg_rgb2spec = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -3515,8 +4652,10 @@ impl SpectralGpuEngine {
                     pass.set_pipeline(&self.pipe_box_blur_v);
                     pass.dispatch_workgroups(wg_x, wg_y, 1);
                 }
-                pass.set_pipeline(&self.pipe_input_tone);
-                pass.dispatch_workgroups(wg_x, wg_y, 1);
+                if !skip_input_tone {
+                    pass.set_pipeline(&self.pipe_input_tone);
+                    pass.dispatch_workgroups(wg_x, wg_y, 1);
+                }
                 pass.set_pipeline(&self.pipe_rgb2spec);
                 pass.set_bind_group(0, &bg_rgb2spec, &[]);
                 pass.dispatch_workgroups(wg_x, wg_y, 1);
@@ -3587,7 +4726,11 @@ impl SpectralGpuEngine {
                         ));
                     }
 
-                    // L1: single_wl_b
+                    let act_scene_dr = compute_scene_dr_stats(&small_img, doc, input_meter_gain);
+                    let act_spec_norm_scale =
+                        (1.0 / (input_meter_gain * doc.input.exposure_ev.exp2()).max(1e-6))
+                            .clamp(1.0 / 256.0, 256.0);
+                    // L1: single_wl_b (illumination-invariant log-reflectance domain)
                     let single_wl_b = if layer_l1_hit[c_idx] {
                         prev_layer.unwrap().single_wl_b.clone()
                     } else {
@@ -3599,6 +4742,8 @@ impl SpectralGpuEngine {
                             resp_buf_opt.as_ref().unwrap(),
                             &ctx.beam_buf,
                             &ctx.guide_a_buf,
+                            act_scene_dr,
+                            act_spec_norm_scale,
                         )
                     };
 
@@ -3664,7 +4809,7 @@ impl SpectralGpuEngine {
                             w,
                             h,
                             ch,
-                            ref_e,
+                            ref_e * act_spec_norm_scale,
                             resp_buf_opt.as_ref().unwrap(),
                             &ctx.dummy_spec_param,
                             &ctx.beam_buf,
@@ -3695,17 +4840,7 @@ impl SpectralGpuEngine {
                     }
                     let ctx = gpu_ctx.as_mut().unwrap();
                     let aux_buf = ctx.aux_spec_buf.as_ref().unwrap();
-                    let mut trans = [1.0_f32; NUM_BANDS];
-                    for (k, tr) in trans.iter_mut().enumerate() {
-                        let abs = bake_curve_lut(
-                            &fl.filter_curve,
-                            band_wavelength(k),
-                            band_wavelength(k),
-                            2,
-                            ExtrapolationMode::HorizontalClamp { min: 0.0, max: 1.0 },
-                        )[0];
-                        *tr = (1.0 - abs).clamp(0.0, 1.0);
-                    }
+                    let trans = photon_core::curve::eval_filter_emphasis_transmission(&fl.filter_curve);
                     let f_buf = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                         label: Some("act_q_filter_trans"),
                         contents: bytemuck::cast_slice(&trans),
@@ -3735,6 +4870,7 @@ impl SpectralGpuEngine {
                         pass.dispatch_workgroups(ctx.wg_x, ctx.wg_y, 1);
                     }
                     if fl.scattering > 1e-4 {
+                        let act_dr = compute_scene_dr_stats(small_img, doc, input_meter_gain);
                         self.dispatch_spectral_scattering(
                             &mut ctx.enc,
                             &ctx.beam_buf,
@@ -3743,8 +4879,13 @@ impl SpectralGpuEngine {
                             w,
                             h,
                             fl.scattering,
+                            fl.scattering_threshold,
+                            act_dr,
+                            1.0,
                             short_side,
                             2,
+                            None,
+                            None,
                             None,
                         );
                     }
@@ -3758,6 +4899,7 @@ impl SpectralGpuEngine {
 
         CachedActivationMaps {
             key: cache_key,
+            tex_curve_sig: compute_tex_curve_sig(ref_id, doc),
             act_w: w,
             act_h: h,
             layers: new_layers,
@@ -3791,12 +4933,28 @@ impl SpectralGpuEngine {
         doc: &EditDocument,
         short_side: f32,
         input_meter_gain: f32,
+        scene_dr: SceneDynamicRangeStats,
         quality_level: u8,
         bypass_imaging: bool,
         precomputed_act: Option<(&CachedActivationMaps, [f32; 4])>,
         prebaked: Option<&PrebakedSpectralParams>,
         scatter_pool: Option<&ScatterScratchPool>,
+        scatter_region: Option<ScatterRegionContext<'_>>,
+        split_submits: bool,
     ) {
+        let flush_chunk = |enc: &mut wgpu::CommandEncoder, label: &str| {
+            if !split_submits {
+                return;
+            }
+            let next_enc = self
+                .device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some(label),
+                });
+            let finished = std::mem::replace(enc, next_enc).finish();
+            self.queue.submit(Some(finished));
+            std::thread::yield_now();
+        };
         let px_count = (w as usize) * (h as usize);
         let spec_byte_size = px_count * 16 * 4;
 
@@ -3816,9 +4974,10 @@ impl SpectralGpuEngine {
         let luma_curve_buf = &pb.luma_curve_buf;
 
         let _ = quality_level;
-        let has_hi_sh = doc.input.highlights.abs() > 1e-4 || doc.input.shadows.abs() > 1e-4;
+        let has_hi_sh = doc.input.highlights.abs() > 1e-4
+            || doc.input.shadows.abs() > 1e-4;
         let blur_rad = if has_hi_sh {
-            (short_side * 0.015).round().clamp(4.0, 20.0)
+            (short_side * 0.015).round().max(1.0)
         } else {
             0.0
         };
@@ -3860,11 +5019,18 @@ impl SpectralGpuEngine {
             ],
         });
 
+        let use_fused_preview = !bypass_imaging && can_use_fused_chromo_absorb(doc, bypass_imaging);
+        let spec_norm_scale: f32 = if bypass_imaging || use_fused_preview {
+            1.0
+        } else {
+            (1.0 / (input_meter_gain * doc.input.exposure_ev.exp2()).max(1e-6))
+                .clamp(1.0 / 256.0, 256.0)
+        };
         let spec_u_buf = make_uniform_buf(
             &self.device,
             "spec_u",
             &SpectralUniforms {
-                dims_lut: [w as f32, h as f32, 0.0, 0.0],
+                dims_lut: [w as f32, h as f32, spec_norm_scale, 0.0],
             },
         );
         let bg_rgb2spec = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -3919,7 +5085,7 @@ impl SpectralGpuEngine {
         if use_fast_guided {
             let sub_w = w.div_ceil(4);
             let sub_h = h.div_ceil(4);
-            let sub_rad = (blur_rad * 0.25).round().clamp(1.0, 12.0);
+            let sub_rad = (blur_rad * 0.25).round().clamp(1.0, 32.0);
             let sub_wg_x = sub_w.div_ceil(8);
             let sub_wg_y = sub_h.div_ceil(8);
             let sub_bytes = (sub_w as usize * sub_h as usize * 8) as u64;
@@ -4053,6 +5219,7 @@ impl SpectralGpuEngine {
             );
             return;
         }
+        flush_chunk(enc, "spectral_chunk_post_input");
 
         let layer_resps = &pb.layer_resps;
         let filter_trans_bufs = &pb.filter_trans_bufs;
@@ -4240,6 +5407,8 @@ impl SpectralGpuEngine {
                                         layer_resps[idx].as_ref().unwrap(),
                                         beam_buf,
                                         guide_a_buf,
+                                        scene_dr,
+                                        spec_norm_scale,
                                     );
                                     let tm = compute_texture_activation_maps(
                                         w as usize,
@@ -4272,7 +5441,7 @@ impl SpectralGpuEngine {
                                 w,
                                 h,
                                 ch,
-                                chromo_ref_energies[c_idx],
+                                chromo_ref_energies[c_idx] * spec_norm_scale,
                                 layer_resps[idx].as_ref().unwrap(),
                                 dummy_spec_param,
                                 beam_buf,
@@ -4310,6 +5479,11 @@ impl SpectralGpuEngine {
                             }
 
                             if fl.scattering > 1e-4 {
+                                let region_arg = if bounce == 0 {
+                                    scatter_region.map(|ctx| (ctx, idx))
+                                } else {
+                                    None
+                                };
                                 self.dispatch_spectral_scattering(
                                     enc,
                                     beam_buf,
@@ -4318,9 +5492,14 @@ impl SpectralGpuEngine {
                                     w,
                                     h,
                                     fl.scattering,
+                                    fl.scattering_threshold,
+                                    scene_dr,
+                                    spec_norm_scale,
                                     short_side,
                                     quality_level,
                                     scatter_pool,
+                                    region_arg,
+                                    None,
                                 );
                             }
 
@@ -4361,6 +5540,7 @@ impl SpectralGpuEngine {
                         }
                     }
                 }
+                flush_chunk(enc, "spectral_chunk_bounce_down");
                 has_pending_up = next_has_up;
                 if !has_pending_up.iter().any(|&v| v) {
                     break;
@@ -4426,7 +5606,7 @@ impl SpectralGpuEngine {
                                 w,
                                 h,
                                 ch,
-                                chromo_ref_energies[c_idx],
+                                chromo_ref_energies[c_idx] * spec_norm_scale,
                                 layer_resps[idx].as_ref().unwrap(),
                                 dummy_spec_param,
                                 beam_buf,
@@ -4472,9 +5652,14 @@ impl SpectralGpuEngine {
                                     w,
                                     h,
                                     fl.scattering,
+                                    fl.scattering_threshold,
+                                    scene_dr,
+                                    spec_norm_scale,
                                     short_side,
                                     quality_level,
                                     scatter_pool,
+                                    None,
+                                    None,
                                 );
                             }
 
@@ -4573,14 +5758,17 @@ impl SpectralGpuEngine {
         // Pass 3: Compute band-normalized raw D_i and spatially diffused B_i ONLY for active DIR layers.
         // Uses precomputed 1D Gaussian weights (zero exp() in shader loops) and 4x downsampled
         // diffusion when inhib_sigma >= 4.0 (~40x faster on 12MP-50MP exports, < 5e-4 error).
-        let inhib_sigma = (short_side * 0.004).clamp(1.5, 12.0);
-        let inhib_rad = (inhib_sigma * 2.0).round().clamp(2.0, 20.0);
+        // Round 121: Scale-invariant physical DIR diffusion (0.40% of short_side across all
+        // preview/ROI/export scales) with implicit 4x resampling variance compensation.
+        let inhib_sigma = (short_side * 0.004).max(0.5);
+        let inhib_rad = (inhib_sigma * 2.0).round().clamp(1.0, 20.0);
         let use_dir_4x = inhib_sigma >= 4.0 && w >= 16 && h >= 16;
         let (dir_sub_w, dir_sub_h, dir_sub_sigma, dir_sub_rad) = if use_dir_4x {
             let sw = w.div_ceil(4);
             let sh = h.div_ceil(4);
-            let s_sub = inhib_sigma * 0.25;
-            let r_sub = (s_sub * 2.0).ceil().clamp(1.0, 20.0);
+            let raw_sub = inhib_sigma * 0.25;
+            let s_sub = (raw_sub * raw_sub - 0.14).max(0.35 * 0.35).sqrt();
+            let r_sub = (s_sub * 2.2).ceil().clamp(1.0, 24.0);
             (sw, sh, s_sub, r_sub)
         } else {
             (w, h, inhib_sigma, inhib_rad)
@@ -4617,11 +5805,11 @@ impl SpectralGpuEngine {
                         CURVE_LUT_SAMPLES as f32,
                         CURVE_X_MIN,
                         CURVE_X_MAX,
-                        chromo_ref_energies[c_idx],
+                        chromo_ref_energies[c_idx] * spec_norm_scale,
                     ],
                     extra: [
                         0.0,
-                        HUE_SPEC_LUT_SIZE as f32,
+                        0.0,
                         self.d65_sum,
                         chromo_layers[c_idx].gain.max(0.0),
                     ],
@@ -4770,6 +5958,7 @@ impl SpectralGpuEngine {
                     pass.dispatch_workgroups(wg_x, wg_y, 1);
                 }
             }
+            flush_chunk(enc, "spectral_chunk_dir_blur");
         }
 
         // Pass 4: Accumulate competitive DIR inhibition & self-emit (using pre-baked Rec.2020 hue LUT)
@@ -4897,7 +6086,7 @@ impl SpectralGpuEngine {
                         CURVE_LUT_SAMPLES as f32,
                         CURVE_X_MIN,
                         CURVE_X_MAX,
-                        chromo_ref_energies[j],
+                        chromo_ref_energies[j] * spec_norm_scale,
                     ],
                     extra: [0.0, HUE_SPEC_LUT_SIZE as f32, self.d65_sum, 0.0],
                 },
@@ -4922,13 +6111,17 @@ impl SpectralGpuEngine {
                     entry_buf(8, hue_lut_bufs[j]),
                 ],
             });
-            let mut pass = enc.begin_compute_pass(&Default::default());
-            pass.set_pipeline(&self.pipe_chromo_emit);
-            pass.set_bind_group(0, &bg_emit, &[]);
-            pass.dispatch_workgroups(wg_x, wg_y, 1);
+            {
+                let mut pass = enc.begin_compute_pass(&Default::default());
+                pass.set_pipeline(&self.pipe_chromo_emit);
+                pass.set_bind_group(0, &bg_emit, &[]);
+                pass.dispatch_workgroups(wg_x, wg_y, 1);
+            }
+            flush_chunk(enc, "spectral_chunk_dir_emit");
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn compute_single_wl_b_readback(
         &self,
         enc: &mut wgpu::CommandEncoder,
@@ -4937,15 +6130,19 @@ impl SpectralGpuEngine {
         layer_resp_buf: &wgpu::Buffer,
         beam_buf: &wgpu::Buffer,
         guide_a_buf: &wgpu::Buffer,
+        scene_dr: SceneDynamicRangeStats,
+        spec_norm_scale: f32,
     ) -> Vec<f32> {
         let wg_x = w.div_ceil(8);
         let wg_y = h.div_ceil(8);
         let px_bytes = ((w as usize) * (h as usize) * 4).max(16) as u64;
+        let log_p05_beam = scene_dr.log_p05 + spec_norm_scale.max(1e-6).log2();
+        let log_span = (scene_dr.log_p995 - scene_dr.log_p05).max(6.0);
         let u_wl = make_uniform_buf(
             &self.device,
             "single_wl_u",
             &LayerOpUniforms {
-                params: [w as f32, h as f32, 0.0, 0.0],
+                params: [w as f32, h as f32, log_p05_beam, log_span],
             },
         );
         let bg_wl = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -5278,9 +6475,11 @@ impl SpectralGpuEngine {
             usage: wgpu::BufferUsages::STORAGE,
         });
 
-        let has_hi_sh = doc.input.highlights.abs() > 1e-4 || doc.input.shadows.abs() > 1e-4;
+        let has_hi_sh = doc.input.highlights.abs() > 1e-4
+            || doc.input.shadows.abs() > 1e-4;
+        let skip_input_tone = !has_hi_sh && is_luma_curve_identity(&doc.input.luma_curve);
         let blur_rad = if has_hi_sh {
-            (short_side * 0.015).round().clamp(4.0, 20.0)
+            (short_side * 0.015).round().max(1.0)
         } else {
             0.0
         };
@@ -5368,8 +6567,10 @@ impl SpectralGpuEngine {
                 pass.set_pipeline(&self.pipe_box_blur_v);
                 pass.dispatch_workgroups(wg_x, wg_y, 1);
             }
-            pass.set_pipeline(&self.pipe_input_tone);
-            pass.dispatch_workgroups(wg_x, wg_y, 1);
+            if !skip_input_tone {
+                pass.set_pipeline(&self.pipe_input_tone);
+                pass.dispatch_workgroups(wg_x, wg_y, 1);
+            }
             pass.set_pipeline(&self.pipe_rgb2spec);
             pass.set_bind_group(0, &bg_rgb2spec, &[]);
             pass.dispatch_workgroups(wg_x, wg_y, 1);
@@ -5435,17 +6636,7 @@ impl SpectralGpuEngine {
                     filter_trans_bufs.push(None);
                 }
                 LayerKind::Filter(fl) => {
-                    let mut trans = [1.0_f32; NUM_BANDS];
-                    for (k, tr) in trans.iter_mut().enumerate() {
-                        let abs = bake_curve_lut(
-                            &fl.filter_curve,
-                            band_wavelength(k),
-                            band_wavelength(k),
-                            2,
-                            ExtrapolationMode::HorizontalClamp { min: 0.0, max: 1.0 },
-                        )[0];
-                        *tr = (1.0 - abs).clamp(0.0, 1.0);
-                    }
+                    let trans = photon_core::curve::eval_filter_emphasis_transmission(&fl.filter_curve);
                     let buf = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                         label: Some("inc_filter_trans"),
                         contents: bytemuck::cast_slice(&trans),
@@ -5584,6 +6775,7 @@ impl SpectralGpuEngine {
                                     pass.dispatch_workgroups(wg_x, wg_y, 1);
                                 }
                                 if fl.scattering > 1e-4 {
+                                    let inc_dr = compute_scene_dr_stats(img, doc, input_meter_gain);
                                     self.dispatch_spectral_scattering(
                                         &mut enc,
                                         &beam_buf,
@@ -5592,8 +6784,13 @@ impl SpectralGpuEngine {
                                         w,
                                         h,
                                         fl.scattering,
+                                        fl.scattering_threshold,
+                                        inc_dr,
+                                        1.0,
                                         short_side,
                                         2,
+                                        None,
+                                        None,
                                         None,
                                     );
                                 }
@@ -5756,6 +6953,7 @@ impl SpectralGpuEngine {
                                     pass.dispatch_workgroups(wg_x, wg_y, 1);
                                 }
                                 if fl.scattering > 1e-4 {
+                                    let inc_dr = compute_scene_dr_stats(img, doc, input_meter_gain);
                                     self.dispatch_spectral_scattering(
                                         &mut enc,
                                         &beam_buf,
@@ -5764,8 +6962,13 @@ impl SpectralGpuEngine {
                                         w,
                                         h,
                                         fl.scattering,
+                                        fl.scattering_threshold,
+                                        inc_dr,
+                                        1.0,
                                         short_side,
                                         2,
+                                        None,
+                                        None,
                                         None,
                                     );
                                 }
@@ -5904,13 +7107,10 @@ impl SpectralGpuEngine {
         let auto_gain = match doc.print.auto_exposure_mode {
             AutoExposureMode::FollowRestore => 1.0,
             AutoExposureMode::SceneAverage => {
-                let sum_y: f64 = emitted_full
-                    .par_iter()
-                    .map(|p| (0.26270021 * p[0] + 0.67799807 * p[1] + 0.05930172 * p[2]) as f64)
-                    .sum();
-                let mean_y = (sum_y / emitted_full.len().max(1) as f64) as f32;
-                if mean_y > 1e-5 {
-                    (0.184 / mean_y).clamp(1e-3, 1e3)
+                let target_y = compute_original_meter_luma(img);
+                let mean_y = compute_winsorized_power_mean_luma_rec2020(emitted_full);
+                if mean_y > 1e-9 && mean_y.is_finite() {
+                    (target_y / mean_y).clamp(1e-6, 1e6)
                 } else {
                     1.0
                 }
@@ -5992,14 +7192,15 @@ impl SpectralGpuEngine {
     ) -> Result<RenderOutput, GpuError> {
         let max_bind = self.device.limits().max_storage_buffer_binding_size as usize;
         let throttled = photon_core::is_background_throttled();
+        let ui_yield = photon_core::is_ui_yield_mode();
         let safe_src_bytes = max_bind.min(if throttled {
             48 * 1024 * 1024
         } else {
             64 * 1024 * 1024
         });
         let safe_src_px = (safe_src_bytes / 16).max(65_536);
-        let max_out_tile_px = safe_src_px.min(if throttled {
-            2_200_000
+        let max_out_tile_px = safe_src_px.min(if throttled || ui_yield {
+            750_000
         } else {
             3_200_000
         });
@@ -6546,6 +7747,9 @@ impl SpectralGpuEngine {
                 });
 
                 self.device.poll(wgpu::Maintain::Wait);
+                if ui_yield {
+                    std::thread::yield_now();
+                }
                 rx8.recv()
                     .ok()
                     .and_then(|r| r.ok())
@@ -6987,24 +8191,114 @@ fn resample_decoded_subrect(
     }
 }
 
+/// Scale-invariant P98-Winsorized power-mean (p = 0.6) luminance estimator.
+/// Matches GPU `luma_hist_reduce` + `luma_reduce` bit-for-bit in histogram geometry:
+/// 256 bins over [-24, +24] EV with intra-bin linear interpolation for P98.
+fn compute_winsorized_power_mean_luma_from_iter<F>(len: usize, luma_at: F) -> f32
+where
+    F: Fn(usize) -> f32 + Sync,
+{
+    if len == 0 {
+        return 0.0;
+    }
+    let hist = (0..len)
+        .into_par_iter()
+        .fold(
+            || [0u32; 256],
+            |mut acc, i| {
+                let y = luma_at(i).max(0.0);
+                let ev = if y <= 5.9604645e-8 {
+                    -24.0
+                } else {
+                    y.log2().clamp(-24.0, 23.9999)
+                };
+                let bin = (((ev + 24.0) * (256.0 / 48.0)).floor() as usize).min(255);
+                acc[bin] = acc[bin].saturating_add(1);
+                acc
+            },
+        )
+        .reduce(
+            || [0u32; 256],
+            |mut a, b| {
+                for k in 0..256 {
+                    a[k] = a[k].saturating_add(b[k]);
+                }
+                a
+            },
+        );
+
+    let target = (len as f32 * 0.98).max(1.0);
+    let mut cum = 0.0_f32;
+    let mut cap_y = 1.0_f32;
+    for (b, &cnt) in hist.iter().enumerate() {
+        let c = cnt as f32;
+        let next_cum = cum + c;
+        if next_cum >= target || b == 255 {
+            let frac = ((target - cum) / c.max(1.0)).clamp(0.0, 1.0);
+            let ev_p98 = -24.0 + (b as f32 + frac) * (48.0 / 256.0);
+            cap_y = ev_p98.exp2();
+            break;
+        }
+        cum = next_cum;
+    }
+    let cap_y = cap_y.max(1e-9);
+
+    let sum_p: f64 = (0..len)
+        .into_par_iter()
+        .map(|i| {
+            let y_c = luma_at(i).max(0.0).min(cap_y);
+            if y_c > 0.0 {
+                (y_c.powf(0.6)) as f64
+            } else {
+                0.0
+            }
+        })
+        .sum();
+    let mean_p = (sum_p / len as f64) as f32;
+    if mean_p > 0.0 && mean_p.is_finite() {
+        mean_p.powf(1.0 / 0.6)
+    } else {
+        0.0
+    }
+}
+
+fn compute_winsorized_power_mean_luma_rec2020(pixels: &[[f32; 4]]) -> f32 {
+    compute_winsorized_power_mean_luma_from_iter(pixels.len(), |i| {
+        let p = pixels[i];
+        (0.26270021 * p[0] + 0.67799807 * p[1] + 0.05930172 * p[2]).max(0.0)
+    })
+}
+
+/// Computes the original (ungraded, pre-exposure_ev) scene's P98-Winsorized power-mean
+/// Rec.2020 luminance. Used as the brightness anchor for Print "Lock Original"
+/// (`AutoExposureMode::SceneAverage`) so adjusting Restore light intensity keeps final
+/// projected brightness aligned to the original image rather than forcing scenes to 0.184.
+pub fn compute_original_meter_luma(img: &DecodedImage) -> f32 {
+    let mean_y = compute_winsorized_power_mean_luma_from_iter(img.linear_rec2020.len(), |i| {
+        let p = img.linear_rec2020[i];
+        (0.26270021 * p[0] + 0.67799807 * p[1] + 0.05930172 * p[2]).max(0.0)
+    });
+    if mean_y > 1e-9 && mean_y.is_finite() {
+        mean_y.clamp(1e-6, 1e6)
+    } else {
+        0.184
+    }
+}
+
 pub fn compute_input_meter_gain(img: &DecodedImage, doc: &EditDocument) -> f32 {
     if doc.input.auto_exposure_mode == InputMeteringMode::Manual {
         return 1.0;
     }
     let wb_m = compute_wb_rec2020_matrix(doc.input.temperature, doc.input.tint);
-    let sum_y: f64 = img
-        .linear_rec2020
-        .par_iter()
-        .map(|p| {
-            let r = (wb_m[0][0] * p[0] + wb_m[0][1] * p[1] + wb_m[0][2] * p[2]).max(0.0);
-            let g = (wb_m[1][0] * p[0] + wb_m[1][1] * p[1] + wb_m[1][2] * p[2]).max(0.0);
-            let b = (wb_m[2][0] * p[0] + wb_m[2][1] * p[1] + wb_m[2][2] * p[2]).max(0.0);
-            (0.26270021 * r + 0.67799807 * g + 0.05930172 * b) as f64
-        })
-        .sum();
-    let avg_y = (sum_y / img.linear_rec2020.len().max(1) as f64) as f32;
-    if avg_y > 1e-5 && avg_y.is_finite() {
-        (0.184 / avg_y).clamp(1.0 / 64.0, 64.0)
+    let mean_y = compute_winsorized_power_mean_luma_from_iter(img.linear_rec2020.len(), |i| {
+        let p = img.linear_rec2020[i];
+        let r = (wb_m[0][0] * p[0] + wb_m[0][1] * p[1] + wb_m[0][2] * p[2]).max(0.0);
+        let g = (wb_m[1][0] * p[0] + wb_m[1][1] * p[1] + wb_m[1][2] * p[2]).max(0.0);
+        let b = (wb_m[2][0] * p[0] + wb_m[2][1] * p[1] + wb_m[2][2] * p[2]).max(0.0);
+        (0.26270021 * r + 0.67799807 * g + 0.05930172 * b).max(0.0)
+    });
+    if mean_y > 1e-9 && mean_y.is_finite() {
+        (0.184 / mean_y).clamp(1.0 / 1024.0, 1024.0)
     } else {
         1.0
     }

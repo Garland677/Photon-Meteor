@@ -1,3 +1,4 @@
+import 'dart:convert';
 import 'dart:io';
 
 import '../models/edit_document.dart';
@@ -13,12 +14,16 @@ class CameraAutoCalibrationResult {
     required this.summaryRows,
     required this.report,
     required this.cancelled,
+    this.debugBundlePaths = const <String>[],
+    this.debugDiagJson = '',
   });
 
   final List<CustomLensSlot> recommendedSlots;
   final List<Map<String, dynamic>> summaryRows;
   final String report;
   final bool cancelled;
+  final List<String> debugBundlePaths;
+  final String debugDiagJson;
 }
 
 /// Shared 3-stage hardware auto-calibration engine used by both
@@ -75,6 +80,7 @@ class CameraAutoCalibrator {
     List<RawCameraCandidate>? initialCandidates,
     List<CustomLensSlot>? existingSlots,
     bool autoApply = true,
+    bool keepDebugBundle = false,
     bool? platformIsAndroidOverride,
     Duration settleDelay = const Duration(milliseconds: 520),
     File? calibrationOverrideFile,
@@ -89,6 +95,10 @@ class CameraAutoCalibrator {
 
     final recommendedSlots = <CustomLensSlot>[];
     final summaryRows = <Map<String, dynamic>>[];
+    final debugBundlePaths = <String>[];
+    final debugDiagMap = <String, dynamic>{
+      'generatedAt': DateTime.now().toIso8601String(),
+    };
 
     if (!(platformIsAndroidOverride ?? Platform.isAndroid)) {
       reportBuf.writeln('Non-Android platform: hardware probe skipped.');
@@ -269,6 +279,8 @@ class CameraAutoCalibrator {
         final evBias = ((probe?['exposureBiasEv'] as num?)?.toDouble() ?? 0.0).clamp(-0.6, 0.6);
         final hiBias = ((probe?['highlightsBias'] as num?)?.toDouble() ?? 0.0).clamp(-0.35, 0.35);
         final shBias = ((probe?['shadowsBias'] as num?)?.toDouble() ?? 0.0).clamp(-0.35, 0.35);
+        final oisSupported = probe?['oisSupported'] as bool? ?? true;
+        final halMaxExpMs = ((probe?['halMaxExpMs'] as num?)?.toDouble() ?? 0.0).clamp(0.0, 2000.0);
         final zslHit = probe?['zslHit'] == true;
         final halLagMs = ((probe?['halShutterLagMs'] ?? probe?['halLagMs']) as num?)?.toDouble() ?? -1.0;
         final flashSource = probe?['flashSource']?.toString() ?? 'unknown';
@@ -293,6 +305,8 @@ class CameraAutoCalibrator {
           exposureBiasEv: evBias,
           highlightsBias: hiBias,
           shadowsBias: shBias,
+          oisSupported: oisSupported,
+          halMaxExpMs: halMaxExpMs,
         );
         acceptedSlot = calibrated;
         recommendedSlots.add(calibrated);
@@ -357,7 +371,8 @@ class CameraAutoCalibrator {
           if (settleDelay > Duration.zero) {
             await Future<void>.delayed(settleDelay);
           }
-          final hdrProbe = await CameraBridge.instance.probeHdrBurstCapture(hdrExtendStops: 3);
+          // Round 110: Probe full 6-EV bracket (covers both mid -3 EV & deep -6 EV night/high-contrast highlights)
+          final hdrProbe = await CameraBridge.instance.probeHdrBurstCapture(hdrExtendStops: 6);
           if (hdrProbe == null) {
             reportBuf.writeln('  HDR probe unavailable on this host/channel.');
           } else {
@@ -372,8 +387,27 @@ class CameraAutoCalibrator {
             final details = (hdrProbe['frameDetails'] as List<dynamic>? ?? const [])
                 .whereType<Map<dynamic, dynamic>>()
                 .toList();
+            debugDiagMap['lens'] = {
+              'label': rawSlot.label,
+              'candidateId': rawSlot.candidateId,
+              'openCameraId': rawSlot.openCameraId,
+              'physicalCameraId': rawSlot.physicalCameraId,
+            };
+            debugDiagMap['exposureProducts'] = expProds;
+            debugDiagMap['capture'] = {
+              'ok': hdrProbe['ok'],
+              'zslBaseCount': hdrProbe['zslBaseCount'],
+              'burstMatched': hdrProbe['burstMatched'],
+              'burstExpected': hdrProbe['burstExpected'],
+              'timedOut': hdrProbe['timedOut'],
+              'antibandingMode': hdrProbe['antibandingMode'],
+              'burstWriteMs': hdrProbe['burstWriteMs'],
+              'frameDetails': details
+                  .map((m) => m.map((k, v) => MapEntry(k.toString(), v)))
+                  .toList(),
+            };
             reportBuf.writeln(
-              '  Capture: ok=${hdrProbe['ok']} raw=${hdrProbe['activeSupportsRaw']} '
+              '  Capture(6EV): ok=${hdrProbe['ok']} raw=${hdrProbe['activeSupportsRaw']} '
               'zslBase=${hdrProbe['zslBaseCount']} burstMatched=${hdrProbe['burstMatched']}/${hdrProbe['burstExpected']} '
               'timedOut=${hdrProbe['timedOut']} antibanding=${hdrProbe['antibandingMode']} '
               'write=${hdrProbe['burstWriteMs'] ?? "-"}ms sidecar=${hdrProbe['sidecarFormat'] ?? "dng"} '
@@ -392,26 +426,47 @@ class CameraAutoCalibrator {
                 'overHitHwCeiling=${hdrProbe['overHitHwCeiling']} overHalClamped=${hdrProbe['overHalClamped']}',
               );
             }
+            double measuredEffWhite = 1.0;
             for (final d in details) {
               final expMs = ((d['expNs'] as num?)?.toDouble() ?? 0.0) / 1e6;
               final evVal = (d['evFromBase'] as num?)?.toDouble();
               final evStr = evVal == null ? '' : ' ev=${evVal >= 0 ? "+" : ""}${evVal.toStringAsFixed(2)}';
+              final p999 = (d['rawP999'] as num?)?.toInt();
+              final wl = (d['whiteLevel'] as num?)?.toInt() ?? 0;
+              final ewr = (d['effectiveWhiteRatio'] as num?)?.toDouble();
+              if (ewr != null && ewr >= 0.85 && ewr < 0.995 && (d['rawMax'] as num? ?? 0) >= wl * 0.85) {
+                measuredEffWhite = ewr.clamp(0.85, 1.0);
+              }
+              final p999Str = p999 == null ? '' : ' p999=$p999/${wl > 0 ? wl : "?"}(ewr=${ewr?.toStringAsFixed(3) ?? "-"})';
               reportBuf.writeln(
                 '    frame[${d['index']}] src=${d['source']} exp=${expMs.toStringAsFixed(2)}ms '
                 'iso=${d['iso']} boost=${d['postRawBoost']}$evStr '
                 'expProd=${((d['expProd'] as num?)?.toDouble() ?? 0.0).toStringAsFixed(3)} '
-                'bytes=${d['fileBytes']} rawMean=${((d['rawMean'] as num?)?.toDouble() ?? 0.0).toStringAsFixed(1)} rawMax=${d['rawMax']}',
+                'bytes=${d['fileBytes']} rawMean=${((d['rawMean'] as num?)?.toDouble() ?? 0.0).toStringAsFixed(1)} rawMax=${d['rawMax']}$p999Str',
               );
             }
+            String? outMerged;
             if (paths.length >= 2) {
-              final outMerged = '${paths.first}.merged_probe.dng';
+              outMerged = '${paths.first}.merged_probe.dng';
               try {
                 final mergeRes = await PhotonWorker.instance.mergeHdrDngBurst(
                   framePaths: paths,
                   outDngPath: outMerged,
-                  maxExtendStops: 3.0,
+                  maxExtendStops: 6.0,
                   exposureProducts: expProds.length == paths.length ? expProds : null,
                 );
+                debugDiagMap['rustMerge'] = mergeRes;
+                final refNoise = ((mergeRes['ref_noise_std'] as num?)?.toDouble() ?? 0.0).clamp(0.0, 0.1);
+                if (refNoise > 0.0 || measuredEffWhite < 0.995) {
+                  for (var ri = 0; ri < recommendedSlots.length; ri++) {
+                    if (recommendedSlots[ri].candidateId == rawSlot.candidateId) {
+                      recommendedSlots[ri] = recommendedSlots[ri].copyWith(
+                        effectiveWhiteRatio: measuredEffWhite,
+                        readNoiseFloor: refNoise,
+                      );
+                    }
+                  }
+                }
                 reportBuf.writeln(
                   '  Rust Merge: ok=${mergeRes['ok']} merged=${mergeRes['merged_frames']}/${mergeRes['input_frames']} '
                   'dropped=${mergeRes['dropped_frames']}(hlDrop=${mergeRes['highlight_dropped'] ?? 0}/shDrop=${mergeRes['shadow_dropped'] ?? 0}/basePartial=${mergeRes['base_partial_frames'] ?? 0}) '
@@ -420,6 +475,7 @@ class CameraAutoCalibrator {
                   'dngWL=${mergeRes['dng_white_level']} dngBE=${((mergeRes['dng_baseline_exposure'] as num?)?.toDouble() ?? 0.0).toStringAsFixed(2)}EV '
                   'noiseStd=${((mergeRes['ref_noise_std'] as num?)?.toDouble() ?? 0.0).toStringAsFixed(5)}->'
                   '${((mergeRes['merged_noise_std'] as num?)?.toDouble() ?? 0.0).toStringAsFixed(5)} '
+                  'hlHealth=(blackHoles=${mergeRes['highlight_black_hole_px'] ?? 0}, zipper=${((mergeRes['highlight_zipper_score'] as num?)?.toDouble() ?? 0.0).toStringAsFixed(4)}, magentaCells=${mergeRes['highlight_magenta_cells'] ?? 0}, hotPx=${mergeRes['hot_pixel_suppressed_total'] ?? 0}, blDrift=${((mergeRes['alt_black_offset_max_dn'] as num?)?.toDouble() ?? 0.0).toStringAsFixed(2)}DN) '
                   'timing=${mergeRes['elapsed_ms'] ?? "-"}ms(dec=${mergeRes['decode_ms'] ?? "-"}/aln=${mergeRes['align_ms'] ?? "-"}/fus=${mergeRes['fusion_ms'] ?? "-"}/enc=${mergeRes['encode_ms'] ?? "-"}) '
                   'err=${mergeRes['error'] ?? "none"}',
                 );
@@ -438,6 +494,7 @@ class CameraAutoCalibrator {
                       exportOptionsJson: probeOpts,
                       outPath: probeJpg,
                     );
+                    debugDiagMap['rustExport'] = expRes;
                     final thumbOk = File(probeThumb).existsSync() && File(probeThumb).lengthSync() > 0;
                     reportBuf.writeln(
                       '  Rust Export(UltraHDR): ok=${expRes['ok']} ${expRes['width']}x${expRes['height']} '
@@ -455,14 +512,142 @@ class CameraAutoCalibrator {
                 }
               } catch (e) {
                 reportBuf.writeln('  Rust Merge: EXCEPTION $e');
-              } finally {
-                StorageService.deleteCameraCaptureCacheFile(outMerged);
               }
             } else {
               reportBuf.writeln('  Rust Merge: skipped (<2 RAW frames captured).');
             }
-            for (final p in paths) {
-              StorageService.deleteCameraCaptureCacheFile(p);
+            if (keepDebugBundle) {
+              debugBundlePaths.addAll(paths);
+              if (outMerged != null && File(outMerged).existsSync()) {
+                debugBundlePaths.add(outMerged);
+              }
+            } else {
+              if (outMerged != null) {
+                StorageService.deleteCameraCaptureCacheFile(outMerged);
+              }
+              for (final p in paths) {
+                StorageService.deleteCameraCaptureCacheFile(p);
+              }
+            }
+          }
+        }
+        reportBuf.writeln();
+      }
+
+      // Round 150: Stage 2.5b — Non-RAW lens (prefer front selfie) JPEG-HDR -> Bayer .pmdng self-test & Debug ZIP
+      final nonRawSlot = recommendedSlots.where((s) => !s.supportsRaw && s.isFront).firstOrNull ??
+          recommendedSlots.where((s) => !s.supportsRaw).firstOrNull;
+      if (nonRawSlot != null && !cancelled()) {
+        emit(
+          0.95,
+          isZh
+              ? '阶段 2.5/3：正在检测非 RAW 多帧 JPEG-HDR (${nonRawSlot.label})...'
+              : 'Stage 2.5/3: Probing Non-RAW JPEG-HDR (${nonRawSlot.label})...',
+        );
+        reportBuf.writeln(
+          '--- Stage 2.5b: Non-RAW Multi-Frame JPEG-HDR Diagnostics (${nonRawSlot.label} / ${nonRawSlot.candidateId}) ---',
+        );
+        final openedForJpegHdr = await CameraBridge.instance.testOpenCandidate(nonRawSlot);
+        if (openedForJpegHdr == null) {
+          reportBuf.writeln('  JPEG-HDR probe skipped: failed to reopen non-RAW lens ${nonRawSlot.candidateId}.');
+        } else {
+          if (settleDelay > Duration.zero) {
+            await Future<void>.delayed(settleDelay);
+          }
+          final jpegProbe = await CameraBridge.instance.probeHdrBurstCapture(hdrExtendStops: 6);
+          if (jpegProbe == null) {
+            reportBuf.writeln('  JPEG-HDR probe unavailable on this host/channel.');
+          } else {
+            final jPaths = (jpegProbe['framePaths'] as List<dynamic>? ?? const [])
+                .map((e) => e.toString())
+                .where((e) => e.isNotEmpty)
+                .toList();
+            final jExpProds = (jpegProbe['exposureProducts'] as List<dynamic>? ?? const [])
+                .whereType<num>()
+                .map((e) => e.toDouble())
+                .toList();
+            final jDetails = (jpegProbe['frameDetails'] as List<dynamic>? ?? const [])
+                .whereType<Map<dynamic, dynamic>>()
+                .toList();
+            final nonRawDiag = <String, dynamic>{
+              'lens': {
+                'label': nonRawSlot.label,
+                'candidateId': nonRawSlot.candidateId,
+                'openCameraId': nonRawSlot.openCameraId,
+                'physicalCameraId': nonRawSlot.physicalCameraId,
+                'isFront': nonRawSlot.isFront,
+              },
+              'exposureProducts': jExpProds,
+              'capture': {
+                'ok': jpegProbe['ok'],
+                'jpegHdrMode': jpegProbe['jpegHdrMode'],
+                'burstMatched': jpegProbe['burstMatched'],
+                'burstExpected': jpegProbe['burstExpected'],
+                'timedOut': jpegProbe['timedOut'],
+                'burstWriteMs': jpegProbe['burstWriteMs'],
+                'frameDetails': jDetails
+                    .map((m) => m.map((k, v) => MapEntry(k.toString(), v)))
+                    .toList(),
+              },
+            };
+            reportBuf.writeln(
+              '  Capture(6EV JPEG-HDR): ok=${jpegProbe['ok']} mode=${jpegProbe['jpegHdrMode'] ?? "unknown"} '
+              'burstMatched=${jpegProbe['burstMatched']}/${jpegProbe['burstExpected']} '
+              'timedOut=${jpegProbe['timedOut']} write=${jpegProbe['burstWriteMs'] ?? "-"}ms '
+              'err=${jpegProbe['error'] ?? "none"}',
+            );
+            for (final d in jDetails) {
+              final expMs = ((d['expNs'] as num?)?.toDouble() ?? 0.0) / 1e6;
+              final evVal = (d['evFromBase'] as num?)?.toDouble();
+              final evStr = evVal == null ? '' : ' ev=${evVal >= 0 ? "+" : ""}${evVal.toStringAsFixed(2)}';
+              reportBuf.writeln(
+                '    frame[${d['index']}] src=${d['source']} exp=${expMs.toStringAsFixed(2)}ms '
+                'iso=${d['iso']}$evStr '
+                'expProd=${((d['expProd'] as num?)?.toDouble() ?? 0.0).toStringAsFixed(3)} '
+                'bytes=${d['fileBytes']} ${d['width'] ?? "?"}x${d['height'] ?? "?"}',
+              );
+            }
+            String? outJpegPmdng;
+            if (jPaths.length >= 2) {
+              outJpegPmdng = '${jPaths.first}.merged_probe.pmdng';
+              try {
+                final mergeRes = await PhotonWorker.instance.mergeHdrJpegBurstToPmdng(
+                  framePaths: jPaths,
+                  outDngPath: outJpegPmdng,
+                  maxExtendStops: 6.0,
+                  exposureProducts: jExpProds.length == jPaths.length ? jExpProds : null,
+                );
+                nonRawDiag['rustMerge'] = mergeRes;
+                reportBuf.writeln(
+                  '  Rust JPEG-HDR Merge: ok=${mergeRes['ok']} merged=${mergeRes['merged_frames']}/${mergeRes['input_frames']} '
+                  'dropped=${mergeRes['dropped_frames']}(hlDrop=${mergeRes['highlight_dropped'] ?? 0}/shDrop=${mergeRes['shadow_dropped'] ?? 0}) '
+                  'headroom=${((mergeRes['headroom_stops'] as num?)?.toDouble() ?? 0.0).toStringAsFixed(2)}EV '
+                  'ratios=${mergeRes['frame_aligned_ratios']} empGains=${mergeRes['empirical_gain_ratios']} '
+                  'dngBE=${((mergeRes['dng_baseline_exposure'] as num?)?.toDouble() ?? 0.0).toStringAsFixed(2)}EV '
+                  'noiseStd=${((mergeRes['ref_noise_std'] as num?)?.toDouble() ?? 0.0).toStringAsFixed(5)}->'
+                  '${((mergeRes['merged_noise_std'] as num?)?.toDouble() ?? 0.0).toStringAsFixed(5)} '
+                  'timing=${mergeRes['elapsed_ms'] ?? "-"}ms(dec=${mergeRes['decode_ms'] ?? "-"}/aln=${mergeRes['align_ms'] ?? "-"}/fus=${mergeRes['fusion_ms'] ?? "-"}/enc=${mergeRes['encode_ms'] ?? "-"}) '
+                  'err=${mergeRes['error'] ?? "none"}',
+                );
+              } catch (e) {
+                reportBuf.writeln('  Rust JPEG-HDR Merge: EXCEPTION $e');
+              }
+            } else {
+              reportBuf.writeln('  Rust JPEG-HDR Merge: skipped (<2 JPEG frames captured).');
+            }
+            debugDiagMap['nonRawJpegHdr'] = nonRawDiag;
+            if (keepDebugBundle) {
+              debugBundlePaths.addAll(jPaths);
+              if (outJpegPmdng != null && File(outJpegPmdng).existsSync()) {
+                debugBundlePaths.add(outJpegPmdng);
+              }
+            } else {
+              if (outJpegPmdng != null) {
+                StorageService.deleteCameraCaptureCacheFile(outJpegPmdng);
+              }
+              for (final jp in jPaths) {
+                StorageService.deleteCameraCaptureCacheFile(jp);
+              }
             }
           }
         }
@@ -487,6 +672,8 @@ class CameraAutoCalibrator {
       summaryRows: summaryRows,
       report: reportBuf.toString().trimRight(),
       cancelled: wasCancelled,
+      debugBundlePaths: debugBundlePaths,
+      debugDiagJson: const JsonEncoder.withIndent('  ').convert(debugDiagMap),
     );
   }
 }

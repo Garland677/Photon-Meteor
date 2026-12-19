@@ -50,6 +50,7 @@ fn is_raw_extension(path: &Path) -> bool {
         ext.to_ascii_lowercase().as_str(),
         "arw"
             | "dng"
+            | "pmdng"
             | "cr2"
             | "cr3"
             | "crw"
@@ -532,6 +533,59 @@ fn try_decode_uncompressed_dng_fast_to_rec2020(
 
     // Ultra-fast seek-only strided Bayer proxy for small thumbnails / preview matching (<= 640px)
     // on contiguous Strip DNGs: never allocates full raw buffer or reads unused sensor rows!
+    // Round 117: Resolve HDR format & post-demosaic gain ONCE up front and fuse `post_hdr_gain`
+    // directly into `cam_to_rec2020_hdr`, eliminating both redundant footer reads and the full-frame
+    // post-demosaic 50MP multiply pass while preserving exact `clip_wb_highlights_cam_rgb` saturation
+    // at `t = 1.0` (`true_clip_ceil`).
+    let hdr_fmt_opt = crate::hdr_merge::read_pm_hdr_format(path);
+    let is_f32_norm = meta.is_float32;
+    let is_f16_legacy = !is_f32_norm
+        && (meta.is_float16
+            || matches!(hdr_fmt_opt, Some((_, crate::hdr_merge::PmHdrFormat::Float16Raw))));
+    let is_merged_hdr = hdr_fmt_opt.is_some() || is_f32_norm || is_f16_legacy;
+    let post_hdr_gain = if let Some((hdr_stops, _)) = hdr_fmt_opt {
+        if hdr_stops > 1e-4 { 2.0_f32.powf(hdr_stops) } else { 1.0 }
+    } else if is_f32_norm {
+        meta.baseline_exposure
+            .filter(|&ev| ev > 1e-4)
+            .map(|ev| 2.0_f32.powf(ev))
+            .unwrap_or(1.0)
+    } else if is_f16_legacy && white[0] > 1.0 + 1e-4 {
+        white[0]
+    } else {
+        1.0
+    };
+    let cam_to_rec2020_hdr = if (post_hdr_gain - 1.0).abs() > 1e-4 {
+        [
+            [
+                cam_to_rec2020[0][0] * post_hdr_gain,
+                cam_to_rec2020[0][1] * post_hdr_gain,
+                cam_to_rec2020[0][2] * post_hdr_gain,
+            ],
+            [
+                cam_to_rec2020[1][0] * post_hdr_gain,
+                cam_to_rec2020[1][1] * post_hdr_gain,
+                cam_to_rec2020[1][2] * post_hdr_gain,
+            ],
+            [
+                cam_to_rec2020[2][0] * post_hdr_gain,
+                cam_to_rec2020[2][1] * post_hdr_gain,
+                cam_to_rec2020[2][2] * post_hdr_gain,
+            ],
+        ]
+    } else {
+        cam_to_rec2020
+    };
+    // For DNG 1.4 float32 normalized `[0, 1]` pixels, `1.0` IS already `true_clip_ceil`: zero pre-division!
+    let eff_black = if is_f32_norm || is_f16_legacy { [0.0_f32; 4] } else { black };
+    let eff_white = if is_f32_norm {
+        [1.0_f32; 4]
+    } else if is_f16_legacy {
+        [post_hdr_gain; 4]
+    } else {
+        white
+    };
+
     let seek_proxy_res = if let Some(limit) = max_long_edge {
         if limit > 0
             && limit <= 640
@@ -542,7 +596,8 @@ fn try_decode_uncompressed_dng_fast_to_rec2020(
                 ref byte_counts,
             } = meta.storage
             {
-                let row_bytes = w_full * 2;
+                let bytes_per_px = if is_f32_norm { 4_usize } else { 2_usize };
+                let row_bytes = w_full * bytes_per_px;
                 let is_contiguous = offsets.len() == 1
                     || offsets
                         .windows(2)
@@ -565,10 +620,10 @@ fn try_decode_uncompressed_dng_fast_to_rec2020(
                         let c01 = cfa.color_at(0, 1).min(2);
                         let c10 = cfa.color_at(1, 0).min(2);
                         let c11 = cfa.color_at(1, 1).min(2);
-                        let s00 = wb[c00] / (white[0] - black[0]).max(1.0);
-                        let s01 = wb[c01] / (white[1] - black[1]).max(1.0);
-                        let s10 = wb[c10] / (white[2] - black[2]).max(1.0);
-                        let s11 = wb[c11] / (white[3] - black[3]).max(1.0);
+                        let s00 = wb[c00] / (eff_white[0] - eff_black[0]).max(1e-6);
+                        let s01 = wb[c01] / (eff_white[1] - eff_black[1]).max(1e-6);
+                        let s10 = wb[c10] / (eff_white[2] - eff_black[2]).max(1e-6);
+                        let s11 = wb[c11] / (eff_white[3] - eff_black[3]).max(1e-6);
 
                         let mut row_pair = vec![0u8; row_bytes * 2];
                         let mut proxy = vec![[0.0_f32; 3]; out_w * out_h];
@@ -595,25 +650,48 @@ fn try_decode_uncompressed_dng_fast_to_rec2020(
                                 let mut cx_rel = cx_start;
                                 while cx_rel < cx_end {
                                     let x0 = ((crop_x / 2 + cx_rel).min(max_cx)) * 2;
-                                    let p0 = x0 * 2;
-                                    let p1 = row_bytes + x0 * 2;
-                                    let read_u = |off: usize| -> f32 {
-                                        if le {
-                                            u16::from_le_bytes([row_pair[off], row_pair[off + 1]]) as f32
+                                    let p0 = x0 * bytes_per_px;
+                                    let p1 = row_bytes + x0 * bytes_per_px;
+                                    let read_px = |off: usize| -> f32 {
+                                        if is_f32_norm {
+                                            if le {
+                                                f32::from_le_bytes([
+                                                    row_pair[off],
+                                                    row_pair[off + 1],
+                                                    row_pair[off + 2],
+                                                    row_pair[off + 3],
+                                                ])
+                                            } else {
+                                                f32::from_be_bytes([
+                                                    row_pair[off],
+                                                    row_pair[off + 1],
+                                                    row_pair[off + 2],
+                                                    row_pair[off + 3],
+                                                ])
+                                            }
                                         } else {
-                                            u16::from_be_bytes([row_pair[off], row_pair[off + 1]]) as f32
+                                            let bits = if le {
+                                                u16::from_le_bytes([row_pair[off], row_pair[off + 1]])
+                                            } else {
+                                                u16::from_be_bytes([row_pair[off], row_pair[off + 1]])
+                                            };
+                                            if is_f16_legacy {
+                                                crate::hdr_merge::f16_bits_to_f32(bits)
+                                            } else {
+                                                bits as f32
+                                            }
                                         }
                                     };
-                                    sum[c00] += (read_u(p0) - black[0]) * s00;
-                                    sum[c01] += (read_u(p0 + 2) - black[1]) * s01;
-                                    sum[c10] += (read_u(p1) - black[2]) * s10;
-                                    sum[c11] += (read_u(p1 + 2) - black[3]) * s11;
+                                    sum[c00] += (read_px(p0) - eff_black[0]) * s00;
+                                    sum[c01] += (read_px(p0 + bytes_per_px) - eff_black[1]) * s01;
+                                    sum[c10] += (read_px(p1) - eff_black[2]) * s10;
+                                    sum[c11] += (read_px(p1 + bytes_per_px) - eff_black[3]) * s11;
                                     cnt += 1.0;
                                     cx_rel += step_cx;
                                 }
                                 let inv_c = 1.0 / cnt.max(1.0);
                                 let rgb = [sum[0] * inv_c, sum[1] * (0.5 * inv_c), sum[2] * inv_c];
-                                let rec = mul_mat3(&cam_to_rec2020, clip_wb_highlights_cam_rgb(rgb, wb));
+                                let rec = mul_mat3(&cam_to_rec2020_hdr, clip_wb_highlights_cam_rgb(rgb, wb));
                                 row_out[ox] = clamp_rec2020_preserve_neutral(rec);
                             }
                         }
@@ -640,13 +718,12 @@ fn try_decode_uncompressed_dng_fast_to_rec2020(
 
     let (dem_w, dem_h, mut rgb_pixels) = if let Some(proxy) = seek_proxy_res {
         proxy
-    } else {
-        let pixels_u16 = crate::hdr_merge::read_uncompressed_dng_pixels(path, &meta)?;
-        let hdr_stops_opt = crate::hdr_merge::read_pm_hdr_headroom_stops(path);
-
+    } else if is_f32_norm {
+        // Direct zero-conversion f32 path for Round 117 DNG 1.4 32-bit Float HDR DNGs
+        let raw_f32 = crate::hdr_merge::read_uncompressed_dng_pixels_f32(path, &meta)?;
         if let Some(limit) = max_long_edge {
             if limit > 0 && limit <= 640 && (crop_w / 2).max(crop_h / 2) >= (limit as usize) * 2 {
-                let raw_data = RawImageData::Integer(pixels_u16);
+                let raw_data = RawImageData::Float(raw_f32);
                 decode_bayer_strided_box_proxy(
                     &raw_data,
                     w_full,
@@ -656,17 +733,71 @@ fn try_decode_uncompressed_dng_fast_to_rec2020(
                     crop_w,
                     crop_h,
                     &cfa,
-                    black,
-                    white,
+                    eff_black,
+                    eff_white,
                     wb,
-                    &cam_to_rec2020,
+                    &cam_to_rec2020_hdr,
+                    limit as usize,
+                )
+            } else if bin >= 2 {
+                demosaic_bayer_binned_robust_hdr(
+                    &raw_f32, w_full, h_full, crop_x, crop_y, crop_w, crop_h,
+                    &cfa, eff_black, eff_white, wb, &cam_to_rec2020, bin as usize, post_hdr_gain,
+                )
+            } else if crop_w.max(crop_h) > (limit as usize) * 2 {
+                demosaic_bayer_half(
+                    &raw_f32, w_full, crop_x, crop_y, crop_w, crop_h,
+                    &cfa, eff_black, eff_white, wb, &cam_to_rec2020_hdr,
+                )
+            } else {
+                demosaic_bayer_malvar_he_cutler_hdr(
+                    &raw_f32, w_full, h_full, crop_x, crop_y, crop_w, crop_h,
+                    &cfa, eff_black, eff_white, wb, &cam_to_rec2020, post_hdr_gain,
+                )
+            }
+        } else if bin >= 2 {
+            demosaic_bayer_binned_robust_hdr(
+                &raw_f32, w_full, h_full, crop_x, crop_y, crop_w, crop_h,
+                &cfa, eff_black, eff_white, wb, &cam_to_rec2020, bin as usize, post_hdr_gain,
+            )
+        } else {
+            demosaic_bayer_malvar_he_cutler_hdr(
+                &raw_f32, w_full, h_full, crop_x, crop_y, crop_w, crop_h,
+                &cfa, eff_black, eff_white, wb, &cam_to_rec2020, post_hdr_gain,
+            )
+        }
+    } else {
+        let pixels_u16 = crate::hdr_merge::read_uncompressed_dng_pixels(path, &meta)?;
+        if let Some(limit) = max_long_edge {
+            if limit > 0 && limit <= 640 && (crop_w / 2).max(crop_h / 2) >= (limit as usize) * 2 {
+                let raw_data = if is_f16_legacy {
+                    RawImageData::Float(pixels_u16.par_iter().map(|&b| crate::hdr_merge::f16_bits_to_f32(b)).collect())
+                } else {
+                    RawImageData::Integer(pixels_u16)
+                };
+                decode_bayer_strided_box_proxy(
+                    &raw_data,
+                    w_full,
+                    h_full,
+                    crop_x,
+                    crop_y,
+                    crop_w,
+                    crop_h,
+                    &cfa,
+                    eff_black,
+                    eff_white,
+                    wb,
+                    &cam_to_rec2020_hdr,
                     limit as usize,
                 )
             } else {
-                let mut raw_f32: Vec<f32> = pixels_u16.par_iter().map(|&x| x as f32).collect();
+                let mut raw_f32: Vec<f32> = if is_f16_legacy {
+                    pixels_u16.par_iter().map(|&b| crate::hdr_merge::f16_bits_to_f32(b)).collect()
+                } else {
+                    pixels_u16.par_iter().map(|&x| x as f32).collect()
+                };
                 drop(pixels_u16);
-                // Merged PM_HDR DNGs already ran hot-pixel cleanup during burst merge.
-                if hdr_stops_opt.is_none() {
+                if !is_merged_hdr {
                     let blk_avg = (black[0] + black[1] + black[2] + black[3]) * 0.25;
                     let wht_avg = (white[0] + white[1] + white[2] + white[3]) * 0.25;
                     suppress_bayer_hot_pixels(
@@ -682,33 +813,36 @@ fn try_decode_uncompressed_dng_fast_to_rec2020(
                     );
                 }
                 if bin >= 2 {
-                    demosaic_bayer_binned_robust(
+                    demosaic_bayer_binned_robust_hdr(
                         &raw_f32, w_full, h_full, crop_x, crop_y, crop_w, crop_h,
-                        &cfa, black, white, wb, &cam_to_rec2020, bin as usize,
+                        &cfa, eff_black, eff_white, wb, &cam_to_rec2020, bin as usize, post_hdr_gain,
                     )
                 } else if crop_w.max(crop_h) > (limit as usize) * 2 {
                     demosaic_bayer_half(
                         &raw_f32, w_full, crop_x, crop_y, crop_w, crop_h,
-                        &cfa, black, white, wb, &cam_to_rec2020,
+                        &cfa, eff_black, eff_white, wb, &cam_to_rec2020_hdr,
                     )
                 } else {
-                    demosaic_bayer_malvar_he_cutler(
+                    demosaic_bayer_malvar_he_cutler_hdr(
                         &raw_f32, w_full, h_full, crop_x, crop_y, crop_w, crop_h,
-                        &cfa, black, white, wb, &cam_to_rec2020,
+                        &cfa, eff_black, eff_white, wb, &cam_to_rec2020, post_hdr_gain,
                     )
                 }
             }
-        } else if hdr_stops_opt.is_some() && bin < 2 {
-            // Merged PM_HDR DNGs already ran hot-pixel cleanup during burst merge:
-            // demosaic directly from u16 without allocating an intermediate 48-200 MB f32 buffer.
-            demosaic_bayer_malvar_he_cutler_u16(
+        } else if hdr_fmt_opt.is_some() && !is_f16_legacy && bin < 2 {
+            // Legacy PMHDRv1 u16 DNGs already ran hot-pixel cleanup during burst merge
+            demosaic_bayer_malvar_he_cutler_u16_hdr(
                 &pixels_u16, w_full, h_full, crop_x, crop_y, crop_w, crop_h,
-                &cfa, black, white, wb, &cam_to_rec2020,
+                &cfa, black, white, wb, &cam_to_rec2020, post_hdr_gain,
             )
         } else {
-            let mut raw_f32: Vec<f32> = pixels_u16.par_iter().map(|&x| x as f32).collect();
+            let mut raw_f32: Vec<f32> = if is_f16_legacy {
+                pixels_u16.par_iter().map(|&b| crate::hdr_merge::f16_bits_to_f32(b)).collect()
+            } else {
+                pixels_u16.par_iter().map(|&x| x as f32).collect()
+            };
             drop(pixels_u16);
-            if hdr_stops_opt.is_none() {
+            if !is_merged_hdr {
                 let blk_avg = (black[0] + black[1] + black[2] + black[3]) * 0.25;
                 let wht_avg = (white[0] + white[1] + white[2] + white[3]) * 0.25;
                 suppress_bayer_hot_pixels(
@@ -724,29 +858,18 @@ fn try_decode_uncompressed_dng_fast_to_rec2020(
                 );
             }
             if bin >= 2 {
-                demosaic_bayer_binned_robust(
+                demosaic_bayer_binned_robust_hdr(
                     &raw_f32, w_full, h_full, crop_x, crop_y, crop_w, crop_h,
-                    &cfa, black, white, wb, &cam_to_rec2020, bin as usize,
+                    &cfa, eff_black, eff_white, wb, &cam_to_rec2020, bin as usize, post_hdr_gain,
                 )
             } else {
-                demosaic_bayer_malvar_he_cutler(
+                demosaic_bayer_malvar_he_cutler_hdr(
                     &raw_f32, w_full, h_full, crop_x, crop_y, crop_w, crop_h,
-                    &cfa, black, white, wb, &cam_to_rec2020,
+                    &cfa, eff_black, eff_white, wb, &cam_to_rec2020, post_hdr_gain,
                 )
             }
         }
     };
-
-    if let Some(hdr_stops) = crate::hdr_merge::read_pm_hdr_headroom_stops(path) {
-        if hdr_stops > 1e-4 {
-            let gain = 2.0_f32.powf(hdr_stops);
-            rgb_pixels.par_iter_mut().for_each(|px| {
-                px[0] *= gain;
-                px[1] *= gain;
-                px[2] *= gain;
-            });
-        }
-    }
 
     let (mut w, mut h) = (dem_w, dem_h);
     (w, h, rgb_pixels) = apply_orientation_pub(w, h, rgb_pixels, orientation_from_exif_u16(meta.orientation));
@@ -783,6 +906,9 @@ fn decode_raw_to_rec2020(
     detected_color_space: Option<OutputColorSpace>,
 ) -> Result<DecodedImage, CoreError> {
     let bin = bin_factor.clamp(1, 4);
+    if let Some(pm_de) = crate::double_exposure::try_decode_pm_linear_float32_dng(path, max_long_edge, bin) {
+        return Ok(pm_de);
+    }
     if let Some(fast_decoded) = try_decode_uncompressed_dng_fast_to_rec2020(
         path,
         max_long_edge,
@@ -891,34 +1017,58 @@ fn decode_raw_to_rec2020(
             RawImageData::Float(v) => v.clone(),
         };
 
+        let hdr_stops_opt = crate::hdr_merge::read_pm_hdr_headroom_stops(path);
+        let post_hdr_gain = hdr_stops_opt
+            .filter(|&stops| stops > 1e-4)
+            .map(|stops| 2.0_f32.powf(stops))
+            .unwrap_or(1.0);
+        let cam_to_rec2020_hdr = if (post_hdr_gain - 1.0).abs() > 1e-4 {
+            [
+                [
+                    cam_to_rec2020[0][0] * post_hdr_gain,
+                    cam_to_rec2020[0][1] * post_hdr_gain,
+                    cam_to_rec2020[0][2] * post_hdr_gain,
+                ],
+                [
+                    cam_to_rec2020[1][0] * post_hdr_gain,
+                    cam_to_rec2020[1][1] * post_hdr_gain,
+                    cam_to_rec2020[1][2] * post_hdr_gain,
+                ],
+                [
+                    cam_to_rec2020[2][0] * post_hdr_gain,
+                    cam_to_rec2020[2][1] * post_hdr_gain,
+                    cam_to_rec2020[2][2] * post_hdr_gain,
+                ],
+            ]
+        } else {
+            cam_to_rec2020
+        };
+
         match &raw.photometric {
             RawPhotometricInterpretation::Cfa(cfg) if raw.cpp == 1 => {
                 let is_2x2 = cfg.cfa.width == 2 && cfg.cfa.height == 2;
-                if is_2x2 {
-                    let hdr_stops_opt = crate::hdr_merge::read_pm_hdr_headroom_stops(path);
-                    if hdr_stops_opt.is_none() {
-                        let black = raw.blacklevel.as_bayer_array();
-                        let white = raw.whitelevel.as_bayer_array();
-                        let blk_avg = (black[0] + black[1] + black[2] + black[3]) * 0.25;
-                        let wht_avg = (white[0] + white[1] + white[2] + white[3]) * 0.25;
-                        suppress_bayer_hot_pixels(
-                            &mut raw_f32,
-                            raw.width,
-                            raw.height,
-                            crop_x,
-                            crop_y,
-                            crop_w,
-                            crop_h,
-                            blk_avg,
-                            wht_avg,
-                        );
-                    }
+                if is_2x2 && hdr_stops_opt.is_none() {
+                    let black = raw.blacklevel.as_bayer_array();
+                    let white = raw.whitelevel.as_bayer_array();
+                    let blk_avg = (black[0] + black[1] + black[2] + black[3]) * 0.25;
+                    let wht_avg = (white[0] + white[1] + white[2] + white[3]) * 0.25;
+                    suppress_bayer_hot_pixels(
+                        &mut raw_f32,
+                        raw.width,
+                        raw.height,
+                        crop_x,
+                        crop_y,
+                        crop_w,
+                        crop_h,
+                        blk_avg,
+                        wht_avg,
+                    );
                 }
                 if bin >= 2 {
                     if is_2x2 {
                         let black = raw.blacklevel.as_bayer_array();
                         let white = raw.whitelevel.as_bayer_array();
-                        demosaic_bayer_binned_robust(
+                        demosaic_bayer_binned_robust_hdr(
                             &raw_f32,
                             raw.width,
                             raw.height,
@@ -932,6 +1082,7 @@ fn decode_raw_to_rec2020(
                             wb,
                             &cam_to_rec2020,
                             bin as usize,
+                            post_hdr_gain,
                         )
                     } else {
                         demosaic_generic_cfa_binned_robust(
@@ -946,7 +1097,7 @@ fn decode_raw_to_rec2020(
                             &black_at,
                             &white_at,
                             wb,
-                            &cam_to_rec2020,
+                            &cam_to_rec2020_hdr,
                             bin as usize,
                         )
                     }
@@ -970,12 +1121,12 @@ fn decode_raw_to_rec2020(
                             black,
                             white,
                             wb,
-                            &cam_to_rec2020,
+                            &cam_to_rec2020_hdr,
                         )
                     } else if is_2x2 {
                         let black = raw.blacklevel.as_bayer_array();
                         let white = raw.whitelevel.as_bayer_array();
-                        demosaic_bayer_malvar_he_cutler(
+                        demosaic_bayer_malvar_he_cutler_hdr(
                             &raw_f32,
                             raw.width,
                             raw.height,
@@ -988,6 +1139,7 @@ fn decode_raw_to_rec2020(
                             white,
                             wb,
                             &cam_to_rec2020,
+                            post_hdr_gain,
                         )
                     } else {
                         demosaic_generic_cfa(
@@ -1002,7 +1154,7 @@ fn decode_raw_to_rec2020(
                             &black_at,
                             &white_at,
                             wb,
-                            &cam_to_rec2020,
+                            &cam_to_rec2020_hdr,
                         )
                     }
                 }
@@ -1059,19 +1211,8 @@ fn decode_raw_to_rec2020(
         }
     };
 
-    // Restore physical HDR highlight headroom for Photon Meteor multi-frame merged DNGs.
-    // Note: if any pixel was clipped at the base-frame ceiling (raw ~= 1.0 / gain) without -EV
-    // recovery, clamp neutral highlights cleanly so WB multiplication cannot produce magenta.
-    if let Some(hdr_stops) = crate::hdr_merge::read_pm_hdr_headroom_stops(path) {
-        if hdr_stops > 1e-4 {
-            let gain = 2.0_f32.powf(hdr_stops);
-            rgb_pixels.par_iter_mut().for_each(|px| {
-                px[0] *= gain;
-                px[1] *= gain;
-                px[2] *= gain;
-            });
-        }
-    }
+    // Round 120: PMHDR physical headroom gain is now applied pre-demosaic (for 2x2 Bayer) or fused
+    // into `cam_to_rec2020_hdr` (for half/generic CFA), ensuring 10-EV scale invariance on fallback too.
 
     // Apply orientation
     let (mut w, mut h) = (dem_w, dem_h);
@@ -1103,24 +1244,32 @@ fn decode_raw_to_rec2020(
 }
 
 #[inline]
-fn clip_wb_highlights_cam_rgb(rgb: [f32; 3], wb: [f32; 4]) -> [f32; 3] {
+fn clip_wb_highlights_cam_rgb_hdr(rgb: [f32; 3], wb: [f32; 4], hdr_ceiling: f32) -> [f32; 3] {
+    let ceil_scale = hdr_ceiling.max(1.0);
+    let inv_ceil = 1.0 / ceil_scale;
     let w0 = wb[0].max(1e-4);
     let w1 = wb[1].max(1e-4);
     let w2 = wb[2].max(1e-4);
-    let raw_r = rgb[0] / w0;
-    let raw_g = rgb[1] / w1;
-    let raw_b = rgb[2] / w2;
+    let raw_r = (rgb[0] * inv_ceil) / w0;
+    let raw_g = (rgb[1] * inv_ceil) / w1;
+    let raw_b = (rgb[2] * inv_ceil) / w2;
     let max_raw = raw_r.max(raw_g).max(raw_b);
-    if max_raw <= 0.94 {
+    if max_raw <= 0.86 {
         return rgb;
     }
-    let t = ((max_raw - 0.94) / 0.06).clamp(0.0, 1.0);
-    let ceil = w0.min(w1).min(w2);
+    let u = ((max_raw - 0.86) / 0.08).clamp(0.0, 1.0);
+    let t = u * u * (3.0 - 2.0 * u);
+    let ceil = w0.min(w1).min(w2) * max_raw.min(1.0) * ceil_scale;
     [
         rgb[0] + t * (rgb[0].min(ceil) - rgb[0]),
         rgb[1] + t * (rgb[1].min(ceil) - rgb[1]),
         rgb[2] + t * (rgb[2].min(ceil) - rgb[2]),
     ]
+}
+
+#[inline]
+fn clip_wb_highlights_cam_rgb(rgb: [f32; 3], wb: [f32; 4]) -> [f32; 3] {
+    clip_wb_highlights_cam_rgb_hdr(rgb, wb, 1.0)
 }
 
 fn normalize_wb(raw: &RawImage) -> [f32; 4] {
@@ -1604,10 +1753,10 @@ fn decode_bayer_strided_box_proxy(
     let c01 = cfa.color_at(crop_y & !1, (crop_x & !1) + 1).min(2);
     let c10 = cfa.color_at((crop_y & !1) + 1, crop_x & !1).min(2);
     let c11 = cfa.color_at((crop_y & !1) + 1, (crop_x & !1) + 1).min(2);
-    let s00 = wb[c00] / (white[0] - black[0]).max(1.0);
-    let s01 = wb[c01] / (white[1] - black[1]).max(1.0);
-    let s10 = wb[c10] / (white[2] - black[2]).max(1.0);
-    let s11 = wb[c11] / (white[3] - black[3]).max(1.0);
+    let s00 = wb[c00] / (white[0] - black[0]).max(1e-6);
+    let s01 = wb[c01] / (white[1] - black[1]).max(1e-6);
+    let s10 = wb[c10] / (white[2] - black[2]).max(1e-6);
+    let s11 = wb[c11] / (white[3] - black[3]).max(1e-6);
 
     let out: Vec<[f32; 3]> = (0..out_h)
         .into_par_iter()
@@ -1672,6 +1821,7 @@ fn fast_exp_neg(x: f32) -> f32 {
 /// Estimates Poisson-Gaussian sensor noise `(sigma_read_sq, shot_slope)` directly from signed
 /// normalized white-balanced Green samples using patch-wise smooth-block selection (bottom-25%
 /// texture-to-noise ratio patches) so dense foliage/fabric textures never inflate noise estimates.
+#[allow(clippy::too_many_arguments)]
 fn estimate_cfa_pg_noise(
     raw_f32: &[f32],
     stride: usize,
@@ -1683,6 +1833,7 @@ fn estimate_cfa_pg_noise(
     black: [f32; 4],
     white: [f32; 4],
     wb: [f32; 4],
+    hdr_scale: f32,
 ) -> (f32, f32) {
     if crop_w < 12 || crop_h < 12 {
         return (1e-6, 2e-4);
@@ -1702,7 +1853,7 @@ fn estimate_cfa_pg_noise(
     let gx0 = crop_x + g_ox;
     let sub_idx = (gy0 % 2) * 2 + (gx0 % 2);
     let blk = black[sub_idx];
-    let scale = wb[1] / (white[sub_idx] - blk).max(1.0);
+    let scale = (wb[1] * hdr_scale.max(1.0)) / (white[sub_idx] - blk).max(1.0);
 
     // Sample up to 16x16 = 256 local 8x8 sensor patches (4x4 same-subchannel Green grid each)
     let grid_y = ((crop_h.saturating_sub(8)) / 16).max(8) & !1;
@@ -1891,6 +2042,7 @@ fn refine_superpixel_chroma_empirical_bayes(
 /// 4. Applies superpixel-domain 5x5 local-mean-preserving Empirical Bayes isotropic chroma shrinkage
 ///    (preserves 100% regional color purity & hue while canceling shadow color noise cleanly).
 #[allow(clippy::too_many_arguments)]
+#[cfg(test)]
 pub(crate) fn demosaic_bayer_binned_robust(
     raw_f32: &[f32],
     stride: usize,
@@ -1906,6 +2058,30 @@ pub(crate) fn demosaic_bayer_binned_robust(
     cam_to_rec2020: &[[f32; 3]; 3],
     bin: usize,
 ) -> (u32, u32, Vec<[f32; 3]>) {
+    demosaic_bayer_binned_robust_hdr(
+        raw_f32, stride, full_h, crop_x, crop_y, crop_w, crop_h,
+        cfa, black, white, wb, cam_to_rec2020, bin, 1.0,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn demosaic_bayer_binned_robust_hdr(
+    raw_f32: &[f32],
+    stride: usize,
+    full_h: usize,
+    crop_x: usize,
+    crop_y: usize,
+    crop_w: usize,
+    crop_h: usize,
+    cfa: &rawler::CFA,
+    black: [f32; 4],
+    white: [f32; 4],
+    wb: [f32; 4],
+    cam_to_rec2020: &[[f32; 3]; 3],
+    bin: usize,
+    hdr_ceiling: f32,
+) -> (u32, u32, Vec<[f32; 3]>) {
+    let hdr_scale = hdr_ceiling.max(1.0);
     let bin = bin.clamp(1, 4);
     let ow = (crop_w / bin).max(1);
     let oh = (crop_h / bin).max(1);
@@ -1933,17 +2109,45 @@ pub(crate) fn demosaic_bayer_binned_robust(
         for sx in 0..2 {
             let s_idx = sy * 2 + sx;
             let c = cfa.color_at(sy, sx).min(2);
-            sub_scales[s_idx] = wb[c] / (white[s_idx] - black[s_idx]).max(1.0);
+            sub_scales[s_idx] = (wb[c] * hdr_scale) / (white[s_idx] - black[s_idx]).max(1.0);
         }
     }
 
+    let mut sub_inv_spans = [1.0_f32; 4];
+    for s_idx in 0..4 {
+        sub_inv_spans[s_idx] = 1.0 / (white[s_idx] - black[s_idx]).max(1.0);
+    }
+    let wb_ceil = wb[0].min(wb[1]).min(wb[2]).max(1e-4);
+    let need_hl_guard =
+        wb[0] > wb_ceil + 1e-4 || wb[1] > wb_ceil + 1e-4 || wb[2] > wb_ceil + 1e-4;
+
     let sample_signed = |cy: usize, cx: usize| -> f32 {
         let s_idx = (cy % 2) * 2 + (cx % 2);
-        (raw_f32[cy * stride + cx] - black[s_idx]) * sub_scales[s_idx]
+        let v = (raw_f32[cy * stride + cx] - black[s_idx]) * sub_scales[s_idx];
+        if need_hl_guard && v > wb_ceil * hdr_scale {
+            let y0 = (cy & !1).clamp(y_min as usize, y_max as usize);
+            let y1 = (y0 + 1).min(y_max as usize);
+            let x0 = (cx & !1).clamp(x_min as usize, x_max as usize);
+            let x1 = (x0 + 1).min(x_max as usize);
+            let r00 = (raw_f32[y0 * stride + x0] - black[0]) * sub_inv_spans[0];
+            let r01 = (raw_f32[y0 * stride + x1] - black[1]) * sub_inv_spans[1];
+            let r10 = (raw_f32[y1 * stride + x0] - black[2]) * sub_inv_spans[2];
+            let r11 = (raw_f32[y1 * stride + x1] - black[3]) * sub_inv_spans[3];
+            let max_raw = r00.max(r01).max(r10).max(r11);
+            if max_raw > 0.86 {
+                let u = ((max_raw - 0.86) / 0.08).clamp(0.0, 1.0);
+                let t = u * u * (3.0 - 2.0 * u);
+                let cell_ceil = wb_ceil * max_raw.min(1.0) * hdr_scale;
+                if v > cell_ceil {
+                    return v + t * (cell_ceil - v);
+                }
+            }
+        }
+        v
     };
 
     let (sigma_read_sq, shot_slope) =
-        estimate_cfa_pg_noise(raw_f32, stride, crop_x, crop_y, crop_w, crop_h, cfa, black, white, wb);
+        estimate_cfa_pg_noise(raw_f32, stride, crop_x, crop_y, crop_w, crop_h, cfa, black, white, wb, hdr_scale);
 
     // Pass 1: Signed convex edge-directed Green reconstruction across crop ROI
     let mut green = vec![0.0_f32; crop_w * crop_h];
@@ -2025,6 +2229,7 @@ pub(crate) fn demosaic_bayer_binned_robust(
                 let gx0 = (xc_i - rad_g).max(0) as usize;
                 let gx1 = (xc_i + rad_g).min(crop_w as isize - 1) as usize;
                 let mut g_sum = 0.0_f32;
+                let mut g_sq_sum = 0.0_f32;
                 let mut g_wsum = 0.0_f32;
                 for sy in gy0..=gy1 {
                     let dy = sy as f32 - yc;
@@ -2032,15 +2237,22 @@ pub(crate) fn demosaic_bayer_binned_robust(
                     let dy2 = dy * dy;
                     for sx in gx0..=gx1 {
                         let dx = sx as f32 - xc;
+                        let gv = g_ref[row_off + sx];
                         let wt = fast_exp_neg((dy2 + dx * dx) * inv_2sig_g);
-                        g_sum += g_ref[row_off + sx] * wt;
+                        g_sum += gv * wt;
+                        g_sq_sum += gv * gv * wt;
                         g_wsum += wt;
                     }
                 }
-                let g_bar0 = g_sum / g_wsum.max(1e-8);
+                let inv_gw = 1.0 / g_wsum.max(1e-8);
+                let g_bar0 = g_sum * inv_gw;
+                let local_g_var = (g_sq_sum * inv_gw - g_bar0 * g_bar0).max(0.0);
                 let var_g_loc = (sigma_read_sq + shot_slope * g_bar0.max(0.0)).max(1e-8);
                 let sigma_g_loc = var_g_loc.sqrt();
 
+                // Include local signal variance in outlier threshold so periodic screen/moire
+                // subpixel grids are integrated energy-conservingly instead of rejecting half
+                // the stripe pattern into black holes.
                 let g_bar = if sigma_g_loc > 1e-6 {
                     let out_thresh2 = (4.5 * sigma_g_loc) * (4.5 * sigma_g_loc);
                     let mut rg_sum = 0.0_f32;
@@ -2121,6 +2333,25 @@ pub(crate) fn demosaic_bayer_binned_robust(
                 let mut sum_db = 0.0_f32;
                 let mut sum_wb = 0.0_f32;
                 let mut sum_wb2 = 0.0_f32;
+                // Phase-centered pure spatial anti-aliasing direct channel pools & bounds
+                // prevent phase-aliased negative chroma-differences (black holes & color blotches)
+                // on high-frequency moire / screen RGB subpixel patterns.
+                let mut sum_r_dir = 0.0_f32;
+                let mut sum_wr_sp = 0.0_f32;
+                let mut sum_dr_sp = 0.0_f32;
+                let mut sum_dr2_sp = 0.0_f32;
+                let mut r_min_win = f32::INFINITY;
+                let mut r_max_win = f32::NEG_INFINITY;
+                let mut dr_min_win = f32::INFINITY;
+                let mut dr_max_win = f32::NEG_INFINITY;
+                let mut sum_b_dir = 0.0_f32;
+                let mut sum_wb_sp = 0.0_f32;
+                let mut sum_db_sp = 0.0_f32;
+                let mut sum_db2_sp = 0.0_f32;
+                let mut b_min_win = f32::INFINITY;
+                let mut b_max_win = f32::NEG_INFINITY;
+                let mut db_min_win = f32::INFINITY;
+                let mut db_max_win = f32::NEG_INFINITY;
 
                 for sy in cy0..=cy1 {
                     let gy = crop_y + sy;
@@ -2134,33 +2365,115 @@ pub(crate) fn demosaic_bayer_binned_robust(
                             continue;
                         }
                         let dx = sx as f32 - xc;
+                        let sp_dist = (dy2 + dx * dx) * inv_2sig_c;
+                        let wt_sp = fast_exp_neg(sp_dist);
                         let dg = g_ref[row_off + sx] - g_bar;
-                        let sp_lu = (dy2 + dx * dx) * inv_2sig_c + dg * dg * inv_2var_g;
-                        let dk = sample_signed(gy, gx) - g_ref[row_off + sx];
+                        let sp_lu = sp_dist + dg * dg * inv_2var_g;
+                        let sv = sample_signed(gy, gx);
+                        let dk = sv - g_ref[row_off + sx];
                         if c == 0 {
                             let dd = dk - dr0;
                             let wt = fast_exp_neg(sp_lu + dd * dd * inv_var_dr_gate);
                             sum_dr += dk * wt;
                             sum_wr += wt;
                             sum_wr2 += wt * wt;
+                            sum_r_dir += sv * wt_sp;
+                            sum_wr_sp += wt_sp;
+                            sum_dr_sp += dk * wt_sp;
+                            sum_dr2_sp += dk * dk * wt_sp;
+                            r_min_win = r_min_win.min(sv);
+                            r_max_win = r_max_win.max(sv);
+                            dr_min_win = dr_min_win.min(dk);
+                            dr_max_win = dr_max_win.max(dk);
                         } else {
                             let dd = dk - db0;
                             let wt = fast_exp_neg(sp_lu + dd * dd * inv_var_db_gate);
                             sum_db += dk * wt;
                             sum_wb += wt;
                             sum_wb2 += wt * wt;
+                            sum_b_dir += sv * wt_sp;
+                            sum_wb_sp += wt_sp;
+                            sum_db_sp += dk * wt_sp;
+                            sum_db2_sp += dk * dk * wt_sp;
+                            b_min_win = b_min_win.min(sv);
+                            b_max_win = b_max_win.max(sv);
+                            db_min_win = db_min_win.min(dk);
+                            db_max_win = db_max_win.max(dk);
                         }
                     }
                 }
 
+                let dr_guided = if sum_wr > 1e-8 { sum_dr / sum_wr } else { dr0 };
+                let db_guided = if sum_wb > 1e-8 { sum_db / sum_wb } else { db0 };
+                let r_dir = if sum_wr_sp > 1e-8 { sum_r_dir / sum_wr_sp } else { g_bar + dr_guided };
+                let b_dir = if sum_wb_sp > 1e-8 { sum_b_dir / sum_wb_sp } else { g_bar + db_guided };
+                let dr_dir = r_dir - g_bar;
+                let db_dir = b_dir - g_bar;
+
+                // Bipolar chroma-difference oscillation (R-G / B-G swinging strongly both positive
+                // and negative inside the same superpixel) uniquely identifies CFA aliasing / screen
+                // moire while staying strictly 0 on clean highlight rims and solid color edges.
+                let mean_dr_sp = if sum_wr_sp > 1e-8 { sum_dr_sp / sum_wr_sp } else { dr_guided };
+                let emp_var_dr = if sum_wr_sp > 1e-8 {
+                    (sum_dr2_sp / sum_wr_sp - mean_dr_sp * mean_dr_sp).max(0.0)
+                } else {
+                    0.0
+                };
+                let mean_db_sp = if sum_wb_sp > 1e-8 { sum_db_sp / sum_wb_sp } else { db_guided };
+                let emp_var_db = if sum_wb_sp > 1e-8 {
+                    (sum_db2_sp / sum_wb_sp - mean_db_sp * mean_db_sp).max(0.0)
+                } else {
+                    0.0
+                };
+                let hf_luma = ((local_g_var / (var_g_loc * 8.0).max(1e-7)) - 1.0).clamp(0.0, 1.0);
+                let bipolar_dr = (-dr_min_win).max(0.0).min(dr_max_win.max(0.0));
+                let bipolar_db = (-db_min_win).max(0.0).min(db_max_win.max(0.0));
+                let min_bipolar_r = (3.5 * var_dr.sqrt()).max(0.14 * g_bar0.max(0.0)).max(1e-4);
+                let min_bipolar_b = (3.5 * var_db.sqrt()).max(0.14 * g_bar0.max(0.0)).max(1e-4);
+                let alias_r = hf_luma * ((bipolar_dr / min_bipolar_r) - 1.0).clamp(0.0, 1.0);
+                let alias_b = hf_luma * ((bipolar_db / min_bipolar_b) - 1.0).clamp(0.0, 1.0);
+
+                let mut dr_final = dr_guided + alias_r * (dr_dir - dr_guided);
+                let mut db_final = db_guided + alias_b * (db_dir - db_guided);
+                // Physical window-range guard: prevent phase-aliased chroma-difference from
+                // pushing R or B below the observed window minimum (eliminates black holes).
+                if alias_r > 1e-3 && r_min_win.is_finite() && r_max_win.is_finite() && g_bar > 3.0 * sigma_g_loc {
+                    let r_rec = (g_bar + dr_final).clamp(r_min_win.min(r_dir), r_max_win.max(r_dir));
+                    dr_final = r_rec - g_bar;
+                } else if g_bar > 3.0 * sigma_g_loc && (g_bar + dr_final) < 0.0 && r_min_win > 0.0 {
+                    dr_final = r_min_win.min(r_dir).max(0.0) - g_bar;
+                }
+                if alias_b > 1e-3 && b_min_win.is_finite() && b_max_win.is_finite() && g_bar > 3.0 * sigma_g_loc {
+                    let b_rec = (g_bar + db_final).clamp(b_min_win.min(b_dir), b_max_win.max(b_dir));
+                    db_final = b_rec - g_bar;
+                } else if g_bar > 3.0 * sigma_g_loc && (g_bar + db_final) < 0.0 && b_min_win > 0.0 {
+                    db_final = b_min_win.min(b_dir).max(0.0) - g_bar;
+                }
+
+                let alias_max = alias_r.max(alias_b);
+                let g_out = g_bar + alias_max * (g_bar0 - g_bar);
+                let dr_out = if alias_max > 1e-3 {
+                    let r_out = (g_bar + dr_final) + alias_max * (r_dir - (g_bar + dr_final));
+                    r_out - g_out
+                } else {
+                    dr_final
+                };
+                let db_out = if alias_max > 1e-3 {
+                    let b_out = (g_bar + db_final) + alias_max * (b_dir - (g_bar + db_final));
+                    b_out - g_out
+                } else {
+                    db_final
+                };
                 let neff_r = ((sum_wr * sum_wr) / sum_wr2.max(1e-12)).max(1.0);
                 let neff_b = ((sum_wb * sum_wb) / sum_wb2.max(1e-12)).max(1.0);
-                g_row[ox] = g_bar;
-                dr_row[ox] = if sum_wr > 1e-8 { sum_dr / sum_wr } else { dr0 };
-                db_row[ox] = if sum_wb > 1e-8 { sum_db / sum_wb } else { db0 };
+                g_row[ox] = g_out;
+                dr_row[ox] = dr_out;
+                db_row[ox] = db_out;
                 vg_row[ox] = (var_g_loc / sp_area_factor).max(1e-8);
-                vdr_row[ox] = (var_dr / neff_r).max(1e-8);
-                vdb_row[ox] = (var_db / neff_b).max(1e-8);
+                // Slightly raise chroma uncertainty in high-aliasing zones so Pass 3 EB damps
+                // residual moire color blotches across the 5x5 superpixel neighborhood.
+                vdr_row[ox] = (var_dr / neff_r + 0.35 * alias_r * emp_var_dr).max(1e-8);
+                vdb_row[ox] = (var_db / neff_b + 0.35 * alias_b * emp_var_db).max(1e-8);
             }
         });
 
@@ -2183,7 +2496,7 @@ pub(crate) fn demosaic_bayer_binned_robust(
         .map(|i| {
             let g = g_sp[i];
             let rgb = [g + dr_clean[i], g, g + db_clean[i]];
-            let rec = mul_mat3(cam_to_rec2020, clip_wb_highlights_cam_rgb(rgb, wb));
+            let rec = mul_mat3(cam_to_rec2020, clip_wb_highlights_cam_rgb_hdr(rgb, wb, hdr_scale));
             clamp_rec2020_preserve_neutral(rec)
         })
         .collect();
@@ -2336,19 +2649,25 @@ fn demosaic_generic_cfa_binned_robust(
                 let gx0 = (xc_i - rad_g).max(0) as usize;
                 let gx1 = (xc_i + rad_g).min(crop_w as isize - 1) as usize;
                 let mut g_sum = 0.0_f32;
+                let mut g_sq_sum = 0.0_f32;
                 let mut g_wsum = 0.0_f32;
                 for sy in gy0..=gy1 {
                     let dy = sy as f32 - yc;
                     let dy2 = dy * dy;
                     for sx in gx0..=gx1 {
                         let dx = sx as f32 - xc;
+                        let gv = g_ref[sy * crop_w + sx];
                         let wt = fast_exp_neg((dy2 + dx * dx) * inv_2sig_g);
-                        g_sum += g_ref[sy * crop_w + sx] * wt;
+                        g_sum += gv * wt;
+                        g_sq_sum += gv * gv * wt;
                         g_wsum += wt;
                     }
                 }
-                let g_bar = g_sum / g_wsum.max(1e-8);
+                let inv_gw = 1.0 / g_wsum.max(1e-8);
+                let g_bar = g_sum * inv_gw;
+                let local_g_var = (g_sq_sum * inv_gw - g_bar * g_bar).max(0.0);
                 let var_g = (sigma_read_sq + 0.002 * g_bar.max(0.0)).max(1e-8);
+                let sigma_g = var_g.sqrt();
                 let inv_2var_g = 0.5 / (2.5 * var_g);
 
                 let cx0 = (xc_i - rad_c).max(0) as usize;
@@ -2359,6 +2678,14 @@ fn demosaic_generic_cfa_binned_robust(
                 let mut sum_db = 0.0_f32;
                 let mut sum_wb = 0.0_f32;
                 let mut sum_wb2 = 0.0_f32;
+                let mut sum_r_dir = 0.0_f32;
+                let mut sum_wr_sp = 0.0_f32;
+                let mut r_min_win = f32::INFINITY;
+                let mut r_max_win = f32::NEG_INFINITY;
+                let mut sum_b_dir = 0.0_f32;
+                let mut sum_wb_sp = 0.0_f32;
+                let mut b_min_win = f32::INFINITY;
+                let mut b_max_win = f32::NEG_INFINITY;
                 for sy in cy0..=cy1 {
                     let dy = sy as f32 - yc;
                     let dy2 = dy * dy;
@@ -2368,30 +2695,55 @@ fn demosaic_generic_cfa_binned_robust(
                             continue;
                         }
                         let dx = sx as f32 - xc;
+                        let sp_dist = (dy2 + dx * dx) * inv_2sig_c;
+                        let wt_sp = fast_exp_neg(sp_dist);
                         let dg = g_ref[sy * crop_w + sx] - g_bar;
-                        let wt = fast_exp_neg((dy2 + dx * dx) * inv_2sig_c + dg * dg * inv_2var_g);
+                        let wt = fast_exp_neg(sp_dist + dg * dg * inv_2var_g);
                         let dk = v - g_ref[sy * crop_w + sx];
                         if c == 0 {
                             sum_dr += dk * wt;
                             sum_wr += wt;
                             sum_wr2 += wt * wt;
+                            sum_r_dir += v * wt_sp;
+                            sum_wr_sp += wt_sp;
+                            r_min_win = r_min_win.min(v);
+                            r_max_win = r_max_win.max(v);
                         } else {
                             sum_db += dk * wt;
                             sum_wb += wt;
                             sum_wb2 += wt * wt;
+                            sum_b_dir += v * wt_sp;
+                            sum_wb_sp += wt_sp;
+                            b_min_win = b_min_win.min(v);
+                            b_max_win = b_max_win.max(v);
                         }
                     }
                 }
                 let var_dr = (var_g * (wb_r_ratio * wb_r_ratio + 1.0)).max(1e-8);
                 let var_db = (var_g * (wb_b_ratio * wb_b_ratio + 1.0)).max(1e-8);
+                let dr_guided = if sum_wr > 1e-8 { sum_dr / sum_wr } else { 0.0 };
+                let db_guided = if sum_wb > 1e-8 { sum_db / sum_wb } else { 0.0 };
+                let r_dir = if sum_wr_sp > 1e-8 { sum_r_dir / sum_wr_sp } else { g_bar + dr_guided };
+                let b_dir = if sum_wb_sp > 1e-8 { sum_b_dir / sum_wb_sp } else { g_bar + db_guided };
+                let hf_luma = ((local_g_var / (var_g * 8.0).max(1e-7)) - 1.0).clamp(0.0, 1.0);
+                let alias_r = hf_luma * (1.0 - ((sum_wr / sum_wr_sp.max(1e-8)) / 0.45).clamp(0.0, 1.0));
+                let alias_b = hf_luma * (1.0 - ((sum_wb / sum_wb_sp.max(1e-8)) / 0.45).clamp(0.0, 1.0));
+                let mut dr_final = dr_guided + alias_r * ((r_dir - g_bar) - dr_guided);
+                let mut db_final = db_guided + alias_b * ((b_dir - g_bar) - db_guided);
+                if r_min_win.is_finite() && r_max_win.is_finite() && g_bar > 3.0 * sigma_g {
+                    dr_final = (g_bar + dr_final).clamp(r_min_win.min(r_dir), r_max_win.max(r_dir)) - g_bar;
+                }
+                if b_min_win.is_finite() && b_max_win.is_finite() && g_bar > 3.0 * sigma_g {
+                    db_final = (g_bar + db_final).clamp(b_min_win.min(b_dir), b_max_win.max(b_dir)) - g_bar;
+                }
                 let neff_r = ((sum_wr * sum_wr) / sum_wr2.max(1e-12)).max(1.0);
                 let neff_b = ((sum_wb * sum_wb) / sum_wb2.max(1e-12)).max(1.0);
                 g_row[ox] = g_bar;
-                dr_row[ox] = if sum_wr > 1e-8 { sum_dr / sum_wr } else { 0.0 };
-                db_row[ox] = if sum_wb > 1e-8 { sum_db / sum_wb } else { 0.0 };
+                dr_row[ox] = dr_final;
+                db_row[ox] = db_final;
                 vg_row[ox] = (var_g / sp_area_factor).max(1e-8);
-                vdr_row[ox] = (var_dr / neff_r).max(1e-8);
-                vdb_row[ox] = (var_db / neff_b).max(1e-8);
+                vdr_row[ox] = (var_dr / neff_r + 0.35 * alias_r * local_g_var).max(1e-8);
+                vdb_row[ox] = (var_db / neff_b + 0.35 * alias_b * local_g_var).max(1e-8);
             }
         });
 
@@ -2510,19 +2862,25 @@ pub fn bin_linear_rec2020_robust(
                 let xx0 = (xc_i - rad_y).max(0) as usize;
                 let xx1 = (xc_i + rad_y).min(wu as isize - 1) as usize;
                 let mut y_sum = 0.0_f32;
+                let mut y_sq_sum = 0.0_f32;
                 let mut y_wsum = 0.0_f32;
                 for sy in yy0..=yy1 {
                     let dy = sy as f32 - yc;
                     let dy2 = dy * dy;
                     for sx in xx0..=xx1 {
                         let dx = sx as f32 - xc;
+                        let yv = y_ref[sy * wu + sx];
                         let wt = fast_exp_neg((dy2 + dx * dx) * inv_2sig_y);
-                        y_sum += y_ref[sy * wu + sx] * wt;
+                        y_sum += yv * wt;
+                        y_sq_sum += yv * yv * wt;
                         y_wsum += wt;
                     }
                 }
-                let y_bar = y_sum / y_wsum.max(1e-8);
+                let inv_yw = 1.0 / y_wsum.max(1e-8);
+                let y_bar = y_sum * inv_yw;
+                let local_y_var = (y_sq_sum * inv_yw - y_bar * y_bar).max(0.0);
                 let var_loc = (var_base + 0.0015 * y_bar.max(0.0)).max(1e-8);
+                let sigma_y_loc = var_loc.sqrt();
                 let inv_2var_y = 0.5 / (2.5 * var_loc);
 
                 let cx0 = (xc_i - rad_c).max(0) as usize;
@@ -2531,6 +2889,13 @@ pub fn bin_linear_rec2020_robust(
                 let mut sum_cb = 0.0_f32;
                 let mut sum_wc = 0.0_f32;
                 let mut sum_wc2 = 0.0_f32;
+                let mut sum_r_dir = 0.0_f32;
+                let mut sum_b_dir = 0.0_f32;
+                let mut sum_wc_sp = 0.0_f32;
+                let mut r_min_win = f32::INFINITY;
+                let mut r_max_win = f32::NEG_INFINITY;
+                let mut b_min_win = f32::INFINITY;
+                let mut b_max_win = f32::NEG_INFINITY;
                 for sy in cy0..=cy1 {
                     let dy = sy as f32 - yc;
                     let dy2 = dy * dy;
@@ -2539,21 +2904,44 @@ pub fn bin_linear_rec2020_robust(
                         let idx = sy * wu + sx;
                         let yk = y_ref[idx];
                         let dy_diff = yk - y_bar;
-                        let wt = fast_exp_neg((dy2 + dx * dx) * inv_2sig_c + dy_diff * dy_diff * inv_2var_y);
+                        let sp_dist = (dy2 + dx * dx) * inv_2sig_c;
+                        let wt_sp = fast_exp_neg(sp_dist);
+                        let wt = fast_exp_neg(sp_dist + dy_diff * dy_diff * inv_2var_y);
                         let p = src[idx];
                         sum_cr += (p[0] - yk) * wt;
                         sum_cb += (p[2] - yk) * wt;
                         sum_wc += wt;
                         sum_wc2 += wt * wt;
+                        sum_r_dir += p[0] * wt_sp;
+                        sum_b_dir += p[2] * wt_sp;
+                        sum_wc_sp += wt_sp;
+                        r_min_win = r_min_win.min(p[0]);
+                        r_max_win = r_max_win.max(p[0]);
+                        b_min_win = b_min_win.min(p[2]);
+                        b_max_win = b_max_win.max(p[2]);
                     }
                 }
                 let inv_wc = 1.0 / sum_wc.max(1e-8);
+                let cr_guided = sum_cr * inv_wc;
+                let cb_guided = sum_cb * inv_wc;
+                let r_dir = if sum_wc_sp > 1e-8 { sum_r_dir / sum_wc_sp } else { y_bar + cr_guided };
+                let b_dir = if sum_wc_sp > 1e-8 { sum_b_dir / sum_wc_sp } else { y_bar + cb_guided };
+                let hf_luma = ((local_y_var / (var_loc * 8.0).max(1e-7)) - 1.0).clamp(0.0, 1.0);
+                let alias_c = hf_luma * (1.0 - ((sum_wc / sum_wc_sp.max(1e-8)) / 0.45).clamp(0.0, 1.0));
+                let mut cr_final = cr_guided + alias_c * ((r_dir - y_bar) - cr_guided);
+                let mut cb_final = cb_guided + alias_c * ((b_dir - y_bar) - cb_guided);
+                if r_min_win.is_finite() && r_max_win.is_finite() && y_bar > 3.0 * sigma_y_loc {
+                    cr_final = (y_bar + cr_final).clamp(r_min_win.min(r_dir), r_max_win.max(r_dir)) - y_bar;
+                }
+                if b_min_win.is_finite() && b_max_win.is_finite() && y_bar > 3.0 * sigma_y_loc {
+                    cb_final = (y_bar + cb_final).clamp(b_min_win.min(b_dir), b_max_win.max(b_dir)) - y_bar;
+                }
                 let neff = ((sum_wc * sum_wc) / sum_wc2.max(1e-12)).max(1.0);
                 y_row[ox] = y_bar;
-                cr_row[ox] = sum_cr * inv_wc;
-                cb_row[ox] = sum_cb * inv_wc;
+                cr_row[ox] = cr_final;
+                cb_row[ox] = cb_final;
                 vy_row[ox] = (var_loc / sp_area_factor).max(1e-8);
-                vc_row[ox] = (var_loc * 2.2 / neff).max(1e-8);
+                vc_row[ox] = (var_loc * 2.2 / neff + 0.35 * alias_c * local_y_var).max(1e-8);
             }
         });
 
@@ -2616,7 +3004,7 @@ fn demosaic_bayer_half(
                         let x = x0 + dx;
                         let c = cfa.color_at(y, x).min(2);
                         let sub_idx = (y % 2) * 2 + (x % 2);
-                        let denom = (white[sub_idx] - black[sub_idx]).max(1.0);
+                        let denom = (white[sub_idx] - black[sub_idx]).max(1e-6);
                         // Preserve signed black-subtracted value across 2x2 cell averaging
                         let v = (raw_f32[y * stride + x] - black[sub_idx]) / denom;
                         sum[c] += v * wb[c];
@@ -2641,6 +3029,7 @@ fn demosaic_bayer_half(
 /// low-pass softening of 3x3 isotropic bilinear averaging, while keeping signed
 /// black-subtracted signal before highlight WB clipping to avoid shadow purple bias.
 #[allow(clippy::too_many_arguments)]
+#[cfg(test)]
 pub(crate) fn demosaic_bayer_malvar_he_cutler(
     raw_f32: &[f32],
     stride: usize,
@@ -2656,24 +3045,35 @@ pub(crate) fn demosaic_bayer_malvar_he_cutler(
     cam_to_rec2020: &[[f32; 3]; 3],
 ) -> (u32, u32, Vec<[f32; 3]>) {
     demosaic_bayer_malvar_he_cutler_generic(
-        raw_f32,
-        |v| v,
-        stride,
-        full_h,
-        crop_x,
-        crop_y,
-        crop_w,
-        crop_h,
-        cfa,
-        black,
-        white,
-        wb,
-        cam_to_rec2020,
+        raw_f32, |v| v, stride, full_h, crop_x, crop_y, crop_w, crop_h,
+        cfa, black, white, wb, cam_to_rec2020, 1.0,
     )
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn demosaic_bayer_malvar_he_cutler_u16(
+pub(crate) fn demosaic_bayer_malvar_he_cutler_hdr(
+    raw_f32: &[f32],
+    stride: usize,
+    full_h: usize,
+    crop_x: usize,
+    crop_y: usize,
+    crop_w: usize,
+    crop_h: usize,
+    cfa: &rawler::CFA,
+    black: [f32; 4],
+    white: [f32; 4],
+    wb: [f32; 4],
+    cam_to_rec2020: &[[f32; 3]; 3],
+    hdr_ceiling: f32,
+) -> (u32, u32, Vec<[f32; 3]>) {
+    demosaic_bayer_malvar_he_cutler_generic(
+        raw_f32, |v| v, stride, full_h, crop_x, crop_y, crop_w, crop_h,
+        cfa, black, white, wb, cam_to_rec2020, hdr_ceiling,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn demosaic_bayer_malvar_he_cutler_u16_hdr(
     raw_u16: &[u16],
     stride: usize,
     full_h: usize,
@@ -2686,21 +3086,11 @@ pub(crate) fn demosaic_bayer_malvar_he_cutler_u16(
     white: [f32; 4],
     wb: [f32; 4],
     cam_to_rec2020: &[[f32; 3]; 3],
+    hdr_ceiling: f32,
 ) -> (u32, u32, Vec<[f32; 3]>) {
     demosaic_bayer_malvar_he_cutler_generic(
-        raw_u16,
-        |v| v as f32,
-        stride,
-        full_h,
-        crop_x,
-        crop_y,
-        crop_w,
-        crop_h,
-        cfa,
-        black,
-        white,
-        wb,
-        cam_to_rec2020,
+        raw_u16, |v| v as f32, stride, full_h, crop_x, crop_y, crop_w, crop_h,
+        cfa, black, white, wb, cam_to_rec2020, hdr_ceiling,
     )
 }
 
@@ -2719,7 +3109,12 @@ fn demosaic_bayer_malvar_he_cutler_generic<T: Copy + Sync>(
     white: [f32; 4],
     wb: [f32; 4],
     cam_to_rec2020: &[[f32; 3]; 3],
+    hdr_ceiling: f32,
 ) -> (u32, u32, Vec<[f32; 3]>) {
+    // Round 119: Scale normalized HDR Bayer pixels into 0-EV physical exposure units BEFORE
+    // demosaic (zero extra pass) so directional weights & false-color suppression behave
+    // identically across 0 EV, 6 EV, 10 EV, and 20 EV headroom without 1/1024 epsilon collapse.
+    let hdr_scale = hdr_ceiling.max(1.0);
     let min_x = crop_x as isize;
     let max_x = (crop_x + crop_w).saturating_sub(1).min(stride.saturating_sub(1)) as isize;
     let min_y = crop_y as isize;
@@ -2744,7 +3139,7 @@ fn demosaic_bayer_malvar_he_cutler_generic<T: Copy + Sync>(
         let c = cfa.color_at(cy, cx).min(2);
         let sub_idx = (cy % 2) * 2 + (cx % 2);
         let denom = (white[sub_idx] - black[sub_idx]).max(1.0);
-        ((to_f32(raw[cy * stride + cx]) - black[sub_idx]) / denom) * wb[c]
+        ((to_f32(raw[cy * stride + cx]) - black[sub_idx]) / denom) * (wb[c] * hdr_scale)
     };
 
     // Pass 1: Precompute normalized Bayer plane and Edge-Directed Hamilton-Adams Green plane.
@@ -2761,6 +3156,64 @@ fn demosaic_bayer_malvar_he_cutler_generic<T: Copy + Sync>(
                 dst[col] = sample_norm(y, x, y, x);
             }
         });
+
+    // Round 109: Pre-demosaic 2x2 Bayer highlight saturation guard.
+    // When a 2x2 Bayer cell enters sensor saturation (e.g. G clips at 1.0 while WB-multiplied
+    // R/B reach 1.8-2.5), smoothly cap excess WB overshoot toward wb_ceil BEFORE R-G / B-G
+    // color-difference interpolation so fake magenta never bleeds 1-3px outward around highlights.
+    let wb_ceil = wb[0].min(wb[1]).min(wb[2]).max(1e-4);
+    if wb[0] > wb_ceil + 1e-4 || wb[1] > wb_ceil + 1e-4 || wb[2] > wb_ceil + 1e-4 {
+        let inv_wb = [
+            1.0 / (wb[0].max(1e-4) * hdr_scale),
+            1.0 / (wb[1].max(1e-4) * hdr_scale),
+            1.0 / (wb[2].max(1e-4) * hdr_scale),
+        ];
+        bayer_norm
+            .par_chunks_mut(crop_w * 2)
+            .enumerate()
+            .for_each(|(pair_idx, rows)| {
+                let r0 = pair_idx * 2;
+                let has_r1 = rows.len() >= crop_w * 2;
+                let y0 = crop_y + r0;
+                let y1 = y0 + 1;
+                let mut c0 = 0_usize;
+                while c0 < crop_w {
+                    let c1 = (c0 + 1).min(crop_w - 1);
+                    let x0 = crop_x + c0;
+                    let x1 = crop_x + c1;
+                    let ch00 = cfa.color_at(y0, x0).min(2);
+                    let ch01 = cfa.color_at(y0, x1).min(2);
+                    let mut max_raw = (rows[c0] * inv_wb[ch00]).max(rows[c1] * inv_wb[ch01]);
+                    if has_r1 {
+                        let ch10 = cfa.color_at(y1, x0).min(2);
+                        let ch11 = cfa.color_at(y1, x1).min(2);
+                        max_raw = max_raw
+                            .max(rows[crop_w + c0] * inv_wb[ch10])
+                            .max(rows[crop_w + c1] * inv_wb[ch11]);
+                    }
+                    if max_raw > 0.86 {
+                        let u = ((max_raw - 0.86) / 0.08).clamp(0.0, 1.0);
+                        let t = u * u * (3.0 - 2.0 * u);
+                        let cell_ceil = wb_ceil * max_raw.min(1.0) * hdr_scale;
+                        if rows[c0] > cell_ceil {
+                            rows[c0] += t * (cell_ceil - rows[c0]);
+                        }
+                        if c1 != c0 && rows[c1] > cell_ceil {
+                            rows[c1] += t * (cell_ceil - rows[c1]);
+                        }
+                        if has_r1 {
+                            if rows[crop_w + c0] > cell_ceil {
+                                rows[crop_w + c0] += t * (cell_ceil - rows[crop_w + c0]);
+                            }
+                            if c1 != c0 && rows[crop_w + c1] > cell_ceil {
+                                rows[crop_w + c1] += t * (cell_ceil - rows[crop_w + c1]);
+                            }
+                        }
+                    }
+                    c0 += 2;
+                }
+            });
+    }
 
     let b_at = |r: isize, c: isize| -> f32 {
         let rr = if r < 0 {
@@ -2811,7 +3264,7 @@ fn demosaic_bayer_malvar_he_cutler_generic<T: Copy + Sync>(
                     let dv = (n_u - n_d).abs() + (2.0 * v0 - c_u - c_d).abs();
                     let gh = 0.5 * (n_l + n_r) + 0.25 * (2.0 * v0 - c_l - c_r);
                     let gv = 0.5 * (n_u + n_d) + 0.25 * (2.0 * v0 - c_u - c_d);
-                    let eps = 1e-4_f32 + 0.01 * g_max;
+                    let eps = 1e-6_f32 + 0.01 * g_max;
                     let wh = 1.0 / (dh * dh + eps * eps);
                     let wv = 1.0 / (dv * dv + eps * eps);
                     let g_est = (wh * gh + wv * gv) / (wh + wv);
@@ -2826,7 +3279,10 @@ fn demosaic_bayer_malvar_he_cutler_generic<T: Copy + Sync>(
         g_plane[rr * crop_w + cc]
     };
 
-    // Pass 2: Reconstruct R & B using smooth color-difference (C - G) interpolation.
+    // Pass 2 (Round 118 + Round 120): Single-pass edge-adaptive directional color-difference
+    // (R - G, B - G) reconstruction streaming directly to Rec.2020 output (Pass 3 cross-median
+    // removed in Round 120 after Round 119 fixed the 10-EV demosaic scale imbalance, saving ~400 MB
+    // on 50MP frames and preserving crisp 1-2px colored micro-detail).
     let out: Vec<[f32; 3]> = (0..crop_h)
         .into_par_iter()
         .flat_map_iter(|row| {
@@ -2844,11 +3300,29 @@ fn demosaic_bayer_malvar_he_cutler_generic<T: Copy + Sync>(
                 let v0 = bayer_ref[idx].max(0.0);
                 let g = g_ref[idx];
                 let rgb = if ch == 0 || ch == 2 {
-                    let d_ul = b_at_ref(ri - 1, ci - 1) - g_at_ref(ri - 1, ci - 1);
-                    let d_ur = b_at_ref(ri - 1, ci + 1) - g_at_ref(ri - 1, ci + 1);
-                    let d_dl = b_at_ref(ri + 1, ci - 1) - g_at_ref(ri + 1, ci - 1);
-                    let d_dr = b_at_ref(ri + 1, ci + 1) - g_at_ref(ri + 1, ci + 1);
-                    let opp = (g + 0.25 * (d_ul + d_ur + d_dl + d_dr)).max(0.0);
+                    let g_ul = g_at_ref(ri - 1, ci - 1);
+                    let g_ur = g_at_ref(ri - 1, ci + 1);
+                    let g_dl = g_at_ref(ri + 1, ci - 1);
+                    let g_dr = g_at_ref(ri + 1, ci + 1);
+                    let d_ul = b_at_ref(ri - 1, ci - 1) - g_ul;
+                    let d_ur = b_at_ref(ri - 1, ci + 1) - g_ur;
+                    let d_dl = b_at_ref(ri + 1, ci - 1) - g_dl;
+                    let d_dr = b_at_ref(ri + 1, ci + 1) - g_dr;
+                    let grad_nw_se = (g_ul - g_dr).abs() + (d_ul - d_dr).abs();
+                    let grad_ne_sw = (g_ur - g_dl).abs() + (d_ur - d_dl).abs();
+                    let g_scale = g.max(g_ul).max(g_ur).max(g_dl).max(g_dr);
+                    let eps_c = 1e-6_f32 + 0.02 * g_scale;
+                    let e_ul = (g_ul - g).abs() + 0.5 * grad_nw_se + eps_c;
+                    let e_dr = (g_dr - g).abs() + 0.5 * grad_nw_se + eps_c;
+                    let e_ur = (g_ur - g).abs() + 0.5 * grad_ne_sw + eps_c;
+                    let e_dl = (g_dl - g).abs() + 0.5 * grad_ne_sw + eps_c;
+                    let w_ul = 1.0 / (e_ul * e_ul);
+                    let w_dr = 1.0 / (e_dr * e_dr);
+                    let w_ur = 1.0 / (e_ur * e_ur);
+                    let w_dl = 1.0 / (e_dl * e_dl);
+                    let d_opp = (w_ul * d_ul + w_ur * d_ur + w_dl * d_dl + w_dr * d_dr)
+                        / (w_ul + w_ur + w_dl + w_dr);
+                    let opp = (g + d_opp).max(0.0);
                     if ch == 0 {
                         [v0, g, opp]
                     } else {
@@ -2856,21 +3330,29 @@ fn demosaic_bayer_malvar_he_cutler_generic<T: Copy + Sync>(
                     }
                 } else {
                     let h_color = cfa.color_at(y, x + 1).min(2);
-                    let dh_diff = 0.5
-                        * ((b_at_ref(ri, ci - 1) - g_at_ref(ri, ci - 1))
-                            + (b_at_ref(ri, ci + 1) - g_at_ref(ri, ci + 1)));
-                    let dv_diff = 0.5
-                        * ((b_at_ref(ri - 1, ci) - g_at_ref(ri - 1, ci))
-                            + (b_at_ref(ri + 1, ci) - g_at_ref(ri + 1, ci)));
-                    let ch_val = (g + dh_diff).max(0.0);
-                    let cv_val = (g + dv_diff).max(0.0);
+                    let g_l = g_at_ref(ri, ci - 1);
+                    let g_r = g_at_ref(ri, ci + 1);
+                    let g_u = g_at_ref(ri - 1, ci);
+                    let g_d = g_at_ref(ri + 1, ci);
+                    let d_l = b_at_ref(ri, ci - 1) - g_l;
+                    let d_r = b_at_ref(ri, ci + 1) - g_r;
+                    let d_u = b_at_ref(ri - 1, ci) - g_u;
+                    let d_d = b_at_ref(ri + 1, ci) - g_d;
+                    let eps_h = 1e-6_f32 + 0.02 * g.max(g_l).max(g_r);
+                    let eps_v = 1e-6_f32 + 0.02 * g.max(g_u).max(g_d);
+                    let wl = 1.0 / ((g_l - g) * (g_l - g) + eps_h * eps_h);
+                    let wr = 1.0 / ((g_r - g) * (g_r - g) + eps_h * eps_h);
+                    let wu = 1.0 / ((g_u - g) * (g_u - g) + eps_v * eps_v);
+                    let wd = 1.0 / ((g_d - g) * (g_d - g) + eps_v * eps_v);
+                    let ch_val = (g + (wl * d_l + wr * d_r) / (wl + wr)).max(0.0);
+                    let cv_val = (g + (wu * d_u + wd * d_d) / (wu + wd)).max(0.0);
                     if h_color == 0 {
                         [ch_val, g, cv_val]
                     } else {
                         [cv_val, g, ch_val]
                     }
                 };
-                let rec = mul_mat3(cam_to_rec2020, clip_wb_highlights_cam_rgb(rgb, wb));
+                let rec = mul_mat3(cam_to_rec2020, clip_wb_highlights_cam_rgb_hdr(rgb, wb, hdr_scale));
                 clamp_rec2020_preserve_neutral(rec)
             })
         })
@@ -3169,6 +3651,33 @@ pub(crate) fn suppress_bayer_hot_pixels(
     black_level: f32,
     white_level: f32,
 ) -> usize {
+    suppress_bayer_hot_pixels_capped(
+        raw,
+        width,
+        height,
+        crop_x,
+        crop_y,
+        crop_w,
+        crop_h,
+        black_level,
+        white_level,
+        f32::INFINITY,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn suppress_bayer_hot_pixels_capped(
+    raw: &mut [f32],
+    width: usize,
+    height: usize,
+    crop_x: usize,
+    crop_y: usize,
+    crop_w: usize,
+    crop_h: usize,
+    black_level: f32,
+    white_level: f32,
+    max_v_rel: f32,
+) -> usize {
     if width < 5 || height < 5 || crop_w < 5 || crop_h < 5 {
         return 0;
     }
@@ -3200,6 +3709,18 @@ pub(crate) fn suppress_bayer_hot_pixels(
                 let v_rel = v - black_level;
                 if v_rel <= additive_margin {
                     continue;
+                }
+                if v_rel >= max_v_rel {
+                    // Optical point-light / filament peaks illuminate their immediate 1-px Bayer
+                    // neighbors, whereas isolated 1-photosite hot pixels sit alone in a dark field.
+                    let adj4_max = raw_ref[(y - 1) * width + x]
+                        .max(raw_ref[(y + 1) * width + x])
+                        .max(raw_ref[row + x - 1])
+                        .max(raw_ref[row + x + 1]);
+                    let adj4_rel = (adj4_max - black_level).max(0.0);
+                    if adj4_rel >= dyn_range * 0.35 || adj4_rel >= v_rel * 0.12 {
+                        continue;
+                    }
                 }
                 let n0 = raw_ref[row_u + x - 2];
                 let n1 = raw_ref[row_u + x];
@@ -3239,6 +3760,26 @@ pub(crate) fn suppress_bayer_hot_pixels(
                 // real sensor hot pixels are dark-current leakage spikes in shadows/midtones, not
                 // >=0.85 white-level highlight edges connected to a bright same-color neighbor.
                 if v_rel >= dyn_range * 0.85 && max_rel >= v_rel * 0.55 {
+                    continue;
+                }
+                if v_rel >= max_v_rel && max_rel >= dyn_range * 0.45 {
+                    continue;
+                }
+                // Round 118: Optical-PSF continuity guard at ALL brightness levels (not just >= 0.85).
+                // Real optical thin text strokes & diagonal edges illuminate >= 2 immediate 1-px
+                // Bayer neighbors above the local background, whereas isolated 1-px or paired 2-px
+                // sensor hot-pixel defects have <= 1 elevated immediate 1-px neighbor.
+                let mut adj4 = [
+                    raw_ref[(y - 1) * width + x],
+                    raw_ref[(y + 1) * width + x],
+                    raw_ref[row + x - 1],
+                    raw_ref[row + x + 1],
+                ];
+                adj4.sort_by(|a, b| a.total_cmp(b));
+                let adj4_second_rel = (adj4[2] - black_level).max(0.0);
+                if adj4_second_rel >= v_rel * 0.22
+                    && adj4_second_rel > med_rel * 1.55 + additive_margin
+                {
                     continue;
                 }
                 if v_rel > second_rel * ratio_thresh + additive_margin
@@ -3538,6 +4079,94 @@ mod hot_pixel_tests {
         let vivid = [0.70 * 1.75, 0.50, 0.40 * 1.88];
         let out = clip_wb_highlights_cam_rgb(vivid, wb);
         assert_eq!(out, vivid);
+    }
+
+    #[test]
+    fn round109_single_frame_demosaic_has_no_pink_highlight_rim_and_preserves_vivid_red() {
+        let w = 48usize;
+        let h = 48usize;
+        let cfa = rawler::CFA::new("RGGB");
+        let wb = [2.20_f32, 1.0, 1.85, 1.0];
+        let identity = [[1.0_f32, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+
+        // Test both exact 1.0 saturation and early 0.94 physical sensor saturation
+        for &sensor_clip in &[1.0_f32, 0.94_f32] {
+            let mut raw = vec![0.0_f32; w * h];
+            for y in 0..h {
+                for x in 0..w {
+                    let dx = x as f32 - 24.0;
+                    let dy = y as f32 - 24.0;
+                    let dist = (dx * dx + dy * dy).sqrt();
+                    let ch = cfa.color_at(y, x).min(2);
+                    // Neutral white specular spot (true brightness 2.2) over neutral 0.25 background
+                    let luma = if dist < 8.0 {
+                        2.2
+                    } else if dist < 11.0 {
+                        let t = (11.0 - dist) / 3.0;
+                        0.25 + (2.2 - 0.25) * t
+                    } else {
+                        0.25
+                    };
+                    raw[y * w + x] = (luma / wb[ch]).min(sensor_clip);
+                }
+            }
+            let (_mw, _mh, mhc_rgb) = demosaic_bayer_malvar_he_cutler(
+                &raw, w, h, 0, 0, w, h, &cfa, [0.0; 4], [1.0; 4], wb, &identity,
+            );
+            let mut max_magenta_mhc = 0.0_f32;
+            for y in 6..(h - 6) {
+                for x in 6..(w - 6) {
+                    let p = mhc_rgb[y * w + x];
+                    let mag = 0.5 * (p[0] + p[2]) - p[1];
+                    if mag > max_magenta_mhc {
+                        max_magenta_mhc = mag;
+                    }
+                }
+            }
+            assert!(
+                max_magenta_mhc < 0.06,
+                "Malvar-He-Cutler single-frame highlight rim must have no pink halo (clip={sensor_clip}), got max magenta excess={max_magenta_mhc:.4}"
+            );
+
+            let (bw, bh, bin_rgb) = demosaic_bayer_binned_robust(
+                &raw, w, h, 0, 0, w, h, &cfa, [0.0; 4], [1.0; 4], wb, &identity, 2,
+            );
+            let mut max_magenta_bin = 0.0_f32;
+            for y in 2..(bh as usize - 2) {
+                for x in 2..(bw as usize - 2) {
+                    let p = bin_rgb[y * bw as usize + x];
+                    let mag = 0.5 * (p[0] + p[2]) - p[1];
+                    if mag > max_magenta_bin {
+                        max_magenta_bin = mag;
+                    }
+                }
+            }
+            assert!(
+                max_magenta_bin < 0.08,
+                "Binned robust single-frame highlight rim must have no pink halo (clip={sensor_clip}), got max magenta excess={max_magenta_bin:.4}"
+            );
+        }
+
+        // Verify unclipped vivid red taillight (raw_R = 0.78, raw_G = 0.06, raw_B = 0.02) stays untouched
+        let mut raw_red = vec![0.0_f32; w * h];
+        for y in 0..h {
+            for x in 0..w {
+                let ch = cfa.color_at(y, x).min(2);
+                raw_red[y * w + x] = match ch {
+                    0 => 0.78,
+                    1 => 0.06,
+                    _ => 0.02,
+                };
+            }
+        }
+        let (_rw, _rh, red_rgb) = demosaic_bayer_malvar_he_cutler(
+            &raw_red, w, h, 0, 0, w, h, &cfa, [0.0; 4], [1.0; 4], wb, &identity,
+        );
+        let c = red_rgb[24 * w + 24];
+        assert!(
+            (c[0] - 0.78 * 2.20).abs() < 0.02 && c[1] < 0.08,
+            "unclipped vivid red must stay untouched, got {c:?}"
+        );
     }
 
     #[test]
@@ -4082,6 +4711,144 @@ mod hot_pixel_tests {
             for i in 0..rbuf.len() {
                 assert_eq!(gbuf[i], rbuf[i], "pixel mismatch at {i} for {ori:?}");
             }
+        }
+    }
+
+    #[test]
+    fn round119_10ev_and_6ev_hdr_dng_demosaic_are_scale_invariant_on_dark_mode_text() {
+        let w = 64_usize;
+        let h = 64_usize;
+        let wb = [2.0_f32, 1.0, 1.85, 1.0];
+        let inv_wb = [1.0 / wb[0], 1.0 / wb[1], 1.0 / wb[2]];
+        let identity = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+        let cfa = rawler::CFA::new("RGGB");
+
+        let mut base_0ev = vec![0.0_f32; w * h];
+        for y in 0..h {
+            for x in 0..w {
+                let fx = x as f32;
+                let fy = y as f32;
+                let t = -fx * 0.2588 + fy * 0.9659;
+                let stroke = ((1.2 - (t - 24.0).abs()) / 0.6).clamp(0.0, 1.0);
+                let luma = 0.005 + stroke * 0.25;
+                let ch = match (y % 2, x % 2) {
+                    (0, 0) => 0,
+                    (0, 1) | (1, 0) => 1,
+                    _ => 2,
+                };
+                base_0ev[y * w + x] = luma * inv_wb[ch];
+            }
+        }
+
+        let norm_6ev: Vec<f32> = base_0ev.iter().map(|&v| v / 64.0).collect();
+        let norm_10ev: Vec<f32> = base_0ev.iter().map(|&v| v / 1024.0).collect();
+
+        let (_, _, rgb_0) = demosaic_bayer_malvar_he_cutler_hdr(
+            &base_0ev, w, h, 0, 0, w, h, &cfa, [0.0; 4], [1.0; 4], wb, &identity, 1.0,
+        );
+        let (_, _, rgb_6) = demosaic_bayer_malvar_he_cutler_hdr(
+            &norm_6ev, w, h, 0, 0, w, h, &cfa, [0.0; 4], [1.0; 4], wb, &identity, 64.0,
+        );
+        let (_, _, rgb_10) = demosaic_bayer_malvar_he_cutler_hdr(
+            &norm_10ev, w, h, 0, 0, w, h, &cfa, [0.0; 4], [1.0; 4], wb, &identity, 1024.0,
+        );
+
+        let mut max_diff_6 = 0.0_f32;
+        let mut max_diff_10 = 0.0_f32;
+        for i in 0..rgb_0.len() {
+            for c in 0..3 {
+                max_diff_6 = max_diff_6.max((rgb_6[i][c] - rgb_0[i][c]).abs());
+                max_diff_10 = max_diff_10.max((rgb_10[i][c] - rgb_0[i][c]).abs());
+            }
+        }
+        assert!(
+            max_diff_6 < 1e-5 && max_diff_10 < 1e-5,
+            "6-EV and 10-EV HDR demosaic must match 0-EV identically: diff6={max_diff_6:.7}, diff10={max_diff_10:.7}"
+        );
+
+        let (_, _, bin_0) = demosaic_bayer_binned_robust_hdr(
+            &base_0ev, w, h, 0, 0, w, h, &cfa, [0.0; 4], [1.0; 4], wb, &identity, 2, 1.0,
+        );
+        let (_, _, bin_10) = demosaic_bayer_binned_robust_hdr(
+            &norm_10ev, w, h, 0, 0, w, h, &cfa, [0.0; 4], [1.0; 4], wb, &identity, 2, 1024.0,
+        );
+        let mut max_bin_diff = 0.0_f32;
+        for i in 0..bin_0.len() {
+            for c in 0..3 {
+                max_bin_diff = max_bin_diff.max((bin_10[i][c] - bin_0[i][c]).abs());
+            }
+        }
+        assert!(
+            max_bin_diff < 1e-5,
+            "10-EV binned robust demosaic must match 0-EV identically: diff={max_bin_diff:.7}"
+        );
+    }
+
+    #[test]
+    fn round124_pixel_binning_moire_screen_no_black_holes_or_color_blotches() {
+        // Simulate a high-frequency LCD/OLED screen pattern with RGB subpixel stripes + black pixel gaps
+        // photographed through an RGGB Bayer sensor (strong CFA aliasing / moire).
+        let w = 96_usize;
+        let h = 96_usize;
+        let cfa = rawler::CFA::new("RGGB");
+        let black = [64.0_f32; 4];
+        let white = [4095.0_f32; 4];
+        let wb = [1.8_f32, 1.0_f32, 1.5_f32, 1.0_f32];
+        let cam_to_rec2020 = [
+            [1.0_f32, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [0.0, 0.0, 1.0],
+        ];
+        let mut raw = vec![0.0_f32; w * h];
+        for y in 0..h {
+            for x in 0..w {
+                // Periodic screen grid: ~2.7px period horizontal + 3px vertical black-matrix gaps
+                // creates intense beat frequency with 2x2 Bayer CFA.
+                let phase_x = (x as f32) * 2.33;
+                let gap_y = if y % 3 == 0 { 0.12_f32 } else { 1.0_f32 };
+                let r_sig = (0.5 + 0.45 * phase_x.sin()) * gap_y;
+                let g_sig = (0.5 + 0.45 * (phase_x + 2.094).sin()) * gap_y;
+                let b_sig = (0.5 + 0.45 * (phase_x + 4.188).sin()) * gap_y;
+                let c = cfa.color_at(y, x).min(2);
+                let val = match c {
+                    0 => r_sig / wb[0],
+                    1 => g_sig / wb[1],
+                    _ => b_sig / wb[2],
+                };
+                raw[y * w + x] = black[0] + val * (white[0] - black[0]) * 0.55;
+            }
+        }
+        for bin in [2_usize, 3, 4] {
+            let (ow, oh, out) = demosaic_bayer_binned_robust(
+                &raw, w, h, 0, 0, w, h, &cfa, black, white, wb, &cam_to_rec2020, bin,
+            );
+            assert!(ow > 0 && oh > 0);
+            let mut black_holes = 0_usize;
+            let mut max_chroma_err = 0.0_f32;
+            // Exclude 2-superpixel border
+            for oy in 2..(oh as usize - 2) {
+                for ox in 2..(ow as usize - 2) {
+                    let p = out[oy * (ow as usize) + ox];
+                    let min_c = p[0].min(p[1]).min(p[2]);
+                    let max_c = p[0].max(p[1]).max(p[2]);
+                    let luma = 0.2627 * p[0] + 0.6780 * p[1] + 0.0593 * p[2];
+                    if luma < 0.05 || min_c < 0.02 {
+                        black_holes += 1;
+                    }
+                    let chroma_spread = (max_c - min_c) / luma.max(1e-4);
+                    if chroma_spread > max_chroma_err {
+                        max_chroma_err = chroma_spread;
+                    }
+                }
+            }
+            assert_eq!(
+                black_holes, 0,
+                "bin={bin} produced {black_holes} black holes on moire screen pattern"
+            );
+            assert!(
+                max_chroma_err < 0.85,
+                "bin={bin} produced severe color blotches on moire screen: max_chroma_err={max_chroma_err:.3}"
+            );
         }
     }
 }

@@ -186,18 +186,31 @@ fn spectral_blur_h(@builtin(global_invocation_id) gid: vec3<u32>) {
         return;
     }
 
-    let inv_2sig = 1.0 / max(2.0 * u.params.w * u.params.w, 1e-4);
+    // Round 121: Precomputed symmetric Gaussian weights in spectral_param[0..=radius]
+    // (eliminating per-band per-tap exp()) + outer-tap/inner-band loop for contiguous 64B pixel bursts.
+    let w0 = spectral_param[0u];
+    var acc: array<vec2<f32>, 16>;
     for (var p = 0u; p < 16u; p = p + 1u) {
-        var acc = vec2<f32>(0.0);
-        var wsum = 0.0;
-        for (var dx = -radius; dx <= radius; dx = dx + 1) {
-            let sx = u32(clamp(i32(gid.x) + dx, 0, i32(w) - 1));
-            let wt = exp(-f32(dx * dx) * inv_2sig);
-            let s_base = (gid.y * w + sx) * 16u;
-            acc = acc + unpack2x16float(beam_spec[s_base + p]) * wt;
-            wsum = wsum + wt;
+        acc[p] = unpack2x16float(beam_spec[dst_base + p]) * w0;
+    }
+    var wsum = w0;
+    let gx = i32(gid.x);
+    let max_x = i32(w) - 1;
+    let row_off = gid.y * w;
+    for (var d = 1; d <= radius; d = d + 1) {
+        let wt = spectral_param[u32(d)];
+        let xl = u32(max(gx - d, 0));
+        let xr = u32(min(gx + d, max_x));
+        let lb = (row_off + xl) * 16u;
+        let rb = (row_off + xr) * 16u;
+        for (var p = 0u; p < 16u; p = p + 1u) {
+            acc[p] = acc[p] + (unpack2x16float(beam_spec[lb + p]) + unpack2x16float(beam_spec[rb + p])) * wt;
         }
-        aux_spec[dst_base + p] = pack2x16float(clamp(acc / max(wsum, 1e-5), vec2<f32>(0.0), vec2<f32>(65000.0)));
+        wsum = wsum + 2.0 * wt;
+    }
+    let inv_w = 1.0 / max(wsum, 1e-5);
+    for (var p = 0u; p < 16u; p = p + 1u) {
+        aux_spec[dst_base + p] = pack2x16float(clamp(acc[p] * inv_w, vec2<f32>(0.0), vec2<f32>(65000.0)));
     }
 }
 
@@ -216,18 +229,28 @@ fn spectral_blur_v(@builtin(global_invocation_id) gid: vec3<u32>) {
         return;
     }
 
-    let inv_2sig = 1.0 / max(2.0 * u.params.w * u.params.w, 1e-4);
+    let w0 = spectral_param[0u];
+    var acc: array<vec2<f32>, 16>;
     for (var p = 0u; p < 16u; p = p + 1u) {
-        var acc = vec2<f32>(0.0);
-        var wsum = 0.0;
-        for (var dy = -radius; dy <= radius; dy = dy + 1) {
-            let sy = u32(clamp(i32(gid.y) + dy, 0, i32(h) - 1));
-            let wt = exp(-f32(dy * dy) * inv_2sig);
-            let s_base = (sy * w + gid.x) * 16u;
-            acc = acc + unpack2x16float(aux_spec[s_base + p]) * wt;
-            wsum = wsum + wt;
+        acc[p] = unpack2x16float(aux_spec[dst_base + p]) * w0;
+    }
+    var wsum = w0;
+    let gy = i32(gid.y);
+    let max_y = i32(h) - 1;
+    for (var d = 1; d <= radius; d = d + 1) {
+        let wt = spectral_param[u32(d)];
+        let yu = u32(max(gy - d, 0));
+        let yd = u32(min(gy + d, max_y));
+        let ub = (yu * w + gid.x) * 16u;
+        let db = (yd * w + gid.x) * 16u;
+        for (var p = 0u; p < 16u; p = p + 1u) {
+            acc[p] = acc[p] + (unpack2x16float(aux_spec[ub + p]) + unpack2x16float(aux_spec[db + p])) * wt;
         }
-        beam_spec[dst_base + p] = pack2x16float(clamp(acc / max(wsum, 1e-5), vec2<f32>(0.0), vec2<f32>(65000.0)));
+        wsum = wsum + 2.0 * wt;
+    }
+    let inv_w = 1.0 / max(wsum, 1e-5);
+    for (var p = 0u; p < 16u; p = p + 1u) {
+        beam_spec[dst_base + p] = pack2x16float(clamp(acc[p] * inv_w, vec2<f32>(0.0), vec2<f32>(65000.0)));
     }
 }
 
@@ -332,7 +355,139 @@ fn spec_blend_weighted(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
 }
 
-// Single-wavelength normalized intensity b = e / (e + 0.184) for Activation trigger.
+// Sub-rect bilinear upsample + weighted accumulation from global low-res spectral buffer into tile/ROI.
+// params = [src_w, src_h, dst_w, dst_h],
+// spectral_param[0..6] = [u0, v0, u_span, v_span, weight_dst, weight_src],
+// beam_spec = dst (read-modify-write), aux_spec = src (global low-res octave).
+@compute @workgroup_size(8, 8, 1)
+fn spec_upsample_roi_blend(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let sw = u32(u.params.x);
+    let sh = u32(u.params.y);
+    let dw = u32(u.params.z);
+    let dh = u32(u.params.w);
+    if (gid.x >= dw || gid.y >= dh) { return; }
+
+    let u0 = spectral_param[0];
+    let v0 = spectral_param[1];
+    let u_span = spectral_param[2];
+    let v_span = spectral_param[3];
+    let w_dst = spectral_param[4];
+    let w_src = spectral_param[5];
+
+    let norm_u = u0 + ((f32(gid.x) + 0.5) / f32(dw)) * u_span;
+    let norm_v = v0 + ((f32(gid.y) + 0.5) / f32(dh)) * v_span;
+    let fx = clamp(norm_u * f32(sw) - 0.5, 0.0, f32(sw - 1u));
+    let fy = clamp(norm_v * f32(sh) - 0.5, 0.0, f32(sh - 1u));
+    let x0 = u32(floor(fx));
+    let y0 = u32(floor(fy));
+    let x1 = min(x0 + 1u, sw - 1u);
+    let y1 = min(y0 + 1u, sh - 1u);
+    let tx = fx - f32(x0);
+    let ty = fy - f32(y0);
+
+    let b00 = (y0 * sw + x0) * 16u;
+    let b10 = (y0 * sw + x1) * 16u;
+    let b01 = (y1 * sw + x0) * 16u;
+    let b11 = (y1 * sw + x1) * 16u;
+    let dst = (gid.y * dw + gid.x) * 16u;
+
+    for (var p = 0u; p < 16u; p = p + 1u) {
+        let p00 = unpack2x16float(aux_spec[b00 + p]);
+        let p10 = unpack2x16float(aux_spec[b10 + p]);
+        let p01 = unpack2x16float(aux_spec[b01 + p]);
+        let p11 = unpack2x16float(aux_spec[b11 + p]);
+        let top = mix(p00, p10, tx);
+        let bot = mix(p01, p11, tx);
+        let sampled = mix(top, bot, ty);
+        var out_v = sampled * w_src;
+        if (w_dst > 0.0) {
+            out_v = unpack2x16float(beam_spec[dst + p]) * w_dst + out_v;
+        }
+        beam_spec[dst + p] = pack2x16float(clamp(out_v, vec2<f32>(0.0), vec2<f32>(65000.0)));
+    }
+}
+
+// C1 quadratic-linear soft-knee excess gate for relative-luminance scatter thresholding.
+fn scatter_threshold_gate(y_pix: f32, y_thresh: f32, knee: f32) -> f32 {
+    if (y_thresh <= 1e-9) {
+        return 1.0;
+    }
+    let k = max(knee, 1e-6);
+    let lo = y_thresh - k;
+    let hi = y_thresh + k;
+    var excess = 0.0;
+    if (y_pix <= lo) {
+        excess = 0.0;
+    } else if (y_pix < hi) {
+        let t = (y_pix - lo) / (2.0 * k);
+        excess = t * t * k;
+    } else {
+        excess = y_pix - y_thresh;
+    }
+    return clamp(excess / max(y_pix, 1e-9), 0.0, 1.0);
+}
+
+// Extracts threshold-gated spectral scatter source into `aux_spec` while preserving chromaticity.
+// params = [width, height, y_thresh, knee]; spectral_param[0..32] = cie_y_cal.
+@compute @workgroup_size(8, 8, 1)
+fn spec_extract_scatter_source(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let w = u32(u.params.x);
+    let h = u32(u.params.y);
+    if (gid.x >= w || gid.y >= h) { return; }
+    let base = (gid.y * w + gid.x) * 16u;
+    let y_thresh = u.params.z;
+    let knee = u.params.w;
+
+    var y_pix = 0.0;
+    for (var p = 0u; p < 16u; p = p + 1u) {
+        let b0 = p * 2u;
+        let v = unpack2x16float(beam_spec[base + p]);
+        y_pix = y_pix + v.x * spectral_param[b0] + v.y * spectral_param[b0 + 1u];
+    }
+    let gate = scatter_threshold_gate(max(y_pix, 0.0), y_thresh, knee);
+    if (gate <= 1e-6) {
+        for (var p = 0u; p < 16u; p = p + 1u) {
+            aux_spec[base + p] = 0u;
+        }
+        return;
+    }
+    for (var p = 0u; p < 16u; p = p + 1u) {
+        let v = unpack2x16float(beam_spec[base + p]);
+        aux_spec[base + p] = pack2x16float(clamp(v * gate, vec2<f32>(0.0), vec2<f32>(65000.0)));
+    }
+}
+
+// Energy-conserving threshold-gated scatter blend:
+// beam_spec = beam_spec * (1 - w_scatter * gate(y_pix)) + aux_spec * w_scatter.
+// params = [width, height, w_scatter, y_thresh]; spectral_param[0..32] = cie_y_cal, [32] = knee.
+@compute @workgroup_size(8, 8, 1)
+fn spec_scatter_threshold_blend(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let w = u32(u.params.x);
+    let h = u32(u.params.y);
+    if (gid.x >= w || gid.y >= h) { return; }
+    let base = (gid.y * w + gid.x) * 16u;
+    let w_scatter = u.params.z;
+    let y_thresh = u.params.w;
+    let knee = spectral_param[32u];
+
+    var y_pix = 0.0;
+    for (var p = 0u; p < 16u; p = p + 1u) {
+        let b0 = p * 2u;
+        let v = unpack2x16float(beam_spec[base + p]);
+        y_pix = y_pix + v.x * spectral_param[b0] + v.y * spectral_param[b0 + 1u];
+    }
+    let gate = scatter_threshold_gate(max(y_pix, 0.0), y_thresh, knee);
+    let wb = 1.0 - w_scatter * gate;
+    for (var p = 0u; p < 16u; p = p + 1u) {
+        let a = unpack2x16float(beam_spec[base + p]);
+        let b = unpack2x16float(aux_spec[base + p]);
+        beam_spec[base + p] = pack2x16float(clamp(a * wb + b * w_scatter, vec2<f32>(0.0), vec2<f32>(65000.0)));
+    }
+}
+
+// Single-wavelength illumination-invariant relative log-reflectance field for Texture Activation.
+// u.params.z = log_p05_beam (= scene_dr.log_p05 + log2(spec_norm_scale)),
+// u.params.w = log_span (= max(scene_dr.log_p995 - scene_dr.log_p05, 6.0)).
 // spectral_param[96..128] holds exact linear-interpolated D65-normalized center-wavelength probe.
 @compute @workgroup_size(8, 8, 1)
 fn chromogenic_single_wl_b(@builtin(global_invocation_id) gid: vec3<u32>) {
@@ -351,8 +506,18 @@ fn chromogenic_single_wl_b(@builtin(global_invocation_id) gid: vec3<u32>) {
         e = e + beam.x * pr.x + beam.y * pr.y;
     }
     let e_pos = max(e, 0.0);
-    let b_act = clamp(e_pos / (e_pos + 0.184), 0.0, 1.0);
-    aux_spec[idx] = bitcast<u32>(b_act);
+    let log_span = u.params.w;
+    if (log_span > 1e-3) {
+        let log_p05_beam = u.params.z;
+        // Soft noise floor 1.5 EV below p05 prevents amplifying deep-shadow read noise into fake texture.
+        let noise_floor = exp2(clamp(log_p05_beam - 1.5, -24.0, 8.0));
+        let log_e = log2(e_pos + noise_floor);
+        let b_act = clamp((log_e - log_p05_beam) / log_span, 0.0, 1.0);
+        aux_spec[idx] = bitcast<u32>(b_act);
+    } else {
+        let b_act = clamp(e_pos / (e_pos + 0.184), 0.0, 1.0);
+        aux_spec[idx] = bitcast<u32>(b_act);
+    }
 }
 
 // Elementwise multiply of two f32-bitcast u32 scalar masks: aux_spec[idx] *= beam_spec[idx].

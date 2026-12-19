@@ -195,3 +195,78 @@ pub fn bake_circular_hue_curve_lut(
         })
         .collect()
 }
+
+/// Evaluates spectral transmission `[0..1]` for all `NUM_BANDS` (380..780nm) from an
+/// intuitive "emphasized color" filter curve (`y in [0, 1]`, default flat `0.0`).
+///
+/// Raising a wavelength selects it as an emphasized color to pass through (`trans = 1.0`),
+/// while physically filtering out lower wavelengths (`absorb(λ) = max_y - y(λ)`):
+/// `trans(λ) = (1.0 - (max_y - y(λ))).clamp(0.0, 1.0)`.
+/// A flat curve at any constant height (including default `0.0`) yields all `1.0` (no-op).
+pub fn eval_filter_emphasis_transmission(curve: &Curve1D) -> [f32; crate::spectral::NUM_BANDS] {
+    let mut vals = [0.0_f32; crate::spectral::NUM_BANDS];
+    let mut max_y = 0.0_f32;
+    for (b, slot) in vals.iter_mut().enumerate() {
+        let nm = crate::spectral::band_wavelength(b);
+        let y = evaluate_curve(curve, nm, ExtrapolationMode::HorizontalClamp { min: 0.0, max: 1.0 }).clamp(0.0, 1.0);
+        *slot = y;
+        if y > max_y {
+            max_y = y;
+        }
+    }
+    let mut trans = [1.0_f32; crate::spectral::NUM_BANDS];
+    for (b, tr) in trans.iter_mut().enumerate() {
+        let absorb = (max_y - vals[b]).clamp(0.0, 1.0);
+        *tr = (1.0 - absorb).clamp(0.0, 1.0);
+    }
+    trans
+}
+
+/// Same as [`eval_filter_emphasis_transmission`], returning `None` when the curve is effectively
+/// flat (all bands have transmission >= 0.9999).
+pub fn eval_filter_emphasis_transmission_opt(curve: &Curve1D) -> Option<[f32; crate::spectral::NUM_BANDS]> {
+    let trans = eval_filter_emphasis_transmission(curve);
+    if trans.iter().any(|&t| t < 1.0 - 1e-4) {
+        Some(trans)
+    } else {
+        None
+    }
+}
+
+#[cfg(test)]
+mod filter_emphasis_tests {
+    use super::*;
+    use crate::schema::CurvePoint;
+
+    #[test]
+    fn filter_emphasis_curve_highlights_raised_wavelengths_via_filtering() {
+        // Flat 0.0 -> all 1.0 (no-op)
+        let flat0 = Curve1D::flat_zero_wavelength();
+        assert!(eval_filter_emphasis_transmission_opt(&flat0).is_none());
+
+        // Flat 0.6 -> all 1.0 (no-op)
+        let flat_mid = Curve1D {
+            points: vec![
+                CurvePoint { x: 380.0, y: 0.6 },
+                CurvePoint { x: 580.0, y: 0.6 },
+                CurvePoint { x: 780.0, y: 0.6 },
+            ],
+        };
+        assert!(eval_filter_emphasis_transmission_opt(&flat_mid).is_none());
+
+        // Raise red (650..780nm) to 0.8 while blue/green stay 0.0 -> red passes 1.0, blue/green filtered to 0.2
+        let red_boost = Curve1D {
+            points: vec![
+                CurvePoint { x: 380.0, y: 0.0 },
+                CurvePoint { x: 540.0, y: 0.0 },
+                CurvePoint { x: 640.0, y: 0.8 },
+                CurvePoint { x: 780.0, y: 0.8 },
+            ],
+        };
+        let trans = eval_filter_emphasis_transmission_opt(&red_boost).expect("should be active");
+        let peak = trans.iter().copied().fold(0.0_f32, f32::max);
+        assert!((peak - 1.0).abs() < 1e-5, "peak band should pass 1.0, got {}", peak);
+        assert!(trans[0] < 0.25 && trans[0] > 0.05, "blue should be strongly filtered, got {}", trans[0]);
+        assert!(trans[trans.len() - 1] > 0.90, "red should pass near 1.0, got {}", trans[trans.len() - 1]);
+    }
+}

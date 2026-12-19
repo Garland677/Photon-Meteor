@@ -54,20 +54,87 @@ class GlowDotAsset extends StatelessWidget {
     super.key,
     this.coreSize = 8.0,
     this.glowSize = 28.0,
-  }) : assetPath = GlowAssets.greenDotPath;
+  })  : assetPath = GlowAssets.greenDotPath,
+        tintColor = null,
+        colorMatrix = null;
 
   const GlowDotAsset.red({
     super.key,
     this.coreSize = 8.0,
     this.glowSize = 28.0,
-  }) : assetPath = GlowAssets.redDotPath;
+  })  : assetPath = GlowAssets.redDotPath,
+        tintColor = null,
+        colorMatrix = null;
+
+  const GlowDotAsset.yellow({
+    super.key,
+    this.coreSize = 8.0,
+    this.glowSize = 28.0,
+  })  : assetPath = GlowAssets.greenDotPath,
+        tintColor = null,
+        colorMatrix = _yellowFromGreenMatrix;
+
+  const GlowDotAsset.white({
+    super.key,
+    this.coreSize = 8.0,
+    this.glowSize = 28.0,
+  })  : assetPath = GlowAssets.radialWhitePath,
+        tintColor = const Color(0xFFFFFFFF),
+        colorMatrix = null;
+
+  /// Remaps `glow_dot_green.png` RGB channels to fluorescent yellow while keeping
+  /// the exact same core diameter, halo radius, and alpha falloff as green & red dots.
+  static const List<double> _yellowFromGreenMatrix = <double>[
+    0.0, 1.0, 0.0, 0.0, 0.0,
+    0.0, 0.90, 0.0, 0.0, 0.0,
+    0.0, 0.0, 0.85, 0.0, 0.0,
+    0.0, 0.0, 0.0, 1.0, 0.0,
+  ];
 
   final String assetPath;
+  final Color? tintColor;
+  final List<double>? colorMatrix;
   final double coreSize;
   final double glowSize;
 
   @override
   Widget build(BuildContext context) {
+    final tint = tintColor;
+    if (tint != null) {
+      return SizedBox(
+        width: coreSize,
+        height: coreSize,
+        child: OverflowBox(
+          maxWidth: glowSize,
+          maxHeight: glowSize,
+          child: IgnorePointer(
+            child: Stack(
+              alignment: Alignment.center,
+              children: [
+                Image.asset(
+                  assetPath,
+                  width: glowSize,
+                  height: glowSize,
+                  color: tint,
+                  colorBlendMode: BlendMode.modulate,
+                  fit: BoxFit.contain,
+                  filterQuality: FilterQuality.low,
+                  isAntiAlias: true,
+                ),
+                Container(
+                  width: coreSize,
+                  height: coreSize,
+                  decoration: BoxDecoration(
+                    shape: BoxShape.circle,
+                    color: tint,
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+      );
+    }
     return SizedBox(
       width: coreSize,
       height: coreSize,
@@ -75,14 +142,26 @@ class GlowDotAsset extends StatelessWidget {
         maxWidth: glowSize,
         maxHeight: glowSize,
         child: IgnorePointer(
-          child: Image.asset(
-            assetPath,
-            width: glowSize,
-            height: glowSize,
-            fit: BoxFit.contain,
-            filterQuality: FilterQuality.low,
-            isAntiAlias: true,
-          ),
+          child: colorMatrix != null
+              ? ColorFiltered(
+                  colorFilter: ColorFilter.matrix(colorMatrix!),
+                  child: Image.asset(
+                    assetPath,
+                    width: glowSize,
+                    height: glowSize,
+                    fit: BoxFit.contain,
+                    filterQuality: FilterQuality.low,
+                    isAntiAlias: true,
+                  ),
+                )
+              : Image.asset(
+                  assetPath,
+                  width: glowSize,
+                  height: glowSize,
+                  fit: BoxFit.contain,
+                  filterQuality: FilterQuality.low,
+                  isAntiAlias: true,
+                ),
         ),
       ),
     );
@@ -171,6 +250,11 @@ class _BreathingGlowDotState extends State<BreathingGlowDot>
     curve: Curves.easeInOutSine,
   );
 
+  late final Animation<double> _opacityAnim =
+      Tween<double>(begin: 0.22, end: 1.0).animate(_curve);
+  late final Animation<double> _scaleAnim =
+      Tween<double>(begin: 0.88, end: 1.08).animate(_curve);
+
   @override
   void dispose() {
     _controller.dispose();
@@ -179,23 +263,14 @@ class _BreathingGlowDotState extends State<BreathingGlowDot>
 
   @override
   Widget build(BuildContext context) {
-    return AnimatedBuilder(
-      animation: _curve,
-      builder: (context, child) {
-        final t = _curve.value;
-        final opacity = 0.22 + 0.78 * t;
-        final scale = 0.88 + 0.20 * t;
-        return Opacity(
-          opacity: opacity,
-          child: Transform.scale(
-            scale: scale,
-            child: child,
-          ),
-        );
-      },
-      child: GlowDotAsset.red(
-        coreSize: widget.coreSize,
-        glowSize: widget.glowSize,
+    return FadeTransition(
+      opacity: _opacityAnim,
+      child: ScaleTransition(
+        scale: _scaleAnim,
+        child: GlowDotAsset.red(
+          coreSize: widget.coreSize,
+          glowSize: widget.glowSize,
+        ),
       ),
     );
   }
