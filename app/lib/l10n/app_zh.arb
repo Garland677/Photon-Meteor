@@ -121,6 +121,10 @@
   "presetColdWaterName": "冷水",
   "presetGoldLeafName": "金箔",
   "presetIndikaName": "印蒂卡",
+  "presetAfterRainName": "雨后",
+  "presetZeroDegreeName": "零度",
+  "presetCornerName": "角落",
+  "presetWhaleName": "鲸",
   "filmModalTitle": "封装光片",
   "presetNameHint": "输入预设名称",
   "saveCurrentAsPreset": "导出并保存 .pm",
@@ -395,5 +399,8 @@
   "rawEngineerMaskGradient": "渐变 (强度 / 角度)",
   "rawEngineerMaskHint": "在预览图上涂抹笔迹以生成交互式镂空",
   "rawEngineerUngroup": "解组",
-  "rawEngineerProjectSaved": "底片工程已保存"
+  "rawEngineerProjectSaved": "底片工程已保存",
+  "githubStarPrefix": "如果你喜欢光子流星~请给我的 ",
+  "githubStarLinkText": "Github 页面",
+  "githubStarSuffix": "点一个星星"
 }

@@ -163,38 +163,13 @@ fn compress_gamut_dist_c1(d: f32, t: f32) -> f32 {
     return select(d, t + (span * u) / (span + u), d > t);
 }
 
-// Per-channel C1 thresholds scaled proportionally to each channel's Rec.2020->sRGB negative
-// gamut overhang (R/cyan: 0.6605 -> span 0.12; G/magenta: 0.1329 -> span 0.020; B/yellow: 0.1187 -> span 0.010).
-// Preserves pure spectral primaries (692nm red, violet) vividly while eliminating cyan->white highlight cliffs.
-fn rec2020_to_srgb_gamut_compressed(rec2020_in: vec3<f32>) -> vec3<f32> {
-    let r =  1.6604910 * rec2020_in.r - 0.5876411 * rec2020_in.g - 0.0728499 * rec2020_in.b;
-    let g = -0.1245505 * rec2020_in.r + 1.1328999 * rec2020_in.g - 0.0083494 * rec2020_in.b;
-    let b = -0.0181508 * rec2020_in.r - 0.1005789 * rec2020_in.g + 1.1187297 * rec2020_in.b;
-    let ach = max(r, max(g, b));
-    if (ach <= 1e-7) {
-        return vec3<f32>(0.0);
-    }
-    // Smooth C-inf luminance-coupled gamut knee (ACES 2.0 / perceptual highlight desaturation):
-    // keeps pure spectral primaries vivid in midtones/shadows while widening the C1 compression
-    // knee smoothly in HDR highlights so wide-gamut Rec.2020 lightplates never hit a hard cliff.
-    let y20 = max(0.2627 * rec2020_in.r + 0.6780 * rec2020_in.g + 0.0593 * rec2020_in.b, 0.0);
-    let y2 = y20 * y20;
-    let hl = y2 / (y2 + 0.06);
-    let t_r = 1.0 - (0.20 * hl);
-    let t_g = 0.98;
-    let t_b = 0.99;
-    let inv_ach = 1.0 / ach;
-    let dr = compress_gamut_dist_c1((ach - r) * inv_ach, t_r);
-    let dg = compress_gamut_dist_c1((ach - g) * inv_ach, t_g);
-    let db = compress_gamut_dist_c1((ach - b) * inv_ach, t_b);
-    return max(vec3<f32>(ach * (1.0 - dr), ach * (1.0 - dg), ach * (1.0 - db)), vec3<f32>(0.0));
-}
-
-// Subtle AgX-style inset/outset around neutral C1 DRT so extreme HDR highlights desaturate
-// gracefully without dulling midtones or introducing color casts on neutral grey.
-fn agx_drt_rec2020_to_srgb(rec2020_in: vec3<f32>, dr_stops: f32) -> vec3<f32> {
-    // Rec.2020 -> Linear sRGB with C1 wide-gamut compression (prevents negative-channel hard-clip cliffs)
-    let srgb_lin = rec2020_to_srgb_gamut_compressed(rec2020_in);
+// Round 174: Run AgX Inset -> neutral_drt_channel -> AgX Outset directly in non-negative
+// orthogonal Linear Rec.2020 space BEFORE target gamut mapping. This prevents unbounded HDR
+// wide-gamut channels (e.g. a bright scattered red halo over a neutral background) from
+// subtracting into negative sRGB/P3 cross-terms prior to tone mapping, eliminating color
+// layering rings and preserving true wide-gamut P3/Rec.2020 saturation on export.
+fn agx_drt_rec2020(rec2020_in: vec3<f32>, dr_stops: f32) -> vec3<f32> {
+    let src = max(rec2020_in, vec3<f32>(0.0));
 
     // Exact row-normalized subtle Inset matrix (column-major in WGSL)
     // Rows: [0.92, 0.05, 0.03], [0.04, 0.92, 0.04], [0.02, 0.05, 0.93]
@@ -203,7 +178,7 @@ fn agx_drt_rec2020_to_srgb(rec2020_in: vec3<f32>, dr_stops: f32) -> vec3<f32> {
         vec3<f32>(0.05000000, 0.92000000, 0.05000000),
         vec3<f32>(0.03000000, 0.04000000, 0.93000000)
     );
-    let inset = max(inset_m * srgb_lin, vec3<f32>(0.0));
+    let inset = max(inset_m * src, vec3<f32>(0.0));
 
     let disp_lin = vec3<f32>(
         neutral_drt_channel(inset.r, dr_stops),
@@ -220,24 +195,54 @@ fn agx_drt_rec2020_to_srgb(rec2020_in: vec3<f32>, dr_stops: f32) -> vec3<f32> {
     return clamp(outset_m * disp_lin, vec3<f32>(0.0), vec3<f32>(1.0));
 }
 
+// Single-step display-linear Rec.2020 -> target output gamut mapping with C1 hyperbolic
+// achromatic distance compression:
+//   cs == 0 (sRGB):       REC2020_TO_SRGB + C1 compression
+//   cs == 1 (Display P3): REC2020_TO_P3   + C1 compression (preserves P3 wide gamut)
+//   cs == 2 (Rec.2020):   direct passthrough (zero matrix overhead, full Rec.2020 gamut)
+fn compress_display_gamut_c1(rgb: vec3<f32>, t_r: f32, t_g: f32, t_b: f32) -> vec3<f32> {
+    let ach = max(rgb.r, max(rgb.g, rgb.b));
+    if (ach <= 1e-7) {
+        return vec3<f32>(0.0);
+    }
+    let inv_ach = 1.0 / ach;
+    let dr = compress_gamut_dist_c1((ach - rgb.r) * inv_ach, t_r);
+    let dg = compress_gamut_dist_c1((ach - rgb.g) * inv_ach, t_g);
+    let db = compress_gamut_dist_c1((ach - rgb.b) * inv_ach, t_b);
+    return clamp(vec3<f32>(ach * (1.0 - dr), ach * (1.0 - dg), ach * (1.0 - db)), vec3<f32>(0.0), vec3<f32>(1.0));
+}
+
+fn map_rec2020_to_target_cs(disp_rec2020: vec3<f32>, cs: u32) -> vec3<f32> {
+    if (cs == 2u) {
+        return clamp(disp_rec2020, vec3<f32>(0.0), vec3<f32>(1.0));
+    }
+    let y20 = clamp(0.26270021 * disp_rec2020.r + 0.67799807 * disp_rec2020.g + 0.05930172 * disp_rec2020.b, 0.0, 1.0);
+    let y2 = y20 * y20;
+    let hl = y2 / (y2 + 0.06);
+    if (cs == 1u) {
+        // Exact REC2020_TO_P3 (XYZ_TO_P3 * REC2020_TO_XYZ, row sums = 1.0)
+        let p3 = vec3<f32>(
+             1.3435783 * disp_rec2020.r - 0.2821797 * disp_rec2020.g - 0.0613986 * disp_rec2020.b,
+            -0.0652975 * disp_rec2020.r + 1.0757879 * disp_rec2020.g - 0.0104904 * disp_rec2020.b,
+             0.0028218 * disp_rec2020.r - 0.0195985 * disp_rec2020.g + 1.0167767 * disp_rec2020.b,
+        );
+        let t_r = 1.0 - (0.10 * hl);
+        return compress_display_gamut_c1(p3, t_r, 0.985, 0.995);
+    }
+    // Exact REC2020_TO_SRGB (row sums = 1.0)
+    let srgb = vec3<f32>(
+         1.6604910 * disp_rec2020.r - 0.5876411 * disp_rec2020.g - 0.0728499 * disp_rec2020.b,
+        -0.1245505 * disp_rec2020.r + 1.1328999 * disp_rec2020.g - 0.0083494 * disp_rec2020.b,
+        -0.0181508 * disp_rec2020.r - 0.1005789 * disp_rec2020.g + 1.1187297 * disp_rec2020.b,
+    );
+    let t_r = 1.0 - (0.20 * hl);
+    return compress_display_gamut_c1(srgb, t_r, 0.98, 0.99);
+}
+
 fn srgb_oetf(c: vec3<f32>) -> vec3<f32> {
     let lo = 12.92 * c;
     let hi = 1.055 * pow(max(c, vec3<f32>(0.0)), vec3<f32>(1.0 / 2.4)) - 0.055;
     return select(hi, lo, c <= vec3<f32>(0.0031308));
-}
-
-fn linear_srgb_to_p3(c: vec3<f32>) -> vec3<f32> {
-    let r = 0.8224621 * c.r + 0.1775380 * c.g;
-    let g = 0.0331941 * c.r + 0.9668058 * c.g;
-    let b = 0.0170827 * c.r + 0.0723974 * c.g + 0.9105199 * c.b;
-    return clamp(vec3<f32>(r, g, b), vec3<f32>(0.0), vec3<f32>(1.0));
-}
-
-fn linear_srgb_to_rec2020(c: vec3<f32>) -> vec3<f32> {
-    let r = 0.6274039 * c.r + 0.3292830 * c.g + 0.0433131 * c.b;
-    let g = 0.0690973 * c.r + 0.9195404 * c.g + 0.0113623 * c.b;
-    let b = 0.0163914 * c.r + 0.0880133 * c.g + 0.8955953 * c.b;
-    return clamp(vec3<f32>(r, g, b), vec3<f32>(0.0), vec3<f32>(1.0));
 }
 
 fn ign_tpdf(coord: vec2<f32>) -> f32 {
@@ -331,15 +336,10 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
 
     let dr_stops = u.exposure_dr.y;
-    let disp_srgb_lin = agx_drt_rec2020_to_srgb(hdr_rec2020, dr_stops);
+    let disp_rec2020 = agx_drt_rec2020(hdr_rec2020, dr_stops);
 
     let cs = u32(u.geom_cs.y);
-    var out_lin = disp_srgb_lin;
-    if (cs == 1u) {
-        out_lin = linear_srgb_to_p3(disp_srgb_lin);
-    } else if (cs == 2u) {
-        out_lin = linear_srgb_to_rec2020(disp_srgb_lin);
-    }
+    let out_lin = map_rec2020_to_target_cs(disp_rec2020, cs);
     let out_encoded = srgb_oetf(out_lin);
 
     // Anti-banding TPDF dither for 8-bit quantization

@@ -80,7 +80,57 @@ class AppUpdateService extends ChangeNotifier {
 
   static final AppUpdateService instance = AppUpdateService();
 
+  static const String repoPageUrl = 'https://github.com/Garland677/Photon-Meteor';
   static const String releasesPageUrl = 'https://github.com/Garland677/Photon-Meteor/releases';
+
+  /// Test-only hook to intercept external browser launches in widget tests.
+  static Future<bool> Function(String url)? debugUrlLauncherOverride;
+
+  /// Opens an external HTTP(S) URL in the platform's default browser.
+  static Future<bool> openExternalUrl(String url) async {
+    final trimmed = url.trim();
+    if (!trimmed.startsWith('https://') && !trimmed.startsWith('http://')) {
+      return false;
+    }
+    final override = debugUrlLauncherOverride;
+    if (override != null) {
+      return override(trimmed);
+    }
+    try {
+      if (Platform.isAndroid) {
+        final ok = await _updateChannel.invokeMethod<bool>(
+          'openUrl',
+          <String, dynamic>{'url': trimmed},
+        );
+        return ok ?? false;
+      }
+      if (Platform.isWindows) {
+        await Process.start(
+          'explorer.exe',
+          <String>[trimmed],
+          mode: ProcessStartMode.detached,
+        );
+        return true;
+      }
+      if (Platform.isMacOS) {
+        await Process.start(
+          'open',
+          <String>[trimmed],
+          mode: ProcessStartMode.detached,
+        );
+        return true;
+      }
+      if (Platform.isLinux) {
+        await Process.start(
+          'xdg-open',
+          <String>[trimmed],
+          mode: ProcessStartMode.detached,
+        );
+        return true;
+      }
+    } catch (_) {}
+    return false;
+  }
   static const String releasesApiUrl =
       'https://api.github.com/repos/Garland677/Photon-Meteor/releases?per_page=30';
   static const String releasesAtomUrl =
@@ -138,7 +188,7 @@ class AppUpdateService extends ChangeNotifier {
 
   UpdateCheckStatus _status = UpdateCheckStatus.idle;
   List<ReleaseVersionInfo> _releases = const [];
-  String _currentVersion = '1.3.0';
+  String _currentVersion = '1.3.1';
   String? _downloadingVersion;
   double _downloadProgress = 0.0;
   String? _lastError;
@@ -1200,7 +1250,7 @@ try {
   void resetForTest() {
     _status = UpdateCheckStatus.idle;
     _releases = const [];
-    _currentVersion = '1.3.0';
+    _currentVersion = '1.3.1';
     _downloadingVersion = null;
     _downloadProgress = 0.0;
     _lastError = null;

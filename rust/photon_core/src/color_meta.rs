@@ -1,5 +1,5 @@
 use std::fs::File;
-use std::io::Read;
+use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 
 use flate2::read::ZlibDecoder;
@@ -22,7 +22,13 @@ pub fn detect_image_color_space(path: &Path) -> Option<OutputColorSpace> {
         return detect_jpeg_color_space(&buf);
     }
     if buf.len() >= 8 && (buf.starts_with(b"II*\0") || buf.starts_with(b"MM\0*")) {
-        return detect_tiff_color_space(&buf);
+        if let Some(cs) = detect_tiff_color_space(&buf) {
+            return Some(cs);
+        }
+        if meta_len > read_len {
+            return detect_tiff_color_space_from_file(&mut f, &buf[..8], meta_len);
+        }
+        return None;
     }
     None
 }
@@ -166,6 +172,53 @@ fn detect_tiff_color_space(data: &[u8]) -> Option<OutputColorSpace> {
         }
         if tag == 0x8769 {
             if let Some(cs) = scan_exif_ifd_for_color_space(data, off, little) {
+                return Some(cs);
+            }
+        }
+    }
+    None
+}
+
+fn detect_tiff_color_space_from_file(
+    f: &mut File,
+    hdr: &[u8],
+    file_len: usize,
+) -> Option<OutputColorSpace> {
+    let little = match &hdr[0..2] {
+        b"II" => true,
+        b"MM" => false,
+        _ => return None,
+    };
+    let rd_u16 = |b: &[u8]| -> u16 {
+        if little { u16::from_le_bytes([b[0], b[1]]) } else { u16::from_be_bytes([b[0], b[1]]) }
+    };
+    let rd_u32 = |b: &[u8]| -> u32 {
+        if little {
+            u32::from_le_bytes([b[0], b[1], b[2], b[3]])
+        } else {
+            u32::from_be_bytes([b[0], b[1], b[2], b[3]])
+        }
+    };
+    let ifd0 = rd_u32(&hdr[4..8]) as usize;
+    if ifd0 + 2 > file_len {
+        return None;
+    }
+    f.seek(SeekFrom::Start(ifd0 as u64)).ok()?;
+    let mut cnt_buf = [0u8; 2];
+    f.read_exact(&mut cnt_buf).ok()?;
+    let cnt = (rd_u16(&cnt_buf) as usize).min(256);
+    let mut entries_buf = vec![0u8; cnt * 12];
+    f.read_exact(&mut entries_buf).ok()?;
+    for i in 0..cnt {
+        let e = &entries_buf[i * 12..(i + 1) * 12];
+        let tag = rd_u16(&e[0..2]);
+        let len = rd_u32(&e[4..8]) as usize;
+        let off = rd_u32(&e[8..12]) as usize;
+        if matches!(tag, 0x8773 | 0xC68F | 0xC691) && (128..=4 * 1024 * 1024).contains(&len) && off + len <= file_len {
+            f.seek(SeekFrom::Start(off as u64)).ok()?;
+            let mut icc = vec![0u8; len];
+            f.read_exact(&mut icc).ok()?;
+            if let Some(cs) = classify_icc_profile(&icc) {
                 return Some(cs);
             }
         }

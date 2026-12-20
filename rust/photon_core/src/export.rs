@@ -161,8 +161,8 @@ pub fn export_rendered_image_ext(
     let icc_profile = build_icc_profile(eff_cs);
 
     let bytes_written = match opts.format {
-        ExportFormat::Tiff8 => write_tiff8(out_path, width, height, rgba8)?,
-        ExportFormat::Tiff16 => write_tiff16(out_path, width, height, rgba8, rgba16)?,
+        ExportFormat::Tiff8 => write_tiff8(out_path, width, height, rgba8, Some(&icc_profile))?,
+        ExportFormat::Tiff16 => write_tiff16(out_path, width, height, rgba8, rgba16, Some(&icc_profile))?,
         ExportFormat::Png => {
             write_png(out_path, width, height, rgba8, rgba16, exif_tiff.as_deref(), Some(&icc_profile))?
         }
@@ -331,17 +331,111 @@ fn rgba8_to_rgb8(rgba8: &[u8]) -> Vec<u8> {
     rgb
 }
 
-fn write_tiff8(out_path: &Path, w: u32, h: u32, rgba8: &[u8]) -> Result<usize, CoreError> {
+/// Injects a standard TIFF ICCProfile tag (Tag 34675 / 0x8773, Type 7 UNDEFINED) into IFD0
+/// by appending the ICC payload and a tag-sorted copy of IFD0 at EOF, then repointing the
+/// TIFF header's IFD0 offset. Leaves all existing strip/data offsets untouched.
+fn inject_tiff_icc_profile(tiff: &[u8], icc: &[u8]) -> Result<Vec<u8>, CoreError> {
+    if tiff.len() < 8 || icc.is_empty() {
+        return Ok(tiff.to_vec());
+    }
+    let little = match &tiff[0..2] {
+        b"II" => true,
+        b"MM" => false,
+        _ => return Ok(tiff.to_vec()),
+    };
+    let rd_u16 = |off: usize| -> Option<u16> {
+        let s = tiff.get(off..off + 2)?;
+        Some(if little { u16::from_le_bytes([s[0], s[1]]) } else { u16::from_be_bytes([s[0], s[1]]) })
+    };
+    let rd_u32 = |off: usize| -> Option<u32> {
+        let s = tiff.get(off..off + 4)?;
+        Some(if little {
+            u32::from_le_bytes([s[0], s[1], s[2], s[3]])
+        } else {
+            u32::from_be_bytes([s[0], s[1], s[2], s[3]])
+        })
+    };
+    let wr_u16 = |dst: &mut Vec<u8>, v: u16| {
+        if little { dst.extend_from_slice(&v.to_le_bytes()); } else { dst.extend_from_slice(&v.to_be_bytes()); }
+    };
+    let wr_u32 = |dst: &mut Vec<u8>, v: u32| {
+        if little { dst.extend_from_slice(&v.to_le_bytes()); } else { dst.extend_from_slice(&v.to_be_bytes()); }
+    };
+    if rd_u16(2) != Some(42) {
+        return Ok(tiff.to_vec());
+    }
+    let Some(ifd0_off) = rd_u32(4).map(|v| v as usize) else { return Ok(tiff.to_vec()); };
+    let Some(cnt) = rd_u16(ifd0_off).map(|v| v as usize) else { return Ok(tiff.to_vec()); };
+    let entries_end = ifd0_off + 2 + cnt * 12;
+    if entries_end + 4 > tiff.len() {
+        return Ok(tiff.to_vec());
+    }
+    let next_ifd = rd_u32(entries_end).unwrap_or(0);
+    let mut entries: Vec<(u16, [u8; 12])> = Vec::with_capacity(cnt + 1);
+    for i in 0..cnt {
+        let e = ifd0_off + 2 + i * 12;
+        let tag = rd_u16(e).unwrap_or(0);
+        if tag == 0x8773 {
+            continue;
+        }
+        let mut raw = [0u8; 12];
+        raw.copy_from_slice(&tiff[e..e + 12]);
+        entries.push((tag, raw));
+    }
+
+    let mut out = Vec::with_capacity(tiff.len() + icc.len() + (entries.len() + 1) * 12 + 16);
+    out.extend_from_slice(tiff);
+    if out.len() % 2 == 1 {
+        out.push(0);
+    }
+    let icc_off = out.len() as u32;
+    out.extend_from_slice(icc);
+    if out.len() % 2 == 1 {
+        out.push(0);
+    }
+
+    let mut icc_entry = Vec::with_capacity(12);
+    wr_u16(&mut icc_entry, 0x8773); // ICCProfile (34675)
+    wr_u16(&mut icc_entry, 7);      // UNDEFINED
+    wr_u32(&mut icc_entry, icc.len() as u32);
+    wr_u32(&mut icc_entry, icc_off);
+    let mut icc_raw = [0u8; 12];
+    icc_raw.copy_from_slice(&icc_entry);
+    entries.push((0x8773, icc_raw));
+    entries.sort_by_key(|(tag, _)| *tag);
+
+    let new_ifd_off = out.len() as u32;
+    wr_u16(&mut out, entries.len() as u16);
+    for (_, raw) in &entries {
+        out.extend_from_slice(raw);
+    }
+    wr_u32(&mut out, next_ifd);
+
+    let ptr_bytes = if little { new_ifd_off.to_le_bytes() } else { new_ifd_off.to_be_bytes() };
+    out[4..8].copy_from_slice(&ptr_bytes);
+    Ok(out)
+}
+
+fn write_tiff8(
+    out_path: &Path,
+    w: u32,
+    h: u32,
+    rgba8: &[u8],
+    icc_profile: Option<&[u8]>,
+) -> Result<usize, CoreError> {
     let rgb = rgba8_to_rgb8(rgba8);
-    let file = File::create(out_path).map_err(|e| CoreError::Io(e.to_string()))?;
-    let encoder = TiffEncoder::new(BufWriter::new(file));
-    encoder
-        .write_image(&rgb, w, h, ExtendedColorType::Rgb8)
-        .map_err(|e| CoreError::Io(e.to_string()))?;
-    let len = std::fs::metadata(out_path)
-        .map(|m| m.len() as usize)
-        .unwrap_or(0);
-    Ok(len)
+    let mut tiff_buf = Vec::new();
+    {
+        let encoder = TiffEncoder::new(std::io::Cursor::new(&mut tiff_buf));
+        encoder
+            .write_image(&rgb, w, h, ExtendedColorType::Rgb8)
+            .map_err(|e| CoreError::Io(e.to_string()))?;
+    }
+    if let Some(icc) = icc_profile {
+        tiff_buf = inject_tiff_icc_profile(&tiff_buf, icc)?;
+    }
+    std::fs::write(out_path, &tiff_buf).map_err(|e| CoreError::Io(e.to_string()))?;
+    Ok(tiff_buf.len())
 }
 
 fn write_tiff16(
@@ -350,6 +444,7 @@ fn write_tiff16(
     h: u32,
     rgba8: &[u8],
     rgba16: Option<&[u16]>,
+    icc_profile: Option<&[u8]>,
 ) -> Result<usize, CoreError> {
     let mut rgb16: Vec<u16> = Vec::with_capacity((w as usize) * (h as usize) * 3);
     if let Some(src16) = rgba16 {
@@ -369,15 +464,18 @@ fn write_tiff16(
     for v in &rgb16 {
         byte_buf.extend_from_slice(&v.to_ne_bytes());
     }
-    let file = File::create(out_path).map_err(|e| CoreError::Io(e.to_string()))?;
-    let encoder = TiffEncoder::new(BufWriter::new(file));
-    encoder
-        .write_image(&byte_buf, w, h, ExtendedColorType::Rgb16)
-        .map_err(|e| CoreError::Io(e.to_string()))?;
-    let len = std::fs::metadata(out_path)
-        .map(|m| m.len() as usize)
-        .unwrap_or(0);
-    Ok(len)
+    let mut tiff_buf = Vec::new();
+    {
+        let encoder = TiffEncoder::new(std::io::Cursor::new(&mut tiff_buf));
+        encoder
+            .write_image(&byte_buf, w, h, ExtendedColorType::Rgb16)
+            .map_err(|e| CoreError::Io(e.to_string()))?;
+    }
+    if let Some(icc) = icc_profile {
+        tiff_buf = inject_tiff_icc_profile(&tiff_buf, icc)?;
+    }
+    std::fs::write(out_path, &tiff_buf).map_err(|e| CoreError::Io(e.to_string()))?;
+    Ok(tiff_buf.len())
 }
 
 fn write_png(
@@ -1317,6 +1415,62 @@ mod tests {
         let thumb_img = image::open(&thumb_png).expect("fused thumbnail PNG created");
         assert_eq!(thumb_img.width().max(thumb_img.height()), 96);
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn round174_tiff8_and_tiff16_embed_icc_profile_roundtrip() {
+        let dir = std::env::temp_dir().join(format!(
+            "photon_tiff_icc_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let w = 16_u32;
+        let h = 16_u32;
+        let rgba8 = vec![128_u8; (w * h * 4) as usize];
+        let rgba16 = vec![32768_u16; (w * h * 4) as usize];
+        for (idx, cs) in [
+            OutputColorSpace::SRgb,
+            OutputColorSpace::DisplayP3,
+            OutputColorSpace::Rec2020,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            for (fmt, ext) in [(ExportFormat::Tiff8, "tif8"), (ExportFormat::Tiff16, "tif16")] {
+                let path = dir.join(format!("out_{}_{}.tif", idx, ext));
+                let opts = ExportOptions {
+                    format: fmt,
+                    quality: 95,
+                    keep_metadata: false,
+                    keep_gps: false,
+                    color_space: Some(cs),
+                    thumbnail_path: None,
+                    thumbnail_max_edge: 128,
+                };
+                let res = export_rendered_image_ext(
+                    None,
+                    &path,
+                    w,
+                    h,
+                    &rgba8,
+                    Some(&rgba16),
+                    None,
+                    None,
+                    &opts,
+                )
+                .expect("TIFF export failed");
+                assert!(res.ok && res.bytes > 256);
+                let img = image::open(&path).expect("exported TIFF must remain valid");
+                assert_eq!((img.width(), img.height()), (w, h));
+                let detected = crate::color_meta::detect_image_color_space(&path);
+                assert_eq!(detected, Some(cs), "TIFF {:?} ICC mismatch for {:?}", fmt, cs);
+            }
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

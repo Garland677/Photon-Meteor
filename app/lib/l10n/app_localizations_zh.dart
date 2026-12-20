@@ -374,6 +374,18 @@ class AppLocalizationsZh extends AppLocalizations {
   String get presetIndikaName => '印蒂卡';
 
   @override
+  String get presetAfterRainName => '雨后';
+
+  @override
+  String get presetZeroDegreeName => '零度';
+
+  @override
+  String get presetCornerName => '角落';
+
+  @override
+  String get presetWhaleName => '鲸';
+
+  @override
   String get filmModalTitle => '封装光片';
 
   @override
@@ -897,4 +909,13 @@ class AppLocalizationsZh extends AppLocalizations {
 
   @override
   String get rawEngineerProjectSaved => '底片工程已保存';
+
+  @override
+  String get githubStarPrefix => '如果你喜欢光子流星~请给我的 ';
+
+  @override
+  String get githubStarLinkText => 'Github 页面';
+
+  @override
+  String get githubStarSuffix => '点一个星星';
 }

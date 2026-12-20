@@ -350,6 +350,138 @@ impl<'a> FastRawWindow<'a> {
         Some((val, c_max))
     }
 
+    /// Round 171: 2x2 Bayer-coupled Catmull-Rom sampler for Stage-2 highlight ROI fusion.
+    /// Computes a single shared `cr_w` across all 4 Bayer subplanes from the 2x2 cell's peak,
+    /// clamps intermediate horizontal rows to prevent 2D negative-lobe compounding, and smoothly
+    /// falls back to bilinear on steep HDR cliffs or cubic undershoot/overshoot so WB-scaled
+    /// G vs R/B channels can never split kernels and create magenta edge bands or G holes.
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    fn sample_cell_catmull_rom_coupled(
+        &self,
+        spy_f: f32,
+        spx_f: f32,
+        sh: usize,
+        sw: usize,
+        h: usize,
+        w: usize,
+    ) -> Option<[f32; 4]> {
+        if spy_f < 0.0 || spx_f < 0.0 || sh == 0 || sw == 0 {
+            return None;
+        }
+        let spy0 = spy_f.floor() as isize;
+        let spx0 = spx_f.floor() as isize;
+        if (spy0 as usize) >= sh || (spx0 as usize) >= sw {
+            return None;
+        }
+        let fy = spy_f - spy0 as f32;
+        let fx = spx_f - spx0 as f32;
+        let max_sy = (sh - 1) as isize;
+        let max_sx = (sw - 1) as isize;
+
+        if fy.abs() < 1e-3 && fx.abs() < 1e-3 {
+            let mut out = [0.0_f32; 4];
+            for sub in 0..4_usize {
+                let ry = (spy0 as usize) * 2 + sub / 2;
+                let rx = (spx0 as usize) * 2 + sub % 2;
+                if ry >= h || rx >= w {
+                    return None;
+                }
+                out[sub] = self.sample_norm(ry, rx, sub);
+            }
+            return Some(out);
+        }
+
+        let mut bi_vals = [0.0_f32; 4];
+        let mut cr_vals = [0.0_f32; 4];
+        let mut cell_c_max = 0.0_f32;
+        let mut cell_max_ratio = 1.0_f32;
+        let mut cell_max_overshoot = 0.0_f32;
+
+        for sub in 0..4_usize {
+            let oy = sub / 2;
+            let ox = sub % 2;
+            let ys = [
+                ((spy0 - 1).clamp(0, max_sy) as usize * 2 + oy).min(h.saturating_sub(1)),
+                (spy0.clamp(0, max_sy) as usize * 2 + oy).min(h.saturating_sub(1)),
+                ((spy0 + 1).clamp(0, max_sy) as usize * 2 + oy).min(h.saturating_sub(1)),
+                ((spy0 + 2).clamp(0, max_sy) as usize * 2 + oy).min(h.saturating_sub(1)),
+            ];
+            let xs = [
+                ((spx0 - 1).clamp(0, max_sx) as usize * 2 + ox).min(w.saturating_sub(1)),
+                (spx0.clamp(0, max_sx) as usize * 2 + ox).min(w.saturating_sub(1)),
+                ((spx0 + 1).clamp(0, max_sx) as usize * 2 + ox).min(w.saturating_sub(1)),
+                ((spx0 + 2).clamp(0, max_sx) as usize * 2 + ox).min(w.saturating_sub(1)),
+            ];
+
+            let mut rows = [0.0_f32; 4];
+            let mut s00 = 0.0_f32;
+            let mut s01 = 0.0_f32;
+            let mut s10 = 0.0_f32;
+            let mut s11 = 0.0_f32;
+            let mut sub_overshoot = 0.0_f32;
+            for r in 0..4 {
+                let ry = ys[r];
+                let p0 = self.sample_norm(ry, xs[0], sub);
+                let p1 = self.sample_norm(ry, xs[1], sub);
+                let p2 = self.sample_norm(ry, xs[2], sub);
+                let p3 = self.sample_norm(ry, xs[3], sub);
+                let r_min = p1.min(p2);
+                let r_max = p1.max(p2);
+                let row_raw = Self::catmull_rom_4(p0, p1, p2, p3, fx);
+                if r == 1 || r == 2 {
+                    let h_ov = (r_min - row_raw).max(row_raw - r_max).max(0.0) / r_max.max(1e-4);
+                    if h_ov > sub_overshoot {
+                        sub_overshoot = h_ov;
+                    }
+                }
+                if r == 1 {
+                    s00 = p1;
+                    s01 = p2;
+                } else if r == 2 {
+                    s10 = p1;
+                    s11 = p2;
+                }
+                rows[r] = row_raw.clamp(r_min, r_max);
+            }
+            let c_min = s00.min(s01).min(s10).min(s11);
+            let c_max = s00.max(s01).max(s10).max(s11);
+            let bi = (1.0 - fy) * ((1.0 - fx) * s00 + fx * s01)
+                + fy * ((1.0 - fx) * s10 + fx * s11);
+            let cr_raw = Self::catmull_rom_4(rows[0], rows[1], rows[2], rows[3], fy);
+            let v_ov = (c_min - cr_raw).max(cr_raw - c_max).max(0.0) / c_max.max(1e-4);
+            if v_ov > sub_overshoot {
+                sub_overshoot = v_ov;
+            }
+            bi_vals[sub] = bi;
+            cr_vals[sub] = cr_raw.clamp(c_min, c_max);
+            if c_max > cell_c_max {
+                cell_c_max = c_max;
+            }
+            let ratio = c_max / c_min.max(1e-4);
+            if ratio > cell_max_ratio {
+                cell_max_ratio = ratio;
+            }
+            if sub_overshoot > cell_max_overshoot {
+                cell_max_overshoot = sub_overshoot;
+            }
+        }
+
+        let base_cr_w = smoothstep(0.025, 0.060, cell_c_max);
+        let cliff_damp = 1.0 - smoothstep(8.0, 14.0, cell_max_ratio);
+        let overshoot_damp = 1.0 - smoothstep(0.05, 0.25, cell_max_overshoot);
+        let cr_w = base_cr_w * cliff_damp * overshoot_damp;
+        let mut out = [0.0_f32; 4];
+        if cr_w <= 1e-4 {
+            out = bi_vals;
+        } else {
+            for sub in 0..4_usize {
+                out[sub] = bi_vals[sub] * (1.0 - cr_w) + cr_vals[sub] * cr_w;
+            }
+        }
+        Some(out)
+    }
+
     #[inline(always)]
     fn catmull_rom_weights(t: f32) -> [f32; 4] {
         let t2 = t * t;
@@ -406,7 +538,7 @@ impl<'a> FastRawWindow<'a> {
     /// while remaining mathematically equivalent to per-pixel sample_subplane_catmull_rom.
     #[inline]
     #[allow(clippy::too_many_arguments)]
-    fn load_block_8x8_subpx(
+    fn load_block_8x8_subpx_raw(
         &self,
         by: usize,
         bx: usize,
@@ -422,8 +554,9 @@ impl<'a> FastRawWindow<'a> {
         emp_g: f32,
         ref_blk: &[f32; 64],
         alt_blk: &mut [f32; 64],
+        alt_peak_blk: &mut [f32; 64],
         dark_bilinear_only: bool,
-    ) -> usize {
+    ) {
         let spy_base_f = by as f32 + dy_f;
         let spx_base_f = bx as f32 + dx_f;
         let spy0 = spy_base_f.floor() as isize;
@@ -450,7 +583,6 @@ impl<'a> FastRawWindow<'a> {
             };
 
         if !interior {
-            let mut valid_px = 0_usize;
             for dy in 0..8 {
                 let spy_f = (by + dy) as f32 + dy_f;
                 for dx in 0..8 {
@@ -459,18 +591,17 @@ impl<'a> FastRawWindow<'a> {
                     if let Some((vn, c_max)) =
                         self.sample_subplane_catmull_rom(spy_f, spx_f, oy, ox, sub_idx, sh, sw, h, w)
                     {
-                        if c_max >= 0.92 {
-                            alt_blk[idx] = ref_blk[idx];
-                        } else {
-                            alt_blk[idx] = vn * emp_g;
-                            valid_px += 1;
+                        alt_blk[idx] = vn * emp_g;
+                        if c_max > alt_peak_blk[idx] {
+                            alt_peak_blk[idx] = c_max;
                         }
                     } else {
                         alt_blk[idx] = ref_blk[idx];
+                        alt_peak_blk[idx] = 2.0;
                     }
                 }
             }
-            return valid_px;
+            return;
         }
 
         let blk = self.black[sub_idx];
@@ -480,7 +611,6 @@ impl<'a> FastRawWindow<'a> {
         let rx0_base = (x_min as usize) * 2 + ox;
 
         if dark_bilinear_only {
-            // Fast 9x9 bilinear window (shifted +1 from y_min/x_min) for deep read-noise blocks
             let mut p9 = [0.0_f32; 81];
             let ry_start = ry0_base + 2;
             let rx_start = rx0_base + 2;
@@ -506,7 +636,6 @@ impl<'a> FastRawWindow<'a> {
             }
             let omfx = 1.0 - fx;
             let omfy = 1.0 - fy;
-            let mut valid_px = 0_usize;
             for dy in 0..8 {
                 let r0 = dy * 9;
                 let r1 = r0 + 9;
@@ -517,19 +646,16 @@ impl<'a> FastRawWindow<'a> {
                     let s11 = p9[r1 + dx + 1];
                     let c_max = s00.max(s01).max(s10).max(s11);
                     let idx = dy * 8 + dx;
-                    if c_max >= 0.92 {
-                        alt_blk[idx] = ref_blk[idx];
-                    } else {
-                        let bi = omfy * (omfx * s00 + fx * s01) + fy * (omfx * s10 + fx * s11);
-                        alt_blk[idx] = bi * emp_g;
-                        valid_px += 1;
+                    let bi = omfy * (omfx * s00 + fx * s01) + fy * (omfx * s10 + fx * s11);
+                    alt_blk[idx] = bi * emp_g;
+                    if c_max > alt_peak_blk[idx] {
+                        alt_peak_blk[idx] = c_max;
                     }
                 }
             }
-            return valid_px;
+            return;
         }
 
-        // Load 11x11 patch once (121 pixels instead of 64 * 16 = 1024)
         let mut p11 = [0.0_f32; 121];
         match self.data {
             FastRawData::U16(s) => {
@@ -557,7 +683,6 @@ impl<'a> FastRawWindow<'a> {
         let omfx = 1.0 - fx;
         let omfy = 1.0 - fy;
 
-        // Separable horizontal 4-tap Catmull-Rom: 11 rows x 8 cols
         let mut h_rows = [0.0_f32; 88];
         for r in 0..11 {
             let src_r = r * 11;
@@ -570,8 +695,6 @@ impl<'a> FastRawWindow<'a> {
             }
         }
 
-        // Separable vertical 4-tap Catmull-Rom + central 2x2 [c_min, c_max] clamp
-        let mut valid_px = 0_usize;
         for dy in 0..8 {
             let p_r1 = (dy + 1) * 11;
             let p_r2 = (dy + 2) * 11;
@@ -586,34 +709,32 @@ impl<'a> FastRawWindow<'a> {
                 let s11 = p11[p_r2 + dx + 2];
                 let c_max = s00.max(s01).max(s10).max(s11);
                 let idx = dy * 8 + dx;
-                if c_max >= 0.92 {
-                    alt_blk[idx] = ref_blk[idx];
+                let bi = omfy * (omfx * s00 + fx * s01) + fy * (omfx * s10 + fx * s11);
+                let cr_w = smoothstep(0.025, 0.060, c_max);
+                let vn = if cr_w <= 1e-4 {
+                    bi
                 } else {
-                    let bi = omfy * (omfx * s00 + fx * s01) + fy * (omfx * s10 + fx * s11);
-                    let cr_w = smoothstep(0.025, 0.060, c_max);
-                    let vn = if cr_w <= 1e-4 {
-                        bi
-                    } else {
-                        let c_min = s00.min(s01).min(s10).min(s11);
-                        let cr = (wy[0] * h_rows[h_r0 + dx]
-                            + wy[1] * h_rows[h_r1 + dx]
-                            + wy[2] * h_rows[h_r2 + dx]
-                            + wy[3] * h_rows[h_r3 + dx])
-                            .clamp(c_min, c_max);
-                        bi * (1.0 - cr_w) + cr * cr_w
-                    };
-                    alt_blk[idx] = vn * emp_g;
-                    valid_px += 1;
+                    let c_min = s00.min(s01).min(s10).min(s11);
+                    let cr = (wy[0] * h_rows[h_r0 + dx]
+                        + wy[1] * h_rows[h_r1 + dx]
+                        + wy[2] * h_rows[h_r2 + dx]
+                        + wy[3] * h_rows[h_r3 + dx])
+                        .clamp(c_min, c_max);
+                    bi * (1.0 - cr_w) + cr * cr_w
+                };
+                alt_blk[idx] = vn * emp_g;
+                if c_max > alt_peak_blk[idx] {
+                    alt_peak_blk[idx] = c_max;
                 }
             }
         }
-        valid_px
     }
 
-    /// Round 114: Block-level integer-shift 8x8 loader hoisting bounds & FastRawData dispatch.
+    /// Round 114 / Round 163: Block-level integer-shift 8x8 loader writing raw peak into alt_peak_blk
+    /// so all 4 Bayer subplanes share a unified soft-saturation ramp (zero intra-block cliff/ringing).
     #[inline]
     #[allow(clippy::too_many_arguments)]
-    fn load_block_8x8_int(
+    fn load_block_8x8_int_raw(
         &self,
         by: usize,
         bx: usize,
@@ -627,7 +748,8 @@ impl<'a> FastRawWindow<'a> {
         emp_g: f32,
         ref_blk: &[f32; 64],
         alt_blk: &mut [f32; 64],
-    ) -> usize {
+        alt_peak_blk: &mut [f32; 64],
+    ) {
         let sy0 = (by * 2 + oy) as isize + dy_h * 2;
         let sx0 = (bx * 2 + ox) as isize + dx_h * 2;
         let sy7 = sy0 + 14;
@@ -639,7 +761,6 @@ impl<'a> FastRawWindow<'a> {
             && (sx7 as usize) < w;
 
         if !interior {
-            let mut valid_px = 0_usize;
             for dy in 0..8 {
                 let sy = sy0 + (dy as isize) * 2;
                 for dx in 0..8 {
@@ -647,18 +768,17 @@ impl<'a> FastRawWindow<'a> {
                     let idx = dy * 8 + dx;
                     if sy < 0 || sy >= h as isize || sx < 0 || sx >= w as isize {
                         alt_blk[idx] = ref_blk[idx];
+                        alt_peak_blk[idx] = 2.0;
                         continue;
                     }
                     let vn = self.sample_norm(sy as usize, sx as usize, sub_idx);
-                    if vn >= 0.92 {
-                        alt_blk[idx] = ref_blk[idx];
-                    } else {
-                        alt_blk[idx] = vn * emp_g;
-                        valid_px += 1;
+                    alt_blk[idx] = vn * emp_g;
+                    if vn > alt_peak_blk[idx] {
+                        alt_peak_blk[idx] = vn;
                     }
                 }
             }
-            return valid_px;
+            return;
         }
 
         let blk = self.black[sub_idx];
@@ -666,7 +786,6 @@ impl<'a> FastRawWindow<'a> {
         let stride_w = self.width;
         let ry0 = (sy0 as usize) - self.y_start;
         let rx0 = sx0 as usize;
-        let mut valid_px = 0_usize;
         match self.data {
             FastRawData::U16(s) => {
                 for dy in 0..8 {
@@ -675,11 +794,9 @@ impl<'a> FastRawWindow<'a> {
                     for dx in 0..8 {
                         let vn = (s[row_off + dx * 2] as f32 - blk) * inv;
                         let idx = dst_off + dx;
-                        if vn >= 0.92 {
-                            alt_blk[idx] = ref_blk[idx];
-                        } else {
-                            alt_blk[idx] = vn * emp_g;
-                            valid_px += 1;
+                        alt_blk[idx] = vn * emp_g;
+                        if vn > alt_peak_blk[idx] {
+                            alt_peak_blk[idx] = vn;
                         }
                     }
                 }
@@ -691,17 +808,14 @@ impl<'a> FastRawWindow<'a> {
                     for dx in 0..8 {
                         let vn = (s[row_off + dx * 2] - blk) * inv;
                         let idx = dst_off + dx;
-                        if vn >= 0.92 {
-                            alt_blk[idx] = ref_blk[idx];
-                        } else {
-                            alt_blk[idx] = vn * emp_g;
-                            valid_px += 1;
+                        alt_blk[idx] = vn * emp_g;
+                        if vn > alt_peak_blk[idx] {
+                            alt_peak_blk[idx] = vn;
                         }
                     }
                 }
             }
         }
-        valid_px
     }
 }
 
@@ -1028,6 +1142,22 @@ impl FrameRole {
     }
 }
 
+/// Round 170 (Stage 1): Per-lamp isolated highlight object alignment in half-res coordinates.
+/// Immune to 99% pitch-black ceiling noise, optical bloom dilation, and 64x64 tile shear.
+#[derive(Clone, Debug)]
+pub(crate) struct HighlightBlobShift {
+    /// Core bounding box in half-res coordinates (inclusive-exclusive).
+    pub(crate) y0: usize,
+    pub(crate) y1: usize,
+    pub(crate) x0: usize,
+    pub(crate) x1: usize,
+    /// Exact sub-pixel shift in half-res coordinates (sensor shift = 2*dy, 2*dx).
+    pub(crate) dy: f32,
+    pub(crate) dx: f32,
+    /// Normalized cross-correlation confidence in [0.55, 1.0].
+    pub(crate) conf: f32,
+}
+
 pub(crate) struct TileAlignment {
     pub(crate) tiles_x: usize,
     pub(crate) tiles_y: usize,
@@ -1053,6 +1183,69 @@ pub(crate) struct TileAlignment {
     shadow_info_tiles: usize,
     /// Fraction of 0-EV saturated pixels (`ref_s0 != 0`) that align onto bright `-EV` pixels.
     pub(crate) highlight_silhouette_overlap: f32,
+    /// Round 170 (Stage 1): Object-level per-lamp shifts for isolated highlight blobs.
+    pub(crate) blob_shifts: Vec<HighlightBlobShift>,
+}
+
+impl TileAlignment {
+    /// Smoothly blends the dense tile shift field `(tile_dy, tile_dx, tile_conf)` with any
+    /// Stage-1 isolated highlight blob shift covering half-res coordinate `(py, px)`.
+    #[inline]
+    pub(crate) fn sample_shift_with_blobs(
+        &self,
+        py: f32,
+        px: f32,
+        tile_dy: f32,
+        tile_dx: f32,
+        tile_conf: f32,
+    ) -> (f32, f32, f32) {
+        if self.blob_shifts.is_empty() {
+            return (tile_dy, tile_dx, tile_conf);
+        }
+        const FEATHER: f32 = 4.0;
+        let mut best_w = 0.0_f32;
+        let mut best_dy = tile_dy;
+        let mut best_dx = tile_dx;
+        let mut best_conf = tile_conf;
+        for b in &self.blob_shifts {
+            let fy0 = b.y0 as f32 - FEATHER;
+            let fy1 = b.y1 as f32 + FEATHER;
+            let fx0 = b.x0 as f32 - FEATHER;
+            let fx1 = b.x1 as f32 + FEATHER;
+            if py < fy0 || py > fy1 || px < fx0 || px > fx1 {
+                continue;
+            }
+            let wy = if py < b.y0 as f32 {
+                smoothstep(fy0, b.y0 as f32, py)
+            } else if py > b.y1 as f32 {
+                1.0 - smoothstep(b.y1 as f32, fy1, py)
+            } else {
+                1.0
+            };
+            let wx = if px < b.x0 as f32 {
+                smoothstep(fx0, b.x0 as f32, px)
+            } else if px > b.x1 as f32 {
+                1.0 - smoothstep(b.x1 as f32, fx1, px)
+            } else {
+                1.0
+            };
+            let w = wy * wx;
+            if w > best_w {
+                best_w = w;
+                best_dy = b.dy;
+                best_dx = b.dx;
+                best_conf = b.conf;
+            }
+        }
+        if best_w > 1e-4 {
+            let dy = tile_dy * (1.0 - best_w) + best_dy * best_w;
+            let dx = tile_dx * (1.0 - best_w) + best_dx * best_w;
+            let c = tile_conf.max(best_conf * best_w);
+            (dy, dx, c)
+        } else {
+            (tile_dy, tile_dx, tile_conf)
+        }
+    }
 }
 
 fn smooth_3x3_box(src: &[f32], w: usize, h: usize) -> Vec<f32> {
@@ -1113,6 +1306,87 @@ pub(crate) fn compute_half_luma_sharpness(l0: &[f32], s0: &[u8], hw: usize, hh: 
     } else {
         0.0
     }
+}
+
+/// Round 168: Warps an already-aligned `-EV` frame's native `[0, 1]` half-res `(l0, s0)`
+/// into `0-EV` reference coordinates using its accepted `TileAlignment`.
+/// Enables chained bridge-EV alignment (`0 EV <- -4 EV <- -8 EV <- -12+ EV`) so every
+/// alignment step stays within ~4 EV of 10-bit SNR overlap and returns shifts directly
+/// in `0-EV` coordinates.
+fn warp_half_luma_to_ref(
+    src_l0: &[f32],
+    src_s0: &[u8],
+    hw: usize,
+    hh: usize,
+    align: &TileAlignment,
+) -> (Vec<f32>, Vec<u8>) {
+    let mut dst_l0 = vec![0.0_f32; hw * hh];
+    let mut dst_s0 = vec![0_u8; hw * hh];
+    let ts = align.tile_size.max(1) as f32;
+    let tx_max = align.tiles_x.saturating_sub(1);
+    let ty_max = align.tiles_y.saturating_sub(1);
+    let max_x = hw.saturating_sub(1) as f32;
+    let max_y = hh.saturating_sub(1) as f32;
+
+    dst_l0
+        .par_chunks_mut(hw)
+        .zip(dst_s0.par_chunks_mut(hw))
+        .enumerate()
+        .for_each(|(hy, (l_row, s_row))| {
+            let fy_t = ((hy as f32 + 0.5) / ts - 0.5).clamp(0.0, ty_max as f32);
+            let ty0 = fy_t.floor() as usize;
+            let ty1 = (ty0 + 1).min(ty_max);
+            let wy = fy_t - ty0 as f32;
+            let row0 = ty0 * align.tiles_x;
+            let row1 = ty1 * align.tiles_x;
+
+            for hx in 0..hw {
+                let fx_t = ((hx as f32 + 0.5) / ts - 0.5).clamp(0.0, tx_max as f32);
+                let tx0 = fx_t.floor() as usize;
+                let tx1 = (tx0 + 1).min(tx_max);
+                let wx = fx_t - tx0 as f32;
+
+                let s00 = align.shifts_f[row0 + tx0];
+                let s01 = align.shifts_f[row0 + tx1];
+                let s10 = align.shifts_f[row1 + tx0];
+                let s11 = align.shifts_f[row1 + tx1];
+                let tile_dy = (s00.0 * (1.0 - wx) + s01.0 * wx) * (1.0 - wy)
+                    + (s10.0 * (1.0 - wx) + s11.0 * wx) * wy;
+                let tile_dx = (s00.1 * (1.0 - wx) + s01.1 * wx) * (1.0 - wy)
+                    + (s10.1 * (1.0 - wx) + s11.1 * wx) * wy;
+                let (dy, dx, _) = align.sample_shift_with_blobs(
+                    hy as f32,
+                    hx as f32,
+                    tile_dy,
+                    tile_dx,
+                    1.0,
+                );
+
+                let ay = hy as f32 + dy;
+                let ax = hx as f32 + dx;
+                if ay < 0.0 || ax < 0.0 || ay > max_y || ax > max_x {
+                    l_row[hx] = 0.0;
+                    s_row[hx] = 1;
+                    continue;
+                }
+                let y0 = ay.floor() as usize;
+                let x0 = ax.floor() as usize;
+                let y1 = (y0 + 1).min(hh - 1);
+                let x1 = (x0 + 1).min(hw - 1);
+                let fy = ay - y0 as f32;
+                let fx = ax - x0 as f32;
+                let v00 = src_l0[y0 * hw + x0];
+                let v01 = src_l0[y0 * hw + x1];
+                let v10 = src_l0[y1 * hw + x0];
+                let v11 = src_l0[y1 * hw + x1];
+                l_row[hx] = (v00 * (1.0 - fx) + v01 * fx) * (1.0 - fy)
+                    + (v10 * (1.0 - fx) + v11 * fx) * fy;
+                let sy = ay.round().clamp(0.0, max_y) as usize;
+                let sx = ax.round().clamp(0.0, max_x) as usize;
+                s_row[hx] = src_s0[sy * hw + sx];
+            }
+        });
+    (dst_l0, dst_s0)
 }
 
 pub(crate) struct RefAlignPyramid {
@@ -1303,10 +1577,13 @@ pub(crate) fn align_half_luma_pyramid(
             let mut best_g3_dy = 0_isize;
             let mut best_g3_dx = 0_isize;
             let mut best_g3_err = f32::MAX;
+            let deep_hl_focus = is_minus_ev && gain_to_ref >= 8.0;
             for dy in -search3..=search3 {
                 for dx in -search3..=search3 {
                     let mut sum = 0.0_f32;
                     let mut cnt = 0_usize;
+                    let mut hl_sum = 0.0_f32;
+                    let mut hl_cnt = 0_usize;
                     let mut in_bounds_cnt = 0_usize;
                     for y in m3y..h3.saturating_sub(m3y) {
                         let ay = y as isize + dy;
@@ -1325,23 +1602,34 @@ pub(crate) fn align_half_luma_pyramid(
                             if !is_minus_ev && alt_s3[ayu * w3 + axu] != 0 {
                                 continue;
                             }
+                            let ref_v = ref_l3[y * w3 + x];
                             let alt_v = if is_minus_ev {
                                 (alt_l3[ayu * w3 + axu] * coarse_gain_corr).min(1.0)
                             } else {
                                 alt_l3[ayu * w3 + axu] * coarse_gain_corr
                             };
-                            sum += (ref_l3[y * w3 + x] - alt_v).abs().min(coarse_robust_cap);
+                            let diff = (ref_v - alt_v).abs().min(coarse_robust_cap);
+                            sum += diff;
                             cnt += 1;
                             in_bounds_cnt += 1;
+                            if deep_hl_focus && (ref_v >= 0.18 || alt_v >= 0.18) {
+                                hl_sum += diff;
+                                hl_cnt += 1;
+                            }
                         }
                     }
                     if in_bounds_cnt >= 4 && cnt >= 4 {
+                        let use_hl = deep_hl_focus && hl_cnt >= 4 && hl_cnt * 5 <= cnt;
                         let shift_prior = if is_minus_ev {
                             0.00012 * ((dy.abs() + dx.abs()) as f32)
                         } else {
                             0.0
                         };
-                        let err = sum / cnt as f32 + shift_prior;
+                        let err = if use_hl {
+                            hl_sum / hl_cnt as f32 + shift_prior
+                        } else {
+                            sum / cnt as f32 + shift_prior
+                        };
                         if err < best_g3_err {
                             best_g3_err = err;
                             best_g3_dy = dy;
@@ -1362,12 +1650,15 @@ pub(crate) fn align_half_luma_pyramid(
     let margin_y = (h2 / 16).clamp(1, 8);
     let margin_x = (w2 / 16).clamp(1, 8);
 
+    let deep_hl_focus = is_minus_ev && gain_to_ref >= 8.0;
     for ddy in -search2..=search2 {
         let dy = init_g2_dy + ddy;
         for ddx in -search2..=search2 {
             let dx = init_g2_dx + ddx;
             let mut sum = 0.0_f32;
             let mut cnt = 0_usize;
+            let mut hl_sum = 0.0_f32;
+            let mut hl_cnt = 0_usize;
             let mut in_bounds_cnt = 0_usize;
             for y in margin_y..h2.saturating_sub(margin_y) {
                 let ay = y as isize + dy;
@@ -1388,23 +1679,34 @@ pub(crate) fn align_half_luma_pyramid(
                     if !is_minus_ev && alt_s2[ayu * w2 + axu] != 0 {
                         continue;
                     }
+                    let ref_v = ref_l2[y * w2 + x];
                     let alt_v = if is_minus_ev {
                         (alt_l2[ayu * w2 + axu] * coarse_gain_corr).min(1.0)
                     } else {
                         alt_l2[ayu * w2 + axu] * coarse_gain_corr
                     };
-                    sum += (ref_l2[y * w2 + x] - alt_v).abs().min(coarse_robust_cap);
+                    let diff = (ref_v - alt_v).abs().min(coarse_robust_cap);
+                    sum += diff;
                     cnt += 1;
                     in_bounds_cnt += 1;
+                    if deep_hl_focus && (ref_v >= 0.18 || alt_v >= 0.18) {
+                        hl_sum += diff;
+                        hl_cnt += 1;
+                    }
                 }
             }
             if in_bounds_cnt >= 4 && cnt >= 4 {
+                let use_hl = deep_hl_focus && hl_cnt >= 8 && hl_cnt * 5 <= cnt;
                 let shift_prior = if is_minus_ev {
                     0.00015 * ((dy.abs() + dx.abs()) as f32)
                 } else {
                     0.0
                 };
-                let err = sum / cnt as f32 + shift_prior;
+                let err = if use_hl {
+                    hl_sum / hl_cnt as f32 + shift_prior
+                } else {
+                    sum / cnt as f32 + shift_prior
+                };
                 if err < best_gerr {
                     best_gerr = err;
                     best_gdy = dy;
@@ -1428,7 +1730,13 @@ pub(crate) fn align_half_luma_pyramid(
             let dx = init_g1_dx + ddx;
             let mut sum = 0.0_f32;
             let mut cnt = 0_usize;
-            let step = ((h1 / 48).max(1)).min(4);
+            let mut hl_sum = 0.0_f32;
+            let mut hl_cnt = 0_usize;
+            let step = if deep_hl_focus {
+                ((h1 / 96).max(1)).min(2)
+            } else {
+                ((h1 / 48).max(1)).min(4)
+            };
             let mut y = m1y;
             while y < h1.saturating_sub(m1y) {
                 let ay = y as isize + dy;
@@ -1443,15 +1751,19 @@ pub(crate) fn align_half_luma_pyramid(
                             let ayu = ay as usize;
                             let axu = ax as usize;
                             if is_minus_ev || alt_s1[ayu * w1 + axu] == 0 {
+                                let ref_v = ref_l1[y * w1 + x];
                                 let alt_v = if is_minus_ev {
                                     (alt_l1[ayu * w1 + axu] * coarse_gain_corr).min(1.0)
                                 } else {
                                     alt_l1[ayu * w1 + axu] * coarse_gain_corr
                                 };
-                                sum += (ref_l1[y * w1 + x] - alt_v)
-                                    .abs()
-                                    .min(coarse_robust_cap);
+                                let diff = (ref_v - alt_v).abs().min(coarse_robust_cap);
+                                sum += diff;
                                 cnt += 1;
+                                if deep_hl_focus && (ref_v >= 0.18 || alt_v >= 0.18) {
+                                    hl_sum += diff;
+                                    hl_cnt += 1;
+                                }
                             }
                         }
                     }
@@ -1460,12 +1772,17 @@ pub(crate) fn align_half_luma_pyramid(
                 y += step;
             }
             if cnt >= 8 {
+                let use_hl = deep_hl_focus && hl_cnt >= 8 && hl_cnt * 5 <= cnt;
                 let shift_prior = if is_minus_ev {
                     0.00005 * ((dy.abs() + dx.abs()) as f32)
                 } else {
                     0.0
                 };
-                let err = sum / cnt as f32 + shift_prior;
+                let err = if use_hl {
+                    hl_sum / hl_cnt as f32 + shift_prior
+                } else {
+                    sum / cnt as f32 + shift_prior
+                };
                 if err < best_g1_err {
                     best_g1_err = err;
                     g1_dy = dy;
@@ -2405,6 +2722,292 @@ pub(crate) fn align_half_luma_pyramid(
         }
     }
 
+    // Round 170 (Stage 1): Object-level independent registration for isolated highlight blobs.
+    // Extracts 4-connected highlight components (area <= 12% of frame, top-32) and aligns each
+    // lamp independently via bloom-immune normalized cross-correlation (NCC) in +-12 half-res px
+    // (+-24 sensor px) with parabolic sub-pixel refinement. Completely bypasses pitch-black
+    // ceiling noise, 3x3 median erasure, and 64x64 tile shear across 4/8/10/12+ EV.
+    let mut blob_shifts: Vec<HighlightBlobShift> = Vec::new();
+    if is_minus_ev && gain_to_ref >= 4.0 && hw >= 16 && hh >= 16 {
+        let total_px = hw * hh;
+        let max_blob_area = (total_px * 12) / 100;
+        let mut visited = vec![0_u8; total_px];
+        let mut queue: Vec<usize> = Vec::new();
+        let mut raw_blobs: Vec<(usize, usize, usize, usize, usize)> = Vec::new();
+
+        for start in 0..total_px {
+            if visited[start] != 0 {
+                continue;
+            }
+            if ref_s0[start] == 0 && ref_l0[start] < 0.82 {
+                continue;
+            }
+            visited[start] = 1;
+            queue.clear();
+            queue.push(start);
+            let mut head = 0_usize;
+            let sy = start / hw;
+            let sx = start % hw;
+            let (mut by0, mut by1, mut bx0, mut bx1) = (sy, sy + 1, sx, sx + 1);
+            let mut area = 0_usize;
+            while head < queue.len() {
+                let idx = queue[head];
+                head += 1;
+                area += 1;
+                let cy = idx / hw;
+                let cx = idx % hw;
+                if cy < by0 { by0 = cy; }
+                if cy + 1 > by1 { by1 = cy + 1; }
+                if cx < bx0 { bx0 = cx; }
+                if cx + 1 > bx1 { bx1 = cx + 1; }
+                if cy > 0 {
+                    let nb = idx - hw;
+                    if visited[nb] == 0 && (ref_s0[nb] != 0 || ref_l0[nb] >= 0.82) {
+                        visited[nb] = 1;
+                        queue.push(nb);
+                    }
+                }
+                if cy + 1 < hh {
+                    let nb = idx + hw;
+                    if visited[nb] == 0 && (ref_s0[nb] != 0 || ref_l0[nb] >= 0.82) {
+                        visited[nb] = 1;
+                        queue.push(nb);
+                    }
+                }
+                if cx > 0 {
+                    let nb = idx - 1;
+                    if visited[nb] == 0 && (ref_s0[nb] != 0 || ref_l0[nb] >= 0.82) {
+                        visited[nb] = 1;
+                        queue.push(nb);
+                    }
+                }
+                if cx + 1 < hw {
+                    let nb = idx + 1;
+                    if visited[nb] == 0 && (ref_s0[nb] != 0 || ref_l0[nb] >= 0.82) {
+                        visited[nb] = 1;
+                        queue.push(nb);
+                    }
+                }
+            }
+            let bw = bx1 - bx0;
+            let bh = by1 - by0;
+            if bw >= 4 && bh >= 4 && area >= 12 && area <= max_blob_area {
+                raw_blobs.push((area, by0, by1, bx0, bx1));
+            }
+        }
+
+        // Keep top-32 largest isolated highlight blobs so runtime stays < 3 ms
+        raw_blobs.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+        raw_blobs.truncate(32);
+
+        for &(_area, by0, by1, bx0, bx1) in &raw_blobs {
+            // Prior shift: median of existing tile shifts overlapping this blob
+            let ty0 = (by0 / tile_size).min(tiles_y - 1);
+            let ty1 = ((by1 - 1) / tile_size).min(tiles_y - 1);
+            let tx0 = (bx0 / tile_size).min(tiles_x - 1);
+            let tx1 = ((bx1 - 1) / tile_size).min(tiles_x - 1);
+            let mut p_dys: Vec<isize> = Vec::new();
+            let mut p_dxs: Vec<isize> = Vec::new();
+            for ty in ty0..=ty1 {
+                for tx in tx0..=tx1 {
+                    let tid = ty * tiles_x + tx;
+                    if confidences[tid] >= 0.35 {
+                        p_dys.push(shifts[tid].0);
+                        p_dxs.push(shifts[tid].1);
+                    }
+                }
+            }
+            let (prior_dy, prior_dx) = if !p_dys.is_empty() {
+                p_dys.sort_unstable();
+                p_dxs.sort_unstable();
+                (p_dys[p_dys.len() / 2], p_dxs[p_dxs.len() / 2])
+            } else {
+                (base_dy, base_dx)
+            };
+
+            let pad = 8_usize;
+            let ry0 = by0.saturating_sub(pad);
+            let ry1 = (by1 + pad).min(hh);
+            let rx0 = bx0.saturating_sub(pad);
+            let rx1 = (bx1 + pad).min(hw);
+            let roi_h = ry1 - ry0;
+            let roi_w = rx1 - rx0;
+            if roi_h < 6 || roi_w < 6 {
+                continue;
+            }
+            let step_px = if roi_h * roi_w > 16384 { 2_usize } else { 1_usize };
+
+            // Precompute FULL-ROI soft reference silhouette (INCLUDING dark pad border!)
+            // Including the dark border prevents a dark/PWM-OFF blob from jumping onto a
+            // larger neighboring highlight and scoring a fake 1.0 NCC.
+            let mut ref_pts: Vec<(usize, usize, f32)> = Vec::new();
+            let mut ref_sq_sum = 0.0_f64;
+            let mut ref_core_cnt = 0_usize;
+            let mut y = ry0;
+            while y < ry1 {
+                let row = y * hw;
+                let mut x = rx0;
+                while x < rx1 {
+                    let rv = if ref_s0[row + x] != 0 { 1.0_f32 } else { ref_l0[row + x] };
+                    let rw = smoothstep(0.15, 0.85, rv);
+                    ref_pts.push((y, x, rw));
+                    ref_sq_sum += (rw * rw) as f64;
+                    if rv >= 0.82 {
+                        ref_core_cnt += 1;
+                    }
+                    x += step_px;
+                }
+                y += step_px;
+            }
+            if ref_core_cnt < 8 || ref_sq_sum < 1e-3 {
+                continue;
+            }
+
+            let eval_ncc = |dy: isize, dx: isize| -> (f32, f32) {
+                let mut dot = 0.0_f64;
+                let mut alt_sq = 0.0_f64;
+                let mut alt_bright = 0_usize;
+                for &(py, px, rw) in &ref_pts {
+                    let ay = py as isize + dy;
+                    let ax = px as isize + dx;
+                    if ay >= 0 && ay < hh as isize && ax >= 0 && ax < hw as isize {
+                        let aidx = ay as usize * hw + ax as usize;
+                        let av = (alt_l0[aidx] * luma_gain_corr).min(1.0);
+                        let aw = smoothstep(0.15, 0.85, av);
+                        dot += (rw * aw) as f64;
+                        alt_sq += (aw * aw) as f64;
+                        if rw >= 0.80 && av >= 0.55 {
+                            alt_bright += 1;
+                        }
+                    }
+                }
+                if alt_sq < 1e-3 {
+                    return (0.0, 0.0);
+                }
+                let ncc = (dot / (ref_sq_sum * alt_sq).sqrt()).clamp(0.0, 1.0) as f32;
+                let bright_frac = alt_bright as f32 / ref_core_cnt.max(1) as f32;
+                (ncc, bright_frac)
+            };
+
+            // Stage A: coarse stride-2 search scaled to frame size (up to +-12 half-res px = +-24 sensor px)
+            let search_r: isize = ((hw.min(hh) / 16) as isize).clamp(4, 12);
+            let mut c_best_dy = prior_dy;
+            let mut c_best_dx = prior_dx;
+            let mut c_best_score = -1.0_f32;
+            let mut ddy = -search_r;
+            while ddy <= search_r {
+                let mut ddx = -search_r;
+                while ddx <= search_r {
+                    let (ncc, bfrac) = eval_ncc(prior_dy + ddy, prior_dx + ddx);
+                    // Tiny distance tie-breaker so flat plateaus stay centered
+                    let score = ncc - 0.0005 * ((ddy.abs() + ddx.abs()) as f32);
+                    if bfrac >= 0.08 && score > c_best_score {
+                        c_best_score = score;
+                        c_best_dy = prior_dy + ddy;
+                        c_best_dx = prior_dx + ddx;
+                    }
+                    ddx += 2;
+                }
+                ddy += 2;
+            }
+            if c_best_score < 0.45 {
+                continue;
+            }
+
+            // Stage B: fine 3x3 stride-1 search around coarse winner
+            let mut f_best_dy = c_best_dy;
+            let mut f_best_dx = c_best_dx;
+            let mut f_best_ncc = 0.0_f32;
+            let mut f_best_bfrac = 0.0_f32;
+            let mut f_best_score = -1.0_f32;
+            for oy in -1_isize..=1 {
+                for ox in -1_isize..=1 {
+                    let dy = c_best_dy + oy;
+                    let dx = c_best_dx + ox;
+                    let (ncc, bfrac) = eval_ncc(dy, dx);
+                    let score = ncc
+                        - 0.0002 * (((dy - prior_dy).abs() + (dx - prior_dx).abs()) as f32);
+                    if bfrac >= 0.08 && score > f_best_score {
+                        f_best_score = score;
+                        f_best_ncc = ncc;
+                        f_best_bfrac = bfrac;
+                        f_best_dy = dy;
+                        f_best_dx = dx;
+                    }
+                }
+            }
+            // Reject PWM-OFF LEDs or missing/unmatched objects
+            if f_best_ncc < 0.55 || f_best_bfrac < 0.08 {
+                continue;
+            }
+
+            // 1D parabolic sub-pixel refinement on NCC peak
+            let (ncc_ym, _) = eval_ncc(f_best_dy - 1, f_best_dx);
+            let (ncc_yp, _) = eval_ncc(f_best_dy + 1, f_best_dx);
+            let (ncc_xm, _) = eval_ncc(f_best_dy, f_best_dx - 1);
+            let (ncc_xp, _) = eval_ncc(f_best_dy, f_best_dx + 1);
+            let denom_y = 2.0 * (ncc_ym - 2.0 * f_best_ncc + ncc_yp);
+            let sub_dy = if denom_y < -1e-5 {
+                ((ncc_ym - ncc_yp) / denom_y).clamp(-0.48, 0.48)
+            } else {
+                0.0
+            };
+            let denom_x = 2.0 * (ncc_xm - 2.0 * f_best_ncc + ncc_xp);
+            let sub_dx = if denom_x < -1e-5 {
+                ((ncc_xm - ncc_xp) / denom_x).clamp(-0.48, 0.48)
+            } else {
+                0.0
+            };
+
+            let final_dy = f_best_dy as f32 + sub_dy;
+            let final_dx = f_best_dx as f32 + sub_dx;
+            let blob_conf = ((f_best_ncc - 0.35) / 0.60).clamp(0.55, 0.98);
+            blob_shifts.push(HighlightBlobShift {
+                y0: by0,
+                y1: by1,
+                x0: bx0,
+                x1: bx1,
+                dy: final_dy,
+                dx: final_dx,
+                conf: blob_conf,
+            });
+
+            // Also update covered tiles so good_info_tiles & bridge warping stay consistent
+            for ty in ty0..=ty1 {
+                for tx in tx0..=tx1 {
+                    let tid = ty * tiles_x + tx;
+                    shifts[tid] = (f_best_dy, f_best_dx);
+                    shifts_f[tid] = (final_dy, final_dx);
+                    if blob_conf > confidences[tid] {
+                        confidences[tid] = blob_conf;
+                    }
+                    is_info_flags[tid] = true;
+                }
+            }
+        }
+        if !blob_shifts.is_empty() && good_info_tiles == 0 {
+            good_info_tiles = blob_shifts.len();
+        }
+    }
+
+    let tmp_blob_align = TileAlignment {
+        tiles_x,
+        tiles_y,
+        tile_size,
+        shifts: Vec::new(),
+        shifts_f: Vec::new(),
+        confidences: Vec::new(),
+        tile_errs: Vec::new(),
+        is_info_flags: Vec::new(),
+        aligned_ratio: 0.0,
+        good_info_tiles: 0,
+        highlight_zone_ratio: 0.0,
+        shadow_zone_ratio: 0.0,
+        shadow_info_tiles: 0,
+        highlight_silhouette_overlap: 1.0,
+        blob_shifts,
+    };
+
     let highlight_silhouette_overlap = if is_minus_ev {
         let mut sat_total = 0_usize;
         let mut sat_matched = 0_usize;
@@ -2417,9 +3020,16 @@ pub(crate) fn align_half_luma_pyramid(
                 if ref_s0[y * hw + x] != 0 {
                     sat_total += 1;
                     let tx = (x / tile_size).min(tiles_x - 1);
-                    let (dy, dx) = shifts[ty * tiles_x + tx];
-                    let ay = y as isize + dy;
-                    let ax = x as isize + dx;
+                    let (t_dy, t_dx) = shifts[ty * tiles_x + tx];
+                    let (b_dy, b_dx, _) = tmp_blob_align.sample_shift_with_blobs(
+                        y as f32,
+                        x as f32,
+                        t_dy as f32,
+                        t_dx as f32,
+                        1.0,
+                    );
+                    let ay = y as isize + b_dy.round() as isize;
+                    let ax = x as isize + b_dx.round() as isize;
                     if ay >= 0 && ay < hh as isize && ax >= 0 && ax < hw as isize {
                         let av = (alt_l0[ay as usize * hw + ax as usize] * luma_gain_corr).min(1.0);
                         if av >= 0.62 {
@@ -2455,6 +3065,7 @@ pub(crate) fn align_half_luma_pyramid(
         shadow_zone_ratio,
         shadow_info_tiles,
         highlight_silhouette_overlap,
+        blob_shifts: tmp_blob_align.blob_shifts,
     }
 }
 
@@ -2696,9 +3307,9 @@ struct WolaStripScratch {
     local_raw_peak_sub: Vec<u8>,
     local_sat_cell: Vec<f32>,
     local_sat_smooth: Vec<f32>,
-    ref_plane: Vec<f32>,
-    acc_val: Vec<f32>,
-    acc_w: Vec<f32>,
+    ref_planes: [Vec<f32>; 4],
+    acc_vals: [Vec<f32>; 4],
+    acc_ws: [Vec<f32>; 4],
     strip_denoised: Vec<f32>,
     strip_raw_rec: Vec<f32>,
     strip_ch_snr: Vec<f32>,
@@ -2877,7 +3488,10 @@ fn run_streaming_wola_slab<R: RawFramePixels>(
                                     .max(local_raw_max[r_d + cx - 1])
                                     .max(local_raw_max[r_d + cx])
                                     .max(local_raw_max[r_d + cx + 1]);
-                                let dil_w = smoothstep(0.76, 0.90, nb_max);
+                                // Round 163: Only dilate highlight mask onto pixels already on the highlight
+                                // shoulder (c_val >= 0.42); dark pixels adjacent to bright lights must stay
+                                // on clean 0-EV instead of being forced into narrower/noisier -EV frames.
+                                let dil_w = smoothstep(0.76, 0.90, nb_max) * smoothstep(0.42, 0.70, c_val);
                                 if dil_w > 1e-4 {
                                     let lifted = c_val + dil_w * (nb_max * 0.93 - c_val).max(0.0);
                                     c_val.max(lifted)
@@ -2950,192 +3564,192 @@ fn run_streaming_wola_slab<R: RawFramePixels>(
             let local_raw_peak_sub = &scratch.local_raw_peak_sub;
             let local_sat_smooth = &scratch.local_sat_smooth;
 
-            let mut ref_blk = [0.0_f32; 64];
-            let mut alt_blk = [0.0_f32; 64];
-            let mut tmp_blk = [0.0_f32; 64];
-            let mut ref_dct = [0.0_f32; 64];
-            let mut alt_dct = [0.0_f32; 64];
-            let mut sum_dct = [0.0_f32; 64];
-            let mut wgt_dct = [0.0_f32; 64];
-            let mut out_blk = [0.0_f32; 64];
+            // Round 163: Joint 2x2 Bayer 4-subplane 8x8 DCT WOLA fusion.
+            // All 4 subplanes (R/Gr/Gb/B) share a unified soft saturation mask, unified valid_frac,
+            // and unified worst-case cross-channel Wiener weight `wk_joint`, plus a spatial Gibbs
+            // undershoot envelope clamp on `out_blk` so bright highlight steps never produce 1px
+            // black outlines or 16x16 rainbow/magenta/cyan monster blocks.
+            let joint_sw = cell_w;
+            let joint_sh = cell_h;
+            let joint_py_start = strip_y0 / 2;
+            let joint_py_end = ((strip_y1 + 1) / 2).min(joint_sh);
+            let mut joint_buf_y0 = joint_py_start;
+            let mut joint_buf_h = 0_usize;
+            let joint_wola_active = !active_views.is_empty() && joint_sw >= 8 && joint_sh >= 8 && joint_py_start < joint_py_end;
 
-            for sub_idx in 0..4_usize {
-                let oy = sub_idx / 2;
-                let ox = sub_idx % 2;
-                let sw = (w.saturating_sub(ox) + 1) / 2;
-                let sh = (h.saturating_sub(oy) + 1) / 2;
-                let py_start = strip_y0 / 2;
-                let py_end = ((strip_y1 + 1).saturating_sub(oy) / 2).min(sh);
-                if py_start >= py_end {
-                    continue;
-                }
-                let ref_inv = ref_inv_arr[sub_idx];
-                let ref_black = ref_black_arr[sub_idx];
-
-                if active_views.is_empty() || sw < 8 || sh < 8 {
-                    for py in py_start..py_end {
-                        let y = py * 2 + oy;
-                        let out_off = (y - strip_y0) * w;
-                        let src_off = y * w;
-                        for px in 0..sw {
-                            let x = px * 2 + ox;
-                            let v = (ref_f.sample_f32(src_off + x) - ref_black) * ref_inv;
-                            chunk[out_off + x] = v.clamp(-0.08, effective_headroom);
-                        }
-                    }
-                    continue;
-                }
-
-                let x_starts = &sub_x_starts[sub_idx];
-                let all_y = &sub_y_starts[sub_idx];
-                let first_idx = all_y.partition_point(|&by| by + 8 <= py_start);
+            if joint_wola_active {
+                let x_starts = &sub_x_starts[1]; // built for w / 2 == cell_w
+                let all_y = &sub_y_starts[2];    // built for h / 2 == cell_h
+                let first_idx = all_y.partition_point(|&by| by + 8 <= joint_py_start);
                 let mut last_idx = first_idx;
-                while last_idx < all_y.len() && all_y[last_idx] < py_end {
+                while last_idx < all_y.len() && all_y[last_idx] < joint_py_end {
                     last_idx += 1;
                 }
                 let overlap_y = &all_y[first_idx..last_idx];
-                let buf_y0 = overlap_y.first().copied().unwrap_or(py_start).min(py_start);
-                let buf_y1 = overlap_y
+                joint_buf_y0 = overlap_y.first().copied().unwrap_or(joint_py_start).min(joint_py_start);
+                let joint_buf_y1 = overlap_y
                     .last()
                     .map(|&b| b + 8)
-                    .unwrap_or(py_end)
-                    .max(py_end)
-                    .min(sh);
-                let buf_h = buf_y1 - buf_y0;
-                let plane_len = sw * buf_h;
+                    .unwrap_or(joint_py_end)
+                    .max(joint_py_end)
+                    .min(joint_sh);
+                joint_buf_h = joint_buf_y1 - joint_buf_y0;
+                let plane_len = joint_sw * joint_buf_h;
 
-                scratch.ref_plane.clear();
-                scratch.ref_plane.resize(plane_len, 0.0);
-                let ref_plane = &mut scratch.ref_plane;
-                for lpy in 0..buf_h {
-                    let y = (buf_y0 + lpy) * 2 + oy;
-                    let src_off = y * w;
-                    let p_off = lpy * sw;
-                    for px in 0..sw {
-                        let x = px * 2 + ox;
-                        ref_plane[p_off + px] = (ref_f.sample_f32(src_off + x) - ref_black) * ref_inv;
+                for c in 0..4_usize {
+                    let oy = c / 2;
+                    let ox = c % 2;
+                    let rb = ref_black_arr[c];
+                    let ri = ref_inv_arr[c];
+                    scratch.ref_planes[c].clear();
+                    scratch.ref_planes[c].resize(plane_len, 0.0);
+                    let rp = &mut scratch.ref_planes[c];
+                    for lpy in 0..joint_buf_h {
+                        let y = (joint_buf_y0 + lpy) * 2 + oy;
+                        let src_off = y * w;
+                        let p_off = lpy * joint_sw;
+                        for px in 0..joint_sw {
+                            let x = px * 2 + ox;
+                            rp[p_off + px] = (ref_f.sample_f32(src_off + x) - rb) * ri;
+                        }
                     }
+                    scratch.acc_vals[c].clear();
+                    scratch.acc_vals[c].resize(plane_len, 0.0);
+                    scratch.acc_ws[c].clear();
+                    scratch.acc_ws[c].resize(plane_len, 0.0);
                 }
-                scratch.acc_val.clear();
-                scratch.acc_val.resize(plane_len, 0.0);
-                scratch.acc_w.clear();
-                scratch.acc_w.resize(plane_len, 0.0);
-                let acc_val = &mut scratch.acc_val;
-                let acc_w = &mut scratch.acc_w;
+
+                let mut ref_blks = [[0.0_f32; 64]; 4];
+                let mut alt_blks = [[0.0_f32; 64]; 4];
+                let mut alt_peak_blk = [0.0_f32; 64];
+                let mut env_min = [[0.0_f32; 64]; 4];
+                let mut env_max = [[0.0_f32; 64]; 4];
+                let mut tmp_blk = [0.0_f32; 64];
+                let mut ref_dcts = [[0.0_f32; 64]; 4];
+                let mut alt_dcts = [[0.0_f32; 64]; 4];
+                let mut sum_dcts = [[0.0_f32; 64]; 4];
+                let mut wgt_dct = [0.0_f32; 64];
+                let mut out_blk = [0.0_f32; 64];
+
+                const C_FREQ_FLAT: [f32; 64] = [
+                    4.5, 3.0, 3.0, 2.2, 2.2, 2.2, 2.2, 2.2,
+                    3.0, 3.0, 2.2, 2.2, 2.2, 2.2, 2.2, 2.2,
+                    3.0, 2.2, 2.2, 2.2, 2.2, 2.2, 2.2, 2.2,
+                    2.2, 2.2, 2.2, 2.2, 2.2, 2.2, 2.2, 2.2,
+                    2.2, 2.2, 2.2, 2.2, 2.2, 2.2, 2.2, 2.2,
+                    2.2, 2.2, 2.2, 2.2, 2.2, 2.2, 2.2, 2.2,
+                    2.2, 2.2, 2.2, 2.2, 2.2, 2.2, 2.2, 2.2,
+                    2.2, 2.2, 2.2, 2.2, 2.2, 2.2, 2.2, 2.2,
+                ];
+                const C_FREQ_TEX: [f32; 64] = [
+                    4.5, 2.8, 2.4, 1.2, 1.0, 0.55, 0.55, 0.55,
+                    2.8, 2.4, 1.2, 1.0, 0.55, 0.55, 0.55, 0.55,
+                    2.4, 1.2, 1.0, 0.55, 0.55, 0.55, 0.55, 0.55,
+                    1.2, 1.0, 0.55, 0.55, 0.55, 0.55, 0.55, 0.55,
+                    1.0, 0.55, 0.55, 0.55, 0.55, 0.55, 0.55, 0.55,
+                    0.55, 0.55, 0.55, 0.55, 0.55, 0.55, 0.55, 0.55,
+                    0.55, 0.55, 0.55, 0.55, 0.55, 0.55, 0.55, 0.55,
+                    0.55, 0.55, 0.55, 0.55, 0.55, 0.55, 0.55, 0.55,
+                ];
+                const PLUS_HF_ROLLOFF_COMP: [f32; 64] = [
+                    0.00, 0.00, 0.35, 0.70, 0.85, 0.88, 0.88, 0.88,
+                    0.00, 0.35, 0.70, 0.85, 0.88, 0.88, 0.88, 0.88,
+                    0.35, 0.70, 0.85, 0.88, 0.88, 0.88, 0.88, 0.88,
+                    0.70, 0.85, 0.88, 0.88, 0.88, 0.88, 0.88, 0.88,
+                    0.85, 0.88, 0.88, 0.88, 0.88, 0.88, 0.88, 0.88,
+                    0.88, 0.88, 0.88, 0.88, 0.88, 0.88, 0.88, 0.88,
+                    0.88, 0.88, 0.88, 0.88, 0.88, 0.88, 0.88, 0.88,
+                    0.88, 0.88, 0.88, 0.88, 0.88, 0.88, 0.88, 0.88,
+                ];
+                const HF_MASK: [f32; 64] = [
+                    0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0, 1.0,
+                    0.0, 0.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0,
+                    0.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0,
+                    1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0,
+                    1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0,
+                    1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0,
+                    1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0,
+                    1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0,
+                ];
 
                 for &by in overlap_y {
                     let center_hy = (by + 4).min(hh.saturating_sub(1));
                     for &bx in x_starts {
                         let center_hx = (bx + 4).min(hw.saturating_sub(1));
 
-                        let mut ref_mean = 0.0_f32;
-                        let mut ref_unsat_cnt = 0_usize;
-                        // Round 118: Compute channel-shared 2x2 Bayer-cell max across the 8x8 block
-                        // so R/Gr/Gb/B subplanes agree 100% on +EV saturation gating and shadow luma anchoring.
+                        let mut ref_mean = [0.0_f32; 4];
+                        let mut ref_unsat_cnt = [0_usize; 4];
                         let mut cell_blk_max = 0.0_f32;
                         for dy in 0..8 {
-                            let p_off = (by - buf_y0 + dy) * sw + bx;
-                            let fy0 = (by + dy) * 2;
-                            let fy1 = (fy0 + 1).min(h - 1);
-                            let r0_off = fy0 * w;
-                            let r1_off = fy1 * w;
+                            let p_off = (by - joint_buf_y0 + dy) * joint_sw + bx;
+                            let row_off = dy * 8;
                             for dx in 0..8 {
-                                let v0 = ref_plane[p_off + dx];
-                                ref_blk[dy * 8 + dx] = v0;
-                                if v0 < 0.90 {
-                                    ref_mean += v0.max(0.0);
-                                    ref_unsat_cnt += 1;
+                                let idx = row_off + dx;
+                                let mut cmax = 0.0_f32;
+                                for c in 0..4_usize {
+                                    let v0 = scratch.ref_planes[c][p_off + dx];
+                                    ref_blks[c][idx] = v0;
+                                    env_min[c][idx] = v0;
+                                    env_max[c][idx] = v0;
+                                    if v0 < 0.90 {
+                                        ref_mean[c] += v0.max(0.0);
+                                        ref_unsat_cnt[c] += 1;
+                                    }
+                                    if v0 > cmax {
+                                        cmax = v0;
+                                    }
                                 }
-                                let fx0 = (bx + dx) * 2;
-                                let fx1 = (fx0 + 1).min(w - 1);
-                                let c00 = (ref_f.sample_f32(r0_off + fx0) - ref_black_arr[0]) * ref_inv_arr[0];
-                                let c01 = (ref_f.sample_f32(r0_off + fx1) - ref_black_arr[1]) * ref_inv_arr[1];
-                                let c10 = (ref_f.sample_f32(r1_off + fx0) - ref_black_arr[2]) * ref_inv_arr[2];
-                                let c11 = (ref_f.sample_f32(r1_off + fx1) - ref_black_arr[3]) * ref_inv_arr[3];
-                                let cmax = c00.max(c01).max(c10).max(c11);
                                 if cmax > cell_blk_max {
                                     cell_blk_max = cmax;
                                 }
                             }
                         }
-                        let mean_v0 = if ref_unsat_cnt > 0 {
-                            ref_mean / ref_unsat_cnt as f32
-                        } else {
-                            0.95
-                        };
-                        dct8x8_forward_fast(&ref_blk, &mut ref_dct);
-                        sum_dct.copy_from_slice(&ref_dct);
+
+                        let mut mean_v0 = [0.0_f32; 4];
+                        let mut ref_var = [0.0_f32; 4];
+                        let mut inv_ref_var = [0.0_f32; 4];
+                        let mut max_mean_v0 = 0.0_f32;
+                        for c in 0..4_usize {
+                            let mv = if ref_unsat_cnt[c] > 0 {
+                                ref_mean[c] / ref_unsat_cnt[c] as f32
+                            } else {
+                                0.95
+                            };
+                            mean_v0[c] = mv;
+                            if mv > max_mean_v0 {
+                                max_mean_v0 = mv;
+                            }
+                            let rv = (sigma_read_sq + shot_slope * mv.max(0.002)).max(1e-7);
+                            ref_var[c] = rv;
+                            inv_ref_var[c] = 1.0 / rv;
+                            dct8x8_forward_fast(&ref_blks[c], &mut ref_dcts[c]);
+                            sum_dcts[c].copy_from_slice(&ref_dcts[c]);
+                        }
                         wgt_dct.fill(1.0);
 
-                        let ref_var = (sigma_read_sq + shot_slope * mean_v0.max(0.002)).max(1e-7);
-                        let inv_ref_var = 1.0 / ref_var;
-                        // Round 118: Anchor shadow_blend & texture gate to both block mean and
-                        // 2x2-cell peak so dark-mode white text isn't misclassified as pure deep shadow.
-                        let eff_shadow_luma = mean_v0.max(0.35 * cell_blk_max);
+                        let eff_shadow_luma = max_mean_v0.max(0.35 * cell_blk_max);
                         let shadow_blend = 1.0 - smoothstep(0.04, 0.14, eff_shadow_luma);
                         let plus_ev_cap = 2.0 + 3.0 * shadow_blend;
                         let ref_read_std = sigma_read_sq.sqrt();
                         let shadow_tex_gate = smoothstep(
                             (2.0 * ref_read_std).max(0.008),
                             (5.5 * ref_read_std).max(0.028),
-                            mean_v0.max(0.5 * cell_blk_max),
+                            max_mean_v0.max(0.5 * cell_blk_max),
                         );
-                        let dark_bilinear_only = mean_v0 < 0.020 && cell_blk_max < 0.060;
+                        let dark_bilinear_only = max_mean_v0 < 0.020 && cell_blk_max < 0.060;
 
-                        // Round 111 + Round 114: Hoist reference-only tex_w[64] and c_k[64]
-                        // outside active_views (computed 1x per block instead of 5-6x) and make
-                        // the inner 0..64 Wiener fusion loops 100% branchless for SIMD vectorization.
-                        const C_FREQ_FLAT: [f32; 64] = [
-                            4.5, 3.0, 3.0, 2.2, 2.2, 2.2, 2.2, 2.2,
-                            3.0, 3.0, 2.2, 2.2, 2.2, 2.2, 2.2, 2.2,
-                            3.0, 2.2, 2.2, 2.2, 2.2, 2.2, 2.2, 2.2,
-                            2.2, 2.2, 2.2, 2.2, 2.2, 2.2, 2.2, 2.2,
-                            2.2, 2.2, 2.2, 2.2, 2.2, 2.2, 2.2, 2.2,
-                            2.2, 2.2, 2.2, 2.2, 2.2, 2.2, 2.2, 2.2,
-                            2.2, 2.2, 2.2, 2.2, 2.2, 2.2, 2.2, 2.2,
-                            2.2, 2.2, 2.2, 2.2, 2.2, 2.2, 2.2, 2.2,
-                        ];
-                        const C_FREQ_TEX: [f32; 64] = [
-                            4.5, 2.8, 2.4, 1.2, 1.0, 0.55, 0.55, 0.55,
-                            2.8, 2.4, 1.2, 1.0, 0.55, 0.55, 0.55, 0.55,
-                            2.4, 1.2, 1.0, 0.55, 0.55, 0.55, 0.55, 0.55,
-                            1.2, 1.0, 0.55, 0.55, 0.55, 0.55, 0.55, 0.55,
-                            1.0, 0.55, 0.55, 0.55, 0.55, 0.55, 0.55, 0.55,
-                            0.55, 0.55, 0.55, 0.55, 0.55, 0.55, 0.55, 0.55,
-                            0.55, 0.55, 0.55, 0.55, 0.55, 0.55, 0.55, 0.55,
-                            0.55, 0.55, 0.55, 0.55, 0.55, 0.55, 0.55, 0.55,
-                        ];
-                        const PLUS_HF_ROLLOFF_COMP: [f32; 64] = [
-                            0.00, 0.00, 0.35, 0.70, 0.85, 0.88, 0.88, 0.88,
-                            0.00, 0.35, 0.70, 0.85, 0.88, 0.88, 0.88, 0.88,
-                            0.35, 0.70, 0.85, 0.88, 0.88, 0.88, 0.88, 0.88,
-                            0.70, 0.85, 0.88, 0.88, 0.88, 0.88, 0.88, 0.88,
-                            0.85, 0.88, 0.88, 0.88, 0.88, 0.88, 0.88, 0.88,
-                            0.88, 0.88, 0.88, 0.88, 0.88, 0.88, 0.88, 0.88,
-                            0.88, 0.88, 0.88, 0.88, 0.88, 0.88, 0.88, 0.88,
-                            0.88, 0.88, 0.88, 0.88, 0.88, 0.88, 0.88, 0.88,
-                        ];
-                        const HF_MASK: [f32; 64] = [
-                            0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0, 1.0,
-                            0.0, 0.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0,
-                            0.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0,
-                            1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0,
-                            1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0,
-                            1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0,
-                            1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0,
-                            1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0,
-                        ];
-                        let mut ref_tex_w = [0.0_f32; 64];
                         let mut c_k_arr = C_FREQ_FLAT;
                         let mut plus_scale_arr = [1.0_f32; 64];
                         let mut hf_tex_arr = [0.0_f32; 64];
                         let block_has_tex = shadow_tex_gate > 1e-4;
                         if block_has_tex {
                             for k in 1..64 {
-                                let snr = ref_dct[k] * ref_dct[k] * inv_ref_var;
+                                let snr = (ref_dcts[0][k] * ref_dcts[0][k] * inv_ref_var[0])
+                                    .max(ref_dcts[1][k] * ref_dcts[1][k] * inv_ref_var[1])
+                                    .max(ref_dcts[2][k] * ref_dcts[2][k] * inv_ref_var[2])
+                                    .max(ref_dcts[3][k] * ref_dcts[3][k] * inv_ref_var[3]);
                                 let t = ((snr - 4.0) * (1.0 / 12.0)).clamp(0.0, 1.0);
                                 let tw = shadow_tex_gate * (t * t * (3.0 - 2.0 * t));
-                                ref_tex_w[k] = tw;
                                 c_k_arr[k] = C_FREQ_FLAT[k] + (C_FREQ_TEX[k] - C_FREQ_FLAT[k]) * tw;
                                 plus_scale_arr[k] = 1.0 - tw * PLUS_HF_ROLLOFF_COMP[k];
                                 hf_tex_arr[k] = tw * HF_MASK[k];
@@ -3150,8 +3764,6 @@ fn run_streaming_wola_slab<R: RawFramePixels>(
                             let ty = (center_hy / m.align.tile_size).min(m.align.tiles_y - 1);
                             let tx = (center_hx / m.align.tile_size).min(m.align.tiles_x - 1);
                             let tid = ty * m.align.tiles_x + tx;
-                            // Round 111 + Round 113: 4-tile bilinear interpolation for BOTH fusion conf
-                            // and shift at block center, eliminating 64x64px tile-boundary noise jumps.
                             let tsf = m.align.tile_size as f32;
                             let gy = ((center_hy as f32 + 0.5) / tsf - 0.5)
                                 .clamp(0.0, (m.align.tiles_y - 1) as f32);
@@ -3211,17 +3823,11 @@ fn run_streaming_wola_slab<R: RawFramePixels>(
                                 .max((dx_f - dx_f.round()).abs());
                             let use_subpx = subpx_frac > 0.04;
                             let view = af.view;
-                            let emp_g = m.empirical_gains[sub_idx];
-                            let g = emp_g;
-                            let is_plus_ev = g < 0.95;
+                            let g_frame = m.gain_to_ref.max(0.03);
+                            let is_plus_ev = g_frame < 0.95;
 
-                            // Round 118: Channel-shared +EV saturation gate.
-                            // Use the 2x2-cell maximum and frame-level gain_to_ref (identical across
-                            // R/Gr/Gb/B) so dark-mode bright text that clips in the +4EV bracket is
-                            // attenuated/skipped identically on all 4 Bayer subplanes—eliminating
-                            // intra-block hard >=0.92 DCT stitching ringing & cross-channel color blocks.
                             let plus_ev_sat_keep = if is_plus_ev {
-                                let predicted_alt_peak = cell_blk_max / m.gain_to_ref.max(0.03);
+                                let predicted_alt_peak = cell_blk_max / g_frame;
                                 let keep = 1.0 - smoothstep(0.55, 0.85, predicted_alt_peak);
                                 if keep <= 1e-3 {
                                     continue;
@@ -3231,43 +3837,85 @@ fn run_streaming_wola_slab<R: RawFramePixels>(
                                 1.0
                             };
 
-                            let valid_px = if use_subpx {
-                                view.load_block_8x8_subpx(
-                                    by, bx, dy_f, dx_f, oy, ox, sub_idx, sh, sw, h, w,
-                                    emp_g, &ref_blk, &mut alt_blk, dark_bilinear_only,
-                                )
-                            } else {
-                                view.load_block_8x8_int(
-                                    by, bx, dy_h, dx_h, oy, ox, sub_idx, h, w,
-                                    emp_g, &ref_blk, &mut alt_blk,
-                                )
-                            };
-                            if valid_px < 24 {
+                            alt_peak_blk.fill(0.0);
+                            for c in 0..4_usize {
+                                let oy = c / 2;
+                                let ox = c % 2;
+                                let emp_g = m.empirical_gains[c];
+                                if use_subpx {
+                                    view.load_block_8x8_subpx_raw(
+                                        by, bx, dy_f, dx_f, oy, ox, c, joint_sh, joint_sw, h, w,
+                                        emp_g, &ref_blks[c], &mut alt_blks[c], &mut alt_peak_blk, dark_bilinear_only,
+                                    );
+                                } else {
+                                    view.load_block_8x8_int_raw(
+                                        by, bx, dy_h, dx_h, oy, ox, c, h, w,
+                                        emp_g, &ref_blks[c], &mut alt_blks[c], &mut alt_peak_blk,
+                                    );
+                                }
+                            }
+
+                            // Unified 2x2-cell soft saturation ramp across all 4 Bayer subplanes.
+                            let mut valid_w_sum = 0.0_f32;
+                            for idx in 0..64 {
+                                let pk = alt_peak_blk[idx];
+                                if pk >= 0.94 {
+                                    for c in 0..4_usize {
+                                        alt_blks[c][idx] = ref_blks[c][idx];
+                                    }
+                                } else if pk > 0.84 {
+                                    let s = smoothstep(0.84, 0.94, pk);
+                                    let keep = 1.0 - s;
+                                    for c in 0..4_usize {
+                                        alt_blks[c][idx] = alt_blks[c][idx] * keep + ref_blks[c][idx] * s;
+                                    }
+                                    valid_w_sum += keep;
+                                } else {
+                                    valid_w_sum += 1.0;
+                                }
+                            }
+                            if valid_w_sum < 24.0 {
                                 continue;
                             }
-                            let valid_frac = valid_px as f32 * (1.0 / 64.0);
+                            let valid_frac = valid_w_sum * (1.0 / 64.0);
 
-                            dct8x8_forward_fast(&alt_blk, &mut alt_dct);
-
-                            let alt_var_scaled = (sigma_read_sq * g * g
-                                + shot_slope * g * mean_v0.max(0.002))
-                            .max(1e-7);
-                            let diff_var = ref_var + alt_var_scaled;
+                            let mut diff_var = [0.0_f32; 4];
+                            for c in 0..4_usize {
+                                dct8x8_forward_fast(&alt_blks[c], &mut alt_dcts[c]);
+                                let gc = m.empirical_gains[c];
+                                let alt_var_scaled = (sigma_read_sq * gc * gc
+                                    + shot_slope * gc * mean_v0[c].max(0.002))
+                                .max(1e-7);
+                                diff_var[c] = ref_var[c] + alt_var_scaled;
+                            }
 
                             let w_snr = if is_plus_ev {
-                                (1.0 / g.max(0.06)).powf(0.5 + 0.35 * shadow_blend).min(plus_ev_cap)
+                                (1.0 / g_frame.max(0.06)).powf(0.5 + 0.35 * shadow_blend).min(plus_ev_cap)
                             } else {
-                                (1.0 / g).clamp(0.12, 1.0)
+                                (1.0 / g_frame).clamp(0.12, 1.0)
                             };
                             let base_w = conf * valid_frac * w_snr * plus_ev_sat_keep;
 
+                            let mut dc_wk = 0.0_f32;
                             if !block_has_tex {
-                                // Pure branchless SIMD loop for deep shadows (zero tex_w overhead)
                                 for k in 0..64 {
-                                    let d = alt_dct[k] - ref_dct[k];
-                                    let c_var = C_FREQ_FLAT[k] * diff_var;
-                                    let wk = base_w * (c_var / (d * d + c_var));
-                                    sum_dct[k] += wk * alt_dct[k];
+                                    let cf = C_FREQ_FLAT[k];
+                                    let d0 = alt_dcts[0][k] - ref_dcts[0][k];
+                                    let d1 = alt_dcts[1][k] - ref_dcts[1][k];
+                                    let d2 = alt_dcts[2][k] - ref_dcts[2][k];
+                                    let d3 = alt_dcts[3][k] - ref_dcts[3][k];
+                                    let r2 = ((d0 * d0) / (cf * diff_var[0]))
+                                        .max((d1 * d1) / (cf * diff_var[1]))
+                                        .max((d2 * d2) / (cf * diff_var[2]))
+                                        .max((d3 * d3) / (cf * diff_var[3]));
+                                    let wk = base_w / (1.0 + r2);
+                                    if k == 0 {
+                                        dc_wk = wk;
+                                    }
+                                    sum_dcts[0][k] += wk * alt_dcts[0][k];
+                                    sum_dcts[1][k] += wk * alt_dcts[1][k];
+                                    sum_dcts[2][k] += wk * alt_dcts[2][k];
+                                    sum_dcts[3][k] += wk * alt_dcts[3][k];
                                     wgt_dct[k] += wk;
                                 }
                             } else {
@@ -3276,59 +3924,143 @@ fn run_streaming_wola_slab<R: RawFramePixels>(
                                     + w10_b * m.align.tile_errs[id10]
                                     + w11_b * m.align.tile_errs[id11];
                                 let hf_err_comp = 0.65 * smoothstep(0.015, 0.045, tile_err);
-                                if is_plus_ev {
-                                    for k in 0..64 {
-                                        let d = alt_dct[k] - ref_dct[k];
-                                        let c_var = c_k_arr[k] * diff_var;
-                                        let freq_scale = plus_scale_arr[k] * (1.0 - hf_tex_arr[k] * hf_err_comp);
-                                        let wk = base_w * freq_scale * (c_var / (d * d + c_var));
-                                        sum_dct[k] += wk * alt_dct[k];
-                                        wgt_dct[k] += wk;
+                                for k in 0..64 {
+                                    let cf = c_k_arr[k];
+                                    let d0 = alt_dcts[0][k] - ref_dcts[0][k];
+                                    let d1 = alt_dcts[1][k] - ref_dcts[1][k];
+                                    let d2 = alt_dcts[2][k] - ref_dcts[2][k];
+                                    let d3 = alt_dcts[3][k] - ref_dcts[3][k];
+                                    let r2 = ((d0 * d0) / (cf * diff_var[0]))
+                                        .max((d1 * d1) / (cf * diff_var[1]))
+                                        .max((d2 * d2) / (cf * diff_var[2]))
+                                        .max((d3 * d3) / (cf * diff_var[3]));
+                                    let freq_scale = if is_plus_ev {
+                                        plus_scale_arr[k] * (1.0 - hf_tex_arr[k] * hf_err_comp)
+                                    } else {
+                                        1.0 - hf_tex_arr[k] * hf_err_comp
+                                    };
+                                    let wk = (base_w * freq_scale) / (1.0 + r2);
+                                    if k == 0 {
+                                        dc_wk = wk;
                                     }
-                                } else {
-                                    for k in 0..64 {
-                                        let d = alt_dct[k] - ref_dct[k];
-                                        let c_var = c_k_arr[k] * diff_var;
-                                        let freq_scale = 1.0 - hf_tex_arr[k] * hf_err_comp;
-                                        let wk = base_w * freq_scale * (c_var / (d * d + c_var));
-                                        sum_dct[k] += wk * alt_dct[k];
-                                        wgt_dct[k] += wk;
+                                    sum_dcts[0][k] += wk * alt_dcts[0][k];
+                                    sum_dcts[1][k] += wk * alt_dcts[1][k];
+                                    sum_dcts[2][k] += wk * alt_dcts[2][k];
+                                    sum_dcts[3][k] += wk * alt_dcts[3][k];
+                                    wgt_dct[k] += wk;
+                                }
+                            }
+
+                            // Track spatial envelope from accepted frames (dc_wk > 0.12) to clamp
+                            // inverse-DCT Gibbs ringing without clipping valid temporal averaging.
+                            if cell_blk_max >= 0.35 && dc_wk > 0.12 {
+                                let accept_alpha = (dc_wk / (1.0 + dc_wk)).clamp(0.0, 1.0);
+                                for c in 0..4_usize {
+                                    for idx in 0..64 {
+                                        let av = ref_blks[c][idx] * (1.0 - accept_alpha)
+                                            + alt_blks[c][idx] * accept_alpha;
+                                        if av < env_min[c][idx] {
+                                            env_min[c][idx] = av;
+                                        }
+                                        if av > env_max[c][idx] {
+                                            env_max[c][idx] = av;
+                                        }
                                     }
                                 }
                             }
                         }
 
-                        for k in 0..64 {
-                            tmp_blk[k] = sum_dct[k] / wgt_dct[k].max(1e-6);
-                        }
-                        dct8x8_inverse_fast(&tmp_blk, &mut out_blk);
+                        let clamp_gibbs = cell_blk_max >= 0.35;
+                        for c in 0..4_usize {
+                            for k in 0..64 {
+                                tmp_blk[k] = sum_dcts[c][k] / wgt_dct[k].max(1e-6);
+                            }
+                            dct8x8_inverse_fast(&tmp_blk, &mut out_blk);
 
-                        for dy in 0..8 {
-                            let wy = win1d[dy];
-                            let p_off = (by - buf_y0 + dy) * sw + bx;
-                            for dx in 0..8 {
-                                let ww = wy * win1d[dx];
-                                acc_val[p_off + dx] += ww * out_blk[dy * 8 + dx];
-                                acc_w[p_off + dx] += ww;
+                            if clamp_gibbs {
+                                for idx in 0..64 {
+                                    let rv = ref_blks[c][idx];
+                                    let sig = (sigma_read_sq + shot_slope * rv.max(0.0)).sqrt();
+                                    let margin = (2.8 * sig).clamp(0.008, 0.06);
+                                    let mut lo = env_min[c][idx] - margin;
+                                    if cell_blk_max >= 0.50 && rv >= -0.005 {
+                                        lo = lo.max(0.0);
+                                    }
+                                    let hi = env_max[c][idx] + margin;
+                                    out_blk[idx] = out_blk[idx].clamp(lo, hi);
+                                }
+                            }
+
+                            let acc_v = &mut scratch.acc_vals[c];
+                            let acc_w = &mut scratch.acc_ws[c];
+                            for dy in 0..8 {
+                                let wy = win1d[dy];
+                                let p_off = (by - joint_buf_y0 + dy) * joint_sw + bx;
+                                for dx in 0..8 {
+                                    let ww = wy * win1d[dx];
+                                    acc_v[p_off + dx] += ww * out_blk[dy * 8 + dx];
+                                    acc_w[p_off + dx] += ww;
+                                }
                             }
                         }
                     }
                 }
+            }
+
+            for sub_idx in 0..4_usize {
+                let oy = sub_idx / 2;
+                let ox = sub_idx % 2;
+                let sw = (w.saturating_sub(ox) + 1) / 2;
+                let sh = (h.saturating_sub(oy) + 1) / 2;
+                let py_start = strip_y0 / 2;
+                let py_end = ((strip_y1 + 1).saturating_sub(oy) / 2).min(sh);
+                if py_start >= py_end {
+                    continue;
+                }
+                let ref_inv = ref_inv_arr[sub_idx];
+                let ref_black = ref_black_arr[sub_idx];
+
+                if !joint_wola_active {
+                    for py in py_start..py_end {
+                        let y = py * 2 + oy;
+                        let out_off = (y - strip_y0) * w;
+                        let src_off = y * w;
+                        for px in 0..sw {
+                            let x = px * 2 + ox;
+                            let v = (ref_f.sample_f32(src_off + x) - ref_black) * ref_inv;
+                            chunk[out_off + x] = v.clamp(-0.08, effective_headroom);
+                        }
+                    }
+                    continue;
+                }
+
+                let buf_y0 = joint_buf_y0;
+                let ref_plane = &scratch.ref_planes[sub_idx];
+                let acc_val = &scratch.acc_vals[sub_idx];
+                let acc_w = &scratch.acc_ws[sub_idx];
 
                 // Finalize rows [py_start..py_end) directly into output strip chunk
                 for py in py_start..py_end {
                     let y = py * 2 + oy;
                     let hy = (y / 2).min(hh.saturating_sub(1));
-                    let p_off = (py - buf_y0) * sw;
+                    let in_joint_y = py >= buf_y0 && (py - buf_y0) < joint_buf_h;
+                    let p_off = py.saturating_sub(buf_y0) * joint_sw;
                     let out_off = (y - strip_y0) * w;
+                    let src_off = y * w;
                     for px in 0..sw {
                         let x = px * 2 + ox;
-                        let idx = p_off + px;
-                        let v0 = ref_plane[idx];
-                        let denoised = if acc_w[idx] > 1e-6 {
-                            acc_val[idx] / acc_w[idx]
+                        let (v0, denoised) = if in_joint_y && px < joint_sw {
+                            let idx = p_off + px;
+                            let v = ref_plane[idx];
+                            let d = if acc_w[idx] > 1e-6 {
+                                acc_val[idx] / acc_w[idx]
+                            } else {
+                                v
+                            };
+                            (v, d)
                         } else {
-                            v0
+                            let v = (ref_f.sample_f32(src_off + x) - ref_black) * ref_inv;
+                            (v, v)
                         };
                         if !strip_has_highlights {
                             chunk[out_off + x] = denoised.clamp(-0.08, effective_headroom);
@@ -3428,14 +4160,22 @@ fn run_streaming_wola_slab<R: RawFramePixels>(
                             if conf <= 1e-4 {
                                 continue;
                             }
-                            let dy_f = w00 * m.align.shifts_f[id00].0
+                            let tile_dy_f = w00 * m.align.shifts_f[id00].0
                                 + w01 * m.align.shifts_f[id01].0
                                 + w10 * m.align.shifts_f[id10].0
                                 + w11 * m.align.shifts_f[id11].0;
-                            let dx_f = w00 * m.align.shifts_f[id00].1
+                            let tile_dx_f = w00 * m.align.shifts_f[id00].1
                                 + w01 * m.align.shifts_f[id01].1
                                 + w10 * m.align.shifts_f[id10].1
                                 + w11 * m.align.shifts_f[id11].1;
+                            let (dy_f, dx_f, blob_conf) = m.align.sample_shift_with_blobs(
+                                py as f32,
+                                px as f32,
+                                tile_dy_f,
+                                tile_dx_f,
+                                conf,
+                            );
+                            let conf = blob_conf;
 
                             let spy_f = py as f32 + dy_f;
                             let spx_f = px as f32 + dx_f;
@@ -3675,12 +4415,14 @@ fn run_streaming_wola_slab<R: RawFramePixels>(
                             // so rec_v_sum / rec_w_sum never cancels low confidence into noise/black holes.
                             let raw_rec_v = (rec_v_sum / rec_w_sum) as f32;
                             let raw_cell_peak = (rec_cell_peak_sum / rec_w_sum) as f32;
-                            // Round 110: Cell-coherent shallow-EV floor consistency.
-                            // If a shallower -EV frame already saturated at sat_frame_ceil (e.g. 8.0) yet
-                            // the deeper -EV cell peak dropped well below it (PWM dimming or local shift),
-                            // smoothly fall back to sat_floor instead of punching a dark hole inside the core.
+                            // Round 110 / Round 168: Bloom-free shallow-to-deep -EV handoff
+                            // (scale-invariant across 4/8/10/12+ EV multi-tier brackets).
+                            // Only fall back to sat_floor when the deeper -EV frame drops into
+                            // genuine PWM-OFF darkness (< 0.20..0.42x sat_frame_ceil); never lock
+                            // bloomed mid-EV saturation shelves (e.g. 16.0 grey donut) on top of
+                            // cleanly aligned deeper -EV transitions.
                             let floor_consist = if sat_frame_ceil > 1.25 {
-                                smoothstep(sat_frame_ceil * 0.50, sat_frame_ceil * 0.85, raw_cell_peak)
+                                smoothstep(sat_frame_ceil * 0.20, sat_frame_ceil * 0.42, raw_cell_peak)
                             } else {
                                 1.0
                             };
@@ -3819,9 +4561,13 @@ fn run_streaming_wola_slab<R: RawFramePixels>(
                         let avg_err_w = if k_sum > 0.0 { sm_w / k_sum } else { 0.0 };
                         let cell_scale = if sm_w > 1e-4 {
                             let gain_err = sm_ratio / sm_w;
-                            let ref_conf = (avg_err_w / 0.35).clamp(0.0, 1.0);
+                            // Round 163: Extreme gain_err (> 1.8) on a highlight border indicates steep-edge
+                            // subpixel mismatch rather than global gain drift; roll off ref_conf and raise
+                            // the lower clamp to 0.55 so Pass B never punches a 1px dark/black outline.
+                            let edge_guard = 1.0 - smoothstep(1.80, 3.00, gain_err);
+                            let ref_conf = (avg_err_w / 0.35).clamp(0.0, 1.0) * edge_guard;
                             if gain_err > 1.08 {
-                                let target_s = (1.0 / gain_err).clamp(0.18, 1.0);
+                                let target_s = (1.0 / gain_err).clamp(0.55, 1.0);
                                 let blend = smoothstep(1.08, 1.24, gain_err) * ref_conf;
                                 1.0 - blend * (1.0 - target_s)
                             } else if gain_err < 0.92 && gain_err > 0.30 {
@@ -3856,8 +4602,11 @@ fn run_streaming_wola_slab<R: RawFramePixels>(
                         // Uniform cell-wide saturation floor BEFORE keep_0ev_w: when 0-EV peak >= 0.82
                         // and -EV cell peak dipped below it, scale all 4 -EV channels uniformly so
                         // -EV chromaticity is preserved cleanly.
-                        if d_peak >= 0.82 && adj_peak > 1e-4 && adj_peak < d_peak * 0.96 {
-                            let u_scale = ((d_peak * 0.96) / adj_peak).min(2.0);
+                        // Round 163: Extend uniform cell-wide brightness floor down to d_peak >= 0.55
+                        // so -EV highlight handoff never dips darker than clean 0-EV on highlight rims.
+                        if d_peak >= 0.55 && adj_peak > 1e-4 && adj_peak < d_peak * 0.94 {
+                            let floor_ratio = 0.94 + 0.02 * smoothstep(0.55, 0.85, d_peak);
+                            let u_scale = ((d_peak * floor_ratio) / adj_peak).min(2.0);
                             for k in 0..4 {
                                 if active_arr[k] {
                                     adj_arr[k] *= u_scale;
@@ -3952,13 +4701,24 @@ fn run_streaming_wola_slab<R: RawFramePixels>(
                                 let mut ref_sum = [0.0_f32; 4];
                                 let mut ref_cnt = 0.0_f32;
                                 let min_nb_peak = cell_sat_ceil * 0.25;
+                                let max_nb_peak = true_clip_ceil * 0.88;
+                                let cell_peak_at = |cy_q: usize, cx_q: usize| -> f32 {
+                                    let qr0 = (cy_q * 2) * w;
+                                    let qr1 = (cy_q * 2 + 1) * w;
+                                    let qx = cx_q * 2;
+                                    scratch.despeckle_buf[qr0 + qx]
+                                        .max(scratch.despeckle_buf[qr0 + qx + 1])
+                                        .max(scratch.despeckle_buf[qr1 + qx])
+                                        .max(scratch.despeckle_buf[qr1 + qx + 1])
+                                };
                                 for dy_c in -4_isize..=4 {
                                     let ny = cy_l as isize + dy_c;
                                     if ny < 0 || ny >= c_rows as isize {
                                         continue;
                                     }
-                                    let nr0 = (ny as usize * 2) * w;
-                                    let nr1 = (ny as usize * 2 + 1) * w;
+                                    let ny_u = ny as usize;
+                                    let nr0 = (ny_u * 2) * w;
+                                    let nr1 = (ny_u * 2 + 1) * w;
                                     for dx_c in -4_isize..=4 {
                                         if dy_c == 0 && dx_c == 0 {
                                             continue;
@@ -3967,7 +4727,8 @@ fn run_streaming_wola_slab<R: RawFramePixels>(
                                         if nx < 0 || nx >= c_cols as isize {
                                             continue;
                                         }
-                                        let nxx = nx as usize * 2;
+                                        let nx_u = nx as usize;
+                                        let nxx = nx_u * 2;
                                         let nids = [nr0 + nxx, nr0 + nxx + 1, nr1 + nxx, nr1 + nxx + 1];
                                         let n_sat = scratch.strip_sat_ceil[nids[0]]
                                             .max(scratch.strip_sat_ceil[nids[1]])
@@ -3983,17 +4744,141 @@ fn run_streaming_wola_slab<R: RawFramePixels>(
                                             scratch.despeckle_buf[nids[3]],
                                         ];
                                         let np_peak = np[0].max(np[1]).max(np[2]).max(np[3]);
-                                        if np_peak < min_nb_peak {
+                                        if np_peak < min_nb_peak || np_peak >= max_nb_peak {
                                             continue;
                                         }
-                                        let dist_w = 1.0_f32 / (1.0 + (dy_c * dy_c + dx_c * dx_c) as f32);
+                                        // Round 166: Scale-invariant steep-cliff rejection (works identically
+                                        // across 4/8/10/12+ EV). Reject 2x-per-pixel highlight cliffs whose
+                                        // 1px Bayer spatial offset would otherwise be misread as chromaticity
+                                        // and stamped onto flat mid-EV fallback cells as Gr/Gb zebra stripes.
+                                        let mut nb_lo = np_peak;
+                                        let mut nb_hi = np_peak;
+                                        if ny_u > 0 {
+                                            let pk = cell_peak_at(ny_u - 1, nx_u);
+                                            nb_lo = nb_lo.min(pk);
+                                            nb_hi = nb_hi.max(pk);
+                                        }
+                                        if ny_u + 1 < c_rows {
+                                            let pk = cell_peak_at(ny_u + 1, nx_u);
+                                            nb_lo = nb_lo.min(pk);
+                                            nb_hi = nb_hi.max(pk);
+                                        }
+                                        if nx_u > 0 {
+                                            let pk = cell_peak_at(ny_u, nx_u - 1);
+                                            nb_lo = nb_lo.min(pk);
+                                            nb_hi = nb_hi.max(pk);
+                                        }
+                                        if nx_u + 1 < c_cols {
+                                            let pk = cell_peak_at(ny_u, nx_u + 1);
+                                            nb_lo = nb_lo.min(pk);
+                                            nb_hi = nb_hi.max(pk);
+                                        }
+                                        let slope_ratio = nb_hi / nb_lo.max(1e-4);
+                                        let flat_w = 1.0 - smoothstep(1.18, 1.35, slope_ratio);
+                                        if flat_w <= 1e-4 {
+                                            continue;
+                                        }
+                                        let dist_w = flat_w / (1.0 + (dy_c * dy_c + dx_c * dx_c) as f32);
+                                        // Normalize by np_peak so high-EV (8/10/12+ EV) brighter neighbors
+                                        // cannot numerically swamp smooth shoulder cells.
+                                        let inv_np_peak = 1.0 / np_peak;
                                         for k in 0..4 {
-                                            ref_sum[k] += dist_w * np[k].max(0.0);
+                                            ref_sum[k] += dist_w * (np[k].max(0.0) * inv_np_peak);
                                         }
                                         ref_cnt += dist_w;
                                     }
                                 }
+                                // Round 167: If all immediate neighbors were steep cliffs (ref_cnt == 0),
+                                // fall back to a wider smooth outer-halo ring (min_nb_peak = 0.15) so
+                                // saturated mid-EV cells never remain un-clamped and turn neon purple after WB.
+                                if ref_cnt <= 1e-4 {
+                                    let halo_min_peak = 0.15_f32;
+                                    for dy_c in (-7_isize..=7).step_by(2) {
+                                        let ny = cy_l as isize + dy_c;
+                                        if ny < 0 || ny >= c_rows as isize {
+                                            continue;
+                                        }
+                                        let ny_u = ny as usize;
+                                        let nr0 = (ny_u * 2) * w;
+                                        let nr1 = (ny_u * 2 + 1) * w;
+                                        for dx_c in (-7_isize..=7).step_by(2) {
+                                            if dy_c == 0 && dx_c == 0 {
+                                                continue;
+                                            }
+                                            let nx = cx_l as isize + dx_c;
+                                            if nx < 0 || nx >= c_cols as isize {
+                                                continue;
+                                            }
+                                            let nx_u = nx as usize;
+                                            let nxx = nx_u * 2;
+                                            let nids = [nr0 + nxx, nr0 + nxx + 1, nr1 + nxx, nr1 + nxx + 1];
+                                            let n_sat = scratch.strip_sat_ceil[nids[0]]
+                                                .max(scratch.strip_sat_ceil[nids[1]])
+                                                .max(scratch.strip_sat_ceil[nids[2]])
+                                                .max(scratch.strip_sat_ceil[nids[3]]);
+                                            if n_sat > 0.0 {
+                                                continue;
+                                            }
+                                            let np = [
+                                                scratch.despeckle_buf[nids[0]],
+                                                scratch.despeckle_buf[nids[1]],
+                                                scratch.despeckle_buf[nids[2]],
+                                                scratch.despeckle_buf[nids[3]],
+                                            ];
+                                            let np_peak = np[0].max(np[1]).max(np[2]).max(np[3]);
+                                            if np_peak < halo_min_peak || np_peak >= max_nb_peak {
+                                                continue;
+                                            }
+                                            let mut nb_lo = np_peak;
+                                            let mut nb_hi = np_peak;
+                                            if ny_u > 0 {
+                                                let pk = cell_peak_at(ny_u - 1, nx_u);
+                                                nb_lo = nb_lo.min(pk);
+                                                nb_hi = nb_hi.max(pk);
+                                            }
+                                            if ny_u + 1 < c_rows {
+                                                let pk = cell_peak_at(ny_u + 1, nx_u);
+                                                nb_lo = nb_lo.min(pk);
+                                                nb_hi = nb_hi.max(pk);
+                                            }
+                                            if nx_u > 0 {
+                                                let pk = cell_peak_at(ny_u, nx_u - 1);
+                                                nb_lo = nb_lo.min(pk);
+                                                nb_hi = nb_hi.max(pk);
+                                            }
+                                            if nx_u + 1 < c_cols {
+                                                let pk = cell_peak_at(ny_u, nx_u + 1);
+                                                nb_lo = nb_lo.min(pk);
+                                                nb_hi = nb_hi.max(pk);
+                                            }
+                                            let slope_ratio = nb_hi / nb_lo.max(1e-4);
+                                            let flat_w = 1.0 - smoothstep(1.18, 1.35, slope_ratio);
+                                            if flat_w <= 1e-4 {
+                                                continue;
+                                            }
+                                            let dist_w = flat_w / (1.0 + (dy_c * dy_c + dx_c * dx_c) as f32);
+                                            let inv_np_peak = 1.0 / np_peak;
+                                            for k in 0..4 {
+                                                ref_sum[k] += dist_w * (np[k].max(0.0) * inv_np_peak);
+                                            }
+                                            ref_cnt += dist_w;
+                                        }
+                                    }
+                                }
                                 if ref_cnt > 1e-4 {
+                                    // Round 166: Unify balanced diagonal pairs (Gr/Gb in any Bayer pattern)
+                                    // so Pass B2 can never split Gr vs Gb into 1px checkerboard/zebra stripes.
+                                    for &(a, b) in &[(0_usize, 3_usize), (1_usize, 2_usize)] {
+                                        let va = ref_sum[a];
+                                        let vb = ref_sum[b];
+                                        let lo = va.min(vb);
+                                        let hi = va.max(vb);
+                                        if lo > 1e-6 && hi <= lo * 1.18 {
+                                            let avg = 0.5 * (va + vb);
+                                            ref_sum[a] = avg;
+                                            ref_sum[b] = avg;
+                                        }
+                                    }
                                     let ref_peak = ref_sum[0]
                                         .max(ref_sum[1])
                                         .max(ref_sum[2])
@@ -4016,10 +4901,840 @@ fn run_streaming_wola_slab<R: RawFramePixels>(
                             }
                         }
                     }
+
+                    // Round 163: Final highlight-edge black-outline guard.
+                    // Ensure no pixel participating in or immediately bordering a highlight drops into
+                    // a deep negative/dark pit relative to its 0-EV reference.
+                    for cy_l in 0..c_rows {
+                        let row0 = (cy_l * 2) * w;
+                        let row1 = (cy_l * 2 + 1) * w;
+                        let y_abs0 = strip_y0 + cy_l * 2;
+                        let y_abs1 = y_abs0 + 1;
+                        let cy_abs = y_abs0 / 2;
+                        let lcy = cy_abs.saturating_sub(src_cy0);
+                        let local_ch_len = local_raw_max.len() / cell_w.max(1);
+                        for cx_l in 0..c_cols {
+                            let x = cx_l * 2;
+                            let idxs = [row0 + x, row0 + x + 1, row1 + x, row1 + x + 1];
+                            let mut near_hl = false;
+                            for &id in &idxs {
+                                if scratch.strip_sat0_w[id] < 0.999 || chunk[id] >= 0.80 {
+                                    near_hl = true;
+                                    break;
+                                }
+                            }
+                            if !near_hl && lcy < local_ch_len && cx_l < cell_w {
+                                let y_lo = lcy.saturating_sub(1);
+                                let y_hi = (lcy + 1).min(local_ch_len.saturating_sub(1));
+                                let x_lo = cx_l.saturating_sub(1);
+                                let x_hi = (cx_l + 1).min(cell_w.saturating_sub(1));
+                                'nb_hl: for ny in y_lo..=y_hi {
+                                    let off = ny * cell_w;
+                                    for nx in x_lo..=x_hi {
+                                        if local_raw_max[off + nx] >= 0.82 {
+                                            near_hl = true;
+                                            break 'nb_hl;
+                                        }
+                                    }
+                                }
+                            }
+                            if !near_hl {
+                                continue;
+                            }
+                            let abs_coords = [
+                                (y_abs0, x, 0_usize),
+                                (y_abs0, x + 1, 1_usize),
+                                (y_abs1, x, 2_usize),
+                                (y_abs1, x + 1, 3_usize),
+                            ];
+                            for k in 0..4 {
+                                let id = idxs[k];
+                                let (ya, xa, sub_c) = abs_coords[k];
+                                let v0_ref = (ref_f.sample_f32(ya * w + xa) - ref_black_arr[sub_c])
+                                    * ref_inv_arr[sub_c];
+                                let v_cur = chunk[id];
+                                if v0_ref >= -0.005 && v_cur < 0.0 {
+                                    chunk[id] = 0.0;
+                                } else if v0_ref > 0.03 && v_cur < v0_ref * 0.60 {
+                                    chunk[id] = v0_ref * 0.60;
+                                }
+                            }
+                        }
+                    }
                 }
 
             }
         });
+
+    // Round 170 (Stage 2): Slab-level Log-Domain Multi-Scale Laplacian Pyramid Fusion on
+    // isolated highlight ROIs (zero 64-row strip / 512-row slab seams, 4/8/10/12+ EV invariant).
+    fuse_highlight_rois_laplacian(
+        ref_f,
+        active_views,
+        out_slab,
+        slab_y0,
+        slab_y1,
+        w,
+        h,
+        hw,
+        hh,
+        effective_headroom,
+    );
+}
+
+/// Round 170 (Stage 2): In-place separable 5-tap `[1, 4, 6, 4, 1] / 16` Gaussian blur
+/// (sigma ~ 1.0 half-res px per pass) used to keep multi-tier transition masks spatially
+/// smooth so optical bloom differences between tiers never create V-shaped trenches.
+fn pyr_blur_5tap(buf: &mut [f32], w: usize, h: usize, passes: usize) {
+    if w < 2 || h < 2 || passes == 0 {
+        return;
+    }
+    let reflect = |i: isize, n: usize| -> usize {
+        let mut k = i;
+        if k < 0 {
+            k = -k;
+        }
+        let m = (n - 1) as isize;
+        if k > m {
+            k = 2 * m - k;
+        }
+        k.clamp(0, m) as usize
+    };
+    let mut tmp = vec![0.0_f32; w * h];
+    for _ in 0..passes {
+        for y in 0..h {
+            let row = y * w;
+            for x in 0..w {
+                let xi = x as isize;
+                tmp[row + x] = (buf[row + reflect(xi - 2, w)]
+                    + 4.0 * buf[row + reflect(xi - 1, w)]
+                    + 6.0 * buf[row + x]
+                    + 4.0 * buf[row + reflect(xi + 1, w)]
+                    + buf[row + reflect(xi + 2, w)])
+                    * 0.0625;
+            }
+        }
+        for y in 0..h {
+            let yi = y as isize;
+            let r_m2 = reflect(yi - 2, h) * w;
+            let r_m1 = reflect(yi - 1, h) * w;
+            let r_0 = y * w;
+            let r_p1 = reflect(yi + 1, h) * w;
+            let r_p2 = reflect(yi + 2, h) * w;
+            for x in 0..w {
+                buf[r_0 + x] = (tmp[r_m2 + x]
+                    + 4.0 * tmp[r_m1 + x]
+                    + 6.0 * tmp[r_0 + x]
+                    + 4.0 * tmp[r_p1 + x]
+                    + tmp[r_p2 + x])
+                    * 0.0625;
+            }
+        }
+    }
+}
+
+/// Round 170 (Stage 2): Separable 5-tap Burt & Adelson `[1, 4, 6, 4, 1] / 16` Gaussian downsample (2x).
+fn pyr_downsample_2x(src: &[f32], sw: usize, sh: usize) -> (Vec<f32>, usize, usize) {
+    let dw = (sw + 1) / 2;
+    let dh = (sh + 1) / 2;
+    let mut tmp = vec![0.0_f32; sw * sh];
+    let reflect = |i: isize, n: usize| -> usize {
+        if n <= 1 {
+            return 0;
+        }
+        let mut k = i;
+        if k < 0 {
+            k = -k;
+        }
+        let m = (n - 1) as isize;
+        if k > m {
+            k = 2 * m - k;
+        }
+        k.clamp(0, m) as usize
+    };
+    // Horizontal pass
+    for y in 0..sh {
+        let row = y * sw;
+        for x in 0..sw {
+            let xi = x as isize;
+            let v = src[row + reflect(xi - 2, sw)]
+                + 4.0 * src[row + reflect(xi - 1, sw)]
+                + 6.0 * src[row + x]
+                + 4.0 * src[row + reflect(xi + 1, sw)]
+                + src[row + reflect(xi + 2, sw)];
+            tmp[row + x] = v * 0.0625;
+        }
+    }
+    // Vertical pass + 2x decimate
+    let mut dst = vec![0.0_f32; dw * dh];
+    for dy in 0..dh {
+        let sy = (dy * 2).min(sh - 1) as isize;
+        let r_m2 = reflect(sy - 2, sh) * sw;
+        let r_m1 = reflect(sy - 1, sh) * sw;
+        let r_0 = (sy as usize) * sw;
+        let r_p1 = reflect(sy + 1, sh) * sw;
+        let r_p2 = reflect(sy + 2, sh) * sw;
+        let drow = dy * dw;
+        for dx in 0..dw {
+            let sx = (dx * 2).min(sw - 1);
+            let v = tmp[r_m2 + sx]
+                + 4.0 * tmp[r_m1 + sx]
+                + 6.0 * tmp[r_0 + sx]
+                + 4.0 * tmp[r_p1 + sx]
+                + tmp[r_p2 + sx];
+            dst[drow + dx] = v * 0.0625;
+        }
+    }
+    (dst, dw, dh)
+}
+
+/// Round 170 (Stage 2): Bilinear upsample from `(sw, sh)` to exact target `(dw, dh)`.
+fn pyr_upsample_to(src: &[f32], sw: usize, sh: usize, dw: usize, dh: usize) -> Vec<f32> {
+    let mut dst = vec![0.0_f32; dw * dh];
+    let sx_max = sw.saturating_sub(1) as f32;
+    let sy_max = sh.saturating_sub(1) as f32;
+    for y in 0..dh {
+        let fy = (y as f32 * 0.5).clamp(0.0, sy_max);
+        let y0 = fy.floor() as usize;
+        let y1 = (y0 + 1).min(sh.saturating_sub(1));
+        let wy = fy - y0 as f32;
+        let r0 = y0 * sw;
+        let r1 = y1 * sw;
+        let drow = y * dw;
+        for x in 0..dw {
+            let fx = (x as f32 * 0.5).clamp(0.0, sx_max);
+            let x0 = fx.floor() as usize;
+            let x1 = (x0 + 1).min(sw.saturating_sub(1));
+            let wx = fx - x0 as f32;
+            let v00 = src[r0 + x0];
+            let v01 = src[r0 + x1];
+            let v10 = src[r1 + x0];
+            let v11 = src[r1 + x1];
+            dst[drow + x] = (v00 * (1.0 - wx) + v01 * wx) * (1.0 - wy)
+                + (v10 * (1.0 - wx) + v11 * wx) * wy;
+        }
+    }
+    dst
+}
+
+/// Round 170 (Stage 2): Slab-level Log-Domain Multi-Scale Laplacian Pyramid Fusion on isolated
+/// highlight ROIs (4/8/10/12+ EV scale-invariant).
+/// Replaces per-pixel hard saturation switching inside isolated lamp ROIs with a 4-level
+/// Burt & Adelson pyramid on 4 Bayer-coupled subplanes + saturated-region infill + object-level
+/// PWM-OFF rejection, eliminating V-shaped black trenches, 16.0 grey donuts, and purple rims.
+#[allow(clippy::too_many_arguments)]
+fn fuse_highlight_rois_laplacian<R: RawFramePixels>(
+    ref_f: &R,
+    active_views: &[ActiveSlabView<'_>],
+    out_slab: &mut [f32],
+    slab_y0: usize,
+    slab_y1: usize,
+    w: usize,
+    h: usize,
+    hw: usize,
+    hh: usize,
+    effective_headroom: f32,
+) {
+    if hw < 16 || hh < 16 || slab_y1 <= slab_y0 {
+        return;
+    }
+    // Collect active -EV frames sorted by ascending gain_to_ref (e.g. -4 EV, -8 EV, -12 EV)
+    let mut minus_idxs: Vec<usize> = active_views
+        .iter()
+        .enumerate()
+        .filter(|(_, af)| FrameRole::from_gain_to_ref(af.meta.gain_to_ref) == FrameRole::HighlightMinusEv)
+        .map(|(i, _)| i)
+        .collect();
+    if minus_idxs.is_empty() {
+        return;
+    }
+    minus_idxs.sort_by(|&a, &b| {
+        active_views[a]
+            .meta
+            .gain_to_ref
+            .partial_cmp(&active_views[b].meta.gain_to_ref)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+
+    // Gather & merge isolated highlight ROIs from Stage-1 blob_shifts across all -EV tiers
+    let mut rois: Vec<(usize, usize, usize, usize)> = Vec::new();
+    for &mi in &minus_idxs {
+        for b in &active_views[mi].meta.align.blob_shifts {
+            let mut merged = false;
+            for r in &mut rois {
+                // Merge boxes that overlap or are within 6 half-res px of each other
+                if b.y0 <= r.1 + 6 && b.y1 + 6 >= r.0 && b.x0 <= r.3 + 6 && b.x1 + 6 >= r.2 {
+                    r.0 = r.0.min(b.y0);
+                    r.1 = r.1.max(b.y1);
+                    r.2 = r.2.min(b.x0);
+                    r.3 = r.3.max(b.x1);
+                    merged = true;
+                    break;
+                }
+            }
+            if !merged {
+                rois.push((b.y0, b.y1, b.x0, b.x1));
+            }
+        }
+    }
+    if rois.is_empty() {
+        return;
+    }
+
+    let ref_black = ref_f.black();
+    let ref_white = ref_f.white();
+    let ref_inv = [
+        1.0 / (ref_white[0] - ref_black[0]).max(1.0),
+        1.0 / (ref_white[1] - ref_black[1]).max(1.0),
+        1.0 / (ref_white[2] - ref_black[2]).max(1.0),
+        1.0 / (ref_white[3] - ref_black[3]).max(1.0),
+    ];
+    let slab_hy0 = slab_y0 / 2;
+    let slab_hy1 = (slab_y1 + 1) / 2;
+    let max_roi_cells = ((hw * hh * 12) / 100).min(512 * 512);
+    const ROI_PAD: usize = 12; // 24 full-res px context for 4-level pyramid
+    const FEATHER_CELLS: f32 = 6.0; // 12 full-res px outer blend back into out_slab
+    const LOG_EPS: f32 = 0.05;
+
+    for &(by0, by1, bx0, bx1) in &rois {
+        let ry0 = by0.saturating_sub(ROI_PAD);
+        let ry1 = (by1 + ROI_PAD).min(hh);
+        let rx0 = bx0.saturating_sub(ROI_PAD);
+        let rx1 = (bx1 + ROI_PAD).min(hw);
+        if ry1 <= slab_hy0 || ry0 >= slab_hy1 {
+            continue;
+        }
+        let rw = rx1.saturating_sub(rx0);
+        let rh = ry1.saturating_sub(ry0);
+        if rw < 8 || rh < 8 || rw * rh > max_roi_cells {
+            continue;
+        }
+        let rlen = rw * rh;
+
+        // Build Tier 0 (0-EV base, using out_slab where unsaturated & inside current slab
+        // so WOLA denoising and +4 EV shadow fusion are preserved bit-for-bit).
+        let mut tier_vals: Vec<[Vec<f32>; 4]> = Vec::with_capacity(1 + minus_idxs.len());
+        let mut tier_max_vn: Vec<Vec<f32>> = Vec::with_capacity(1 + minus_idxs.len());
+        let mut tier_gains: Vec<f32> = Vec::with_capacity(1 + minus_idxs.len());
+        let mut tier_sig: Vec<(f32, f32)> = Vec::with_capacity(1 + minus_idxs.len());
+
+        let mut t0_planes = [
+            vec![0.0_f32; rlen],
+            vec![0.0_f32; rlen],
+            vec![0.0_f32; rlen],
+            vec![0.0_f32; rlen],
+        ];
+        let mut t0_max_vn = vec![0.0_f32; rlen];
+        for ly in 0..rh {
+            let hy = ry0 + ly;
+            let y0_full = hy * 2;
+            let row_off = ly * rw;
+            for lx in 0..rw {
+                let hx = rx0 + lx;
+                let x0_full = hx * 2;
+                let mut cmax = 0.0_f32;
+                let mut raw0 = [0.0_f32; 4];
+                for sub in 0..4_usize {
+                    let fy = (y0_full + sub / 2).min(h - 1);
+                    let fx = (x0_full + sub % 2).min(w - 1);
+                    let vn = ((ref_f.sample_f32(fy * w + fx) - ref_black[sub]) * ref_inv[sub])
+                        .clamp(0.0, 1.0);
+                    raw0[sub] = vn;
+                    if vn > cmax {
+                        cmax = vn;
+                    }
+                }
+                t0_max_vn[row_off + lx] = cmax;
+                let in_slab = y0_full >= slab_y0 && y0_full + 1 < slab_y1;
+                for sub in 0..4_usize {
+                    let v = if in_slab && cmax < 0.72 {
+                        let fy = y0_full + sub / 2;
+                        let fx = x0_full + sub % 2;
+                        out_slab[(fy - slab_y0) * w + fx].max(0.0)
+                    } else {
+                        raw0[sub]
+                    };
+                    t0_planes[sub][row_off + lx] = v;
+                }
+            }
+        }
+        tier_vals.push(t0_planes);
+        tier_max_vn.push(t0_max_vn);
+        tier_gains.push(1.0);
+        tier_sig.push((0.0, 0.0));
+
+        // Sample each -EV tier using Stage-1 exact sub-pixel blob shifts
+        for &mi in &minus_idxs {
+            let af = &active_views[mi];
+            let m = af.meta;
+            let view = af.view;
+            let ts = m.align.tile_size.max(1) as f32;
+            let tx_max = m.align.tiles_x.saturating_sub(1);
+            let ty_max = m.align.tiles_y.saturating_sub(1);
+            let mut planes = [
+                vec![0.0_f32; rlen],
+                vec![0.0_f32; rlen],
+                vec![0.0_f32; rlen],
+                vec![0.0_f32; rlen],
+            ];
+            let mut max_vn = vec![0.0_f32; rlen];
+            let mut valid_samples = 0_usize;
+
+            for ly in 0..rh {
+                let hy = ry0 + ly;
+                let fy_t = ((hy as f32 + 0.5) / ts - 0.5).clamp(0.0, ty_max as f32);
+                let ty0 = fy_t.floor() as usize;
+                let ty1 = (ty0 + 1).min(ty_max);
+                let wy = fy_t - ty0 as f32;
+                let tr0 = ty0 * m.align.tiles_x;
+                let tr1 = ty1 * m.align.tiles_x;
+                let row_off = ly * rw;
+
+                for lx in 0..rw {
+                    let hx = rx0 + lx;
+                    let fx_t = ((hx as f32 + 0.5) / ts - 0.5).clamp(0.0, tx_max as f32);
+                    let tx0 = fx_t.floor() as usize;
+                    let tx1 = (tx0 + 1).min(tx_max);
+                    let wx = fx_t - tx0 as f32;
+                    let s00 = m.align.shifts_f[tr0 + tx0];
+                    let s01 = m.align.shifts_f[tr0 + tx1];
+                    let s10 = m.align.shifts_f[tr1 + tx0];
+                    let s11 = m.align.shifts_f[tr1 + tx1];
+                    let t_dy = (s00.0 * (1.0 - wx) + s01.0 * wx) * (1.0 - wy)
+                        + (s10.0 * (1.0 - wx) + s11.0 * wx) * wy;
+                    let t_dx = (s00.1 * (1.0 - wx) + s01.1 * wx) * (1.0 - wy)
+                        + (s10.1 * (1.0 - wx) + s11.1 * wx) * wy;
+                    let (dy_f, dx_f, _) =
+                        m.align.sample_shift_with_blobs(hy as f32, hx as f32, t_dy, t_dx, 1.0);
+                    let spy_f = hy as f32 + dy_f;
+                    let spx_f = hx as f32 + dx_f;
+                    let mut cmax = 0.0_f32;
+                    if let Some(cell_vns) =
+                        view.sample_cell_catmull_rom_coupled(spy_f, spx_f, hh, hw, h, w)
+                    {
+                        for sub in 0..4_usize {
+                            let vn_pos = cell_vns[sub].max(0.0);
+                            if vn_pos > cmax {
+                                cmax = vn_pos;
+                            }
+                            planes[sub][row_off + lx] = vn_pos * m.empirical_gains[sub];
+                        }
+                        valid_samples += 1;
+                    }
+                    max_vn[row_off + lx] = cmax;
+                }
+            }
+            if valid_samples * 4 < rlen * 3 {
+                continue;
+            }
+
+            let cell_inv_sp = view.inv_span[0]
+                .max(view.inv_span[1])
+                .max(view.inv_span[2])
+                .max(view.inv_span[3]);
+            let sig_lo = (2.5 * m.alt_noise_std)
+                .max(2.5 * cell_inv_sp)
+                .clamp(0.0025, 0.025);
+            let sig_hi = (5.0 * m.alt_noise_std)
+                .max(6.0 * cell_inv_sp)
+                .clamp(0.007, 0.050);
+
+            // Object-level PWM-OFF gate: check 90th percentile of linear signal AND 95th percentile
+            // of raw normalized signal inside the previous tier's saturated core. If dim (< 0.45 *
+            // prev_ceil) or indistinguishable from 3-sigma read noise, skip this tier for this ROI.
+            let prev_vn = tier_max_vn.last().unwrap();
+            let prev_ceil = *tier_gains.last().unwrap();
+            let mut core_vals: Vec<f32> = Vec::new();
+            let mut core_vns: Vec<f32> = Vec::new();
+            for i in 0..rlen {
+                if prev_vn[i] >= 0.85 {
+                    let pk = planes[0][i]
+                        .max(planes[1][i])
+                        .max(planes[2][i])
+                        .max(planes[3][i]);
+                    core_vals.push(pk);
+                    core_vns.push(max_vn[i]);
+                }
+            }
+            if core_vals.len() >= 8 {
+                core_vals.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+                core_vns.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+                let p90_pk = core_vals[(core_vals.len() * 90 / 100).min(core_vals.len() - 1)];
+                let p95_vn = core_vns[(core_vns.len() * 95 / 100).min(core_vns.len() - 1)];
+                let noise_gate = (3.0 * m.alt_noise_std).max(3.5 * cell_inv_sp);
+                if p90_pk < prev_ceil * 0.45 || p95_vn < noise_gate {
+                    continue;
+                }
+            }
+
+            tier_vals.push(planes);
+            tier_max_vn.push(max_vn);
+            tier_gains.push(m.gain_to_ref);
+            tier_sig.push((sig_lo, sig_hi));
+        }
+
+        let k_cnt = tier_vals.len();
+        if k_cnt < 2 {
+            continue;
+        }
+
+        // Precompute per-tier SNR confidence so saturated pixels NEVER fall through into
+        // pure read-noise in an extreme -10/-12 EV tier (preserving unclipped shoulders).
+        let mut tier_wsnr: Vec<Vec<f32>> = vec![vec![1.0_f32; rlen]; k_cnt];
+        for k in 1..k_cnt {
+            let (slo, shi) = tier_sig[k];
+            for i in 0..rlen {
+                tier_wsnr[k][i] = smoothstep(slo, shi, tier_max_vn[k][i]);
+            }
+        }
+
+        // Round 171 Fix 2: Per-subplane read-noise floor pre-clean (shallowest -> deepest)
+        // BEFORE Sat+Bloom Infill & log-pyramid construction.
+        // In -8/-12 EV outer halos (G = 0.4..2.5), weak WB channels (e.g. B_raw = G / 2.07) hit
+        // zero-clamped read noise even while G is still above sig_lo. Replacing only those noisy
+        // subplane samples with the cleanly unsaturated shallower tier eliminates pure-yellow B
+        // speckles without sharpening the spatial tier-weight transition or breaking monotonicity.
+        for k in 1..k_cnt {
+            let (slo, _shi) = tier_sig[k];
+            let inv_gain = 1.0 / tier_gains[k].max(1.0);
+            for i in 0..rlen {
+                let sh_unsat = 1.0 - smoothstep(0.50, 0.70, tier_max_vn[k - 1][i]);
+                if sh_unsat <= 1e-4 {
+                    continue;
+                }
+                // Monochromatic highlight guard (e.g. pure red taillight where B_raw ~ 0):
+                // Once this tier's main channel is strongly exposed, relax the weak-channel guard.
+                let mono_keep = smoothstep(0.08, 0.14, tier_max_vn[k][i]);
+                let guard = sh_unsat * (1.0 - mono_keep);
+                if guard <= 1e-4 {
+                    continue;
+                }
+                let dp_v = [
+                    tier_vals[k][0][i].max(0.0),
+                    tier_vals[k][1][i].max(0.0),
+                    tier_vals[k][2][i].max(0.0),
+                    tier_vals[k][3][i].max(0.0),
+                ];
+                let sh_v = [
+                    tier_vals[k - 1][0][i].max(0.0),
+                    tier_vals[k - 1][1][i].max(0.0),
+                    tier_vals[k - 1][2][i].max(0.0),
+                    tier_vals[k - 1][3][i].max(0.0),
+                ];
+                let sum_dp = dp_v[0] + dp_v[1] + dp_v[2] + dp_v[3];
+                let sum_sh = sh_v[0] + sh_v[1] + sh_v[2] + sh_v[3];
+                if sum_sh <= 1e-5 {
+                    continue;
+                }
+                // Luminance-matched weak-channel heal: use the OTHER 3 subplanes' ratio so a
+                // zero-clamped weak channel (e.g. B = 0) never biases its own luminance scale.
+                for sub in 0..4_usize {
+                    let v_dp = dp_v[sub];
+                    let vn_sub = v_dp * inv_gain;
+                    let sub_snr = smoothstep(slo * 0.15, slo * 0.65, vn_sub);
+                    let t_clean = ((1.0 - sub_snr) * guard).clamp(0.0, 1.0);
+                    if t_clean > 1e-4 {
+                        let other_sh = (sum_sh - sh_v[sub]).max(1e-5);
+                        let other_dp = (sum_dp - v_dp).max(0.0);
+                        let luma_scale = (other_dp / other_sh).clamp(0.0, 1.0);
+                        let v_sh_matched = sh_v[sub] * luma_scale;
+                        let l_dp = (v_dp + LOG_EPS).ln();
+                        let l_sh = (v_sh_matched + LOG_EPS).ln();
+                        tier_vals[k][sub][i] =
+                            ((l_dp * (1.0 - t_clean) + l_sh * t_clean).exp() - LOG_EPS).max(0.0);
+                    }
+                }
+            }
+        }
+
+        // Precompute per-tier cell luminance so optical bloom in shallower tiers (where a
+        // shallower tier is physically brighter than a clean, high-SNR deeper tier right outside
+        // the saturation boundary) can be smoothly suppressed instead of creating a V-shaped
+        // black trench + bright bloom ring.
+        let mut tier_luma: Vec<Vec<f32>> = vec![vec![0.0_f32; rlen]; k_cnt];
+        for k in 0..k_cnt {
+            for i in 0..rlen {
+                tier_luma[k][i] = 0.25
+                    * (tier_vals[k][0][i]
+                        + tier_vals[k][1][i]
+                        + tier_vals[k][2][i]
+                        + tier_vals[k][3][i]);
+            }
+        }
+
+        // Compute normalized per-tier shared half-res weights W_k(y, x)
+        let mut weights: Vec<Vec<f32>> = vec![vec![0.0_f32; rlen]; k_cnt];
+        let mut bloom_infill: Vec<Vec<f32>> = vec![vec![0.0_f32; rlen]; k_cnt];
+        for i in 0..rlen {
+            let mut wsum = 0.0_f32;
+            for k in 0..k_cnt {
+                let vn = tier_max_vn[k][i];
+                let w_snr = tier_wsnr[k][i];
+                let w_unsat = if k + 1 == k_cnt {
+                    1.0_f32
+                } else {
+                    let raw_unsat = 1.0 - smoothstep(0.72, 0.90, vn);
+                    let next_snr = tier_wsnr[k + 1][i];
+                    let mut deeper_snr = next_snr;
+                    for j in (k + 2)..k_cnt {
+                        if tier_wsnr[j][i] > deeper_snr {
+                            deeper_snr = tier_wsnr[j][i];
+                        }
+                    }
+                    // Optical bloom suppression: if shallower tier k is significantly brighter
+                    // than aligned, high-SNR deeper tier k+1, the excess is optical bloom/glare
+                    // from the adjacent saturated core -> smoothly hand off to the sharper deeper tier.
+                    let bloom_ratio = tier_luma[k][i] / tier_luma[k + 1][i].max(0.05);
+                    let bloom_t = smoothstep(1.12, 1.55, bloom_ratio) * next_snr;
+                    bloom_infill[k][i] = bloom_t;
+                    let clean_unsat = raw_unsat * (1.0 - bloom_t);
+                    clean_unsat.max(1.0 - deeper_snr)
+                };
+                let prio = 1.0 / tier_gains[k].powf(0.85);
+                let wk = w_unsat * w_snr * prio;
+                weights[k][i] = wk;
+                wsum += wk;
+            }
+            if wsum > 1e-12 {
+                let inv = 1.0 / wsum;
+                for k in 0..k_cnt {
+                    weights[k][i] *= inv;
+                }
+            } else {
+                weights[0][i] = 1.0;
+            }
+        }
+
+        // Saturated- & Bloom-Region Infill (deepest -> shallowest) BEFORE log-pyramid construction:
+        // Replaces clipped (vn >= 0.75..0.90) AND optically bloomed pixels in every shallower tier
+        // with the aligned deeper tier's crisp values ONLY where the deeper tier has clean SNR,
+        // so coarse Gaussian weights G_2/G_3 can NEVER bleed clipped purple/16.0 shelves or bloom
+        // rings inward, AND can never inject -10 EV read noise onto an unclipped shoulder.
+        for k in (0..(k_cnt - 1)).rev() {
+            // Spatially smooth combined sat+bloom infill (8 passes, sigma ~ 2.8 half-res px) so
+            // even extreme 12 EV (13x bloom ratio) handoffs stay strictly monotonic with zero
+            // V-shaped trench, while keeping hard saturation un-eroded via max(sat_t).
+            let mut raw_infill = vec![0.0_f32; rlen];
+            for i in 0..rlen {
+                let next_snr = tier_wsnr[k + 1][i];
+                let sat_t = smoothstep(0.75, 0.90, tier_max_vn[k][i]) * next_snr;
+                raw_infill[i] = sat_t.max(bloom_infill[k][i]);
+            }
+            // Dilate raw_infill by 2 half-res px before blurring so the blurred mask reaches
+            // ~0.95+ right at the saturation boundary, avoiding any 1.0 -> 0.50 cliff from max(sat_t).
+            let mut smooth_infill = raw_infill.clone();
+            let mut dtmp = vec![0.0_f32; rlen];
+            for _ in 0..2 {
+                for y in 0..rh {
+                    let y0 = y.saturating_sub(1);
+                    let y1 = (y + 1).min(rh - 1);
+                    for x in 0..rw {
+                        let x0 = x.saturating_sub(1);
+                        let x1 = (x + 1).min(rw - 1);
+                        let mut mx = 0.0_f32;
+                        for yy in y0..=y1 {
+                            let r = yy * rw;
+                            for xx in x0..=x1 {
+                                let v = smooth_infill[r + xx];
+                                if v > mx {
+                                    mx = v;
+                                }
+                            }
+                        }
+                        dtmp[y * rw + x] = mx;
+                    }
+                }
+                smooth_infill.copy_from_slice(&dtmp);
+            }
+            pyr_blur_5tap(&mut smooth_infill, rw, rh, 8);
+            for i in 0..rlen {
+                let next_snr = tier_wsnr[k + 1][i];
+                let sat_t = smoothstep(0.75, 0.90, tier_max_vn[k][i]) * next_snr;
+                let t_infill = sat_t.max(smooth_infill[i]).clamp(0.0, 1.0);
+                if t_infill > 1e-4 {
+                    for sub in 0..4_usize {
+                        let v_sh = tier_vals[k][sub][i].max(0.0);
+                        let v_dp = tier_vals[k + 1][sub][i].max(0.0);
+                        let l_sh = (v_sh + LOG_EPS).ln();
+                        let l_dp = (v_dp + LOG_EPS).ln();
+                        tier_vals[k][sub][i] =
+                            ((l_sh * (1.0 - t_infill) + l_dp * t_infill).exp() - LOG_EPS).max(0.0);
+                    }
+                }
+            }
+        }
+
+        // Dark-Zone Infill (shallowest -> deepest) BEFORE log-pyramid construction:
+        // Spatially smooth the SNR transition mask (8 passes of 5-tap Gaussian, sigma ~ 2.8 half-res px)
+        // and blend in log-equivalent space so optical bloom differences between tiers hand off
+        // gradually (t'(r) < 1/(L * ln(B/A))) across 4/8/10/12+ EV with ZERO V-shaped black trench.
+        for k in 1..k_cnt {
+            let mut dark_mask: Vec<f32> = tier_wsnr[k].iter().map(|&s| 1.0 - s).collect();
+            pyr_blur_5tap(&mut dark_mask, rw, rh, 8);
+            for i in 0..rlen {
+                let t_dark = dark_mask[i].clamp(0.0, 1.0);
+                if t_dark > 1e-4 {
+                    for sub in 0..4_usize {
+                        let v_dp = tier_vals[k][sub][i].max(0.0);
+                        let v_sh = tier_vals[k - 1][sub][i].max(0.0);
+                        let l_dp = (v_dp + LOG_EPS).ln();
+                        let l_sh = (v_sh + LOG_EPS).ln();
+                        tier_vals[k][sub][i] = ((l_dp * (1.0 - t_dark) + l_sh * t_dark).exp() - LOG_EPS).max(0.0);
+                    }
+                }
+            }
+        }
+
+        // Spatially smooth the shared tier weight masks W_k (8 passes of 5-tap Gaussian) and
+        // re-normalize so high-frequency Laplacian bands L_0/L_1 also hand off across a smooth
+        // ramp instead of a 1-pixel step between bloomed and unbloomed tiers.
+        for k in 0..k_cnt {
+            pyr_blur_5tap(&mut weights[k], rw, rh, 8);
+        }
+        for i in 0..rlen {
+            let mut wsum = 0.0_f32;
+            for k in 0..k_cnt {
+                wsum += weights[k][i];
+            }
+            if wsum > 1e-12 {
+                let inv = 1.0 / wsum;
+                for k in 0..k_cnt {
+                    weights[k][i] *= inv;
+                }
+            } else {
+                weights[0][i] = 1.0;
+            }
+        }
+
+        // 4-Level Log-Domain Burt & Adelson Laplacian Pyramid Fusion (4 Bayer subplanes share G_l(W_k))
+        let max_levels = {
+            let mut lv = 1_usize;
+            let mut d = rw.min(rh);
+            while lv < 4 && d >= 6 {
+                lv += 1;
+                d = (d + 1) / 2;
+            }
+            lv
+        };
+
+        // Build Gaussian pyramids for each tier's shared weight mask
+        let mut w_pyrs: Vec<Vec<(Vec<f32>, usize, usize)>> = Vec::with_capacity(k_cnt);
+        for k in 0..k_cnt {
+            let mut gp = Vec::with_capacity(max_levels);
+            gp.push((weights[k].clone(), rw, rh));
+            for lv in 1..max_levels {
+                let (ref prev, pw, ph) = gp[lv - 1];
+                gp.push(pyr_downsample_2x(prev, pw, ph));
+            }
+            w_pyrs.push(gp);
+        }
+
+        // Fuse each of the 4 Bayer subplanes independently in log space using the shared w_pyrs
+        let mut fused_planes = [
+            vec![0.0_f32; rlen],
+            vec![0.0_f32; rlen],
+            vec![0.0_f32; rlen],
+            vec![0.0_f32; rlen],
+        ];
+        for sub in 0..4_usize {
+            let mut fused_pyr: Vec<(Vec<f32>, usize, usize)> = w_pyrs[0]
+                .iter()
+                .map(|&(_, lw, lh)| (vec![0.0_f32; lw * lh], lw, lh))
+                .collect();
+
+            for k in 0..k_cnt {
+                let log0: Vec<f32> = tier_vals[k][sub]
+                    .iter()
+                    .map(|&v| (v.max(0.0) + LOG_EPS).ln())
+                    .collect();
+                let mut gp = Vec::with_capacity(max_levels);
+                gp.push((log0, rw, rh));
+                for lv in 1..max_levels {
+                    let (ref prev, pw, ph) = gp[lv - 1];
+                    gp.push(pyr_downsample_2x(prev, pw, ph));
+                }
+                for lv in 0..max_levels {
+                    let (ref g_cur, lw, lh) = gp[lv];
+                    let (ref w_cur, _, _) = w_pyrs[k][lv];
+                    let (ref mut f_cur, _, _) = fused_pyr[lv];
+                    if lv + 1 == max_levels {
+                        for i in 0..(lw * lh) {
+                            f_cur[i] += w_cur[i] * g_cur[i];
+                        }
+                    } else {
+                        let (ref g_next, nw, nh) = gp[lv + 1];
+                        let up = pyr_upsample_to(g_next, nw, nh, lw, lh);
+                        for i in 0..(lw * lh) {
+                            let lap = g_cur[i] - up[i];
+                            f_cur[i] += w_cur[i] * lap;
+                        }
+                    }
+                }
+            }
+
+            // Collapse fused Laplacian pyramid bottom-up
+            let mut cur = fused_pyr[max_levels - 1].0.clone();
+            let (mut cw, mut ch) = (fused_pyr[max_levels - 1].1, fused_pyr[max_levels - 1].2);
+            for lv in (0..(max_levels - 1)).rev() {
+                let (ref lap, lw, lh) = fused_pyr[lv];
+                let up = pyr_upsample_to(&cur, cw, ch, lw, lh);
+                let mut next = vec![0.0_f32; lw * lh];
+                for i in 0..(lw * lh) {
+                    next[i] = up[i] + lap[i];
+                }
+                cur = next;
+                cw = lw;
+                ch = lh;
+            }
+            for i in 0..rlen {
+                fused_planes[sub][i] = (cur[i].exp() - LOG_EPS).clamp(0.0, effective_headroom);
+            }
+        }
+
+        // Write fused ROI back to out_slab (only rows inside [slab_y0..slab_y1]) with smooth
+        // 12-full-res-px outer cosine feather so non-ROI WOLA pixels stay bit-for-bit untouched.
+        for ly in 0..rh {
+            let hy = ry0 + ly;
+            let y0_full = hy * 2;
+            if y0_full + 1 < slab_y0 || y0_full >= slab_y1 {
+                continue;
+            }
+            let wy = {
+                let d_top = ly as f32;
+                let d_bot = (rh - 1 - ly) as f32;
+                smoothstep(0.0, FEATHER_CELLS, d_top.min(d_bot))
+            };
+            let row_off = ly * rw;
+            for lx in 0..rw {
+                let hx = rx0 + lx;
+                let x0_full = hx * 2;
+                let wx = {
+                    let d_left = lx as f32;
+                    let d_right = (rw - 1 - lx) as f32;
+                    smoothstep(0.0, FEATHER_CELLS, d_left.min(d_right))
+                };
+                // Keep pitch-dark background (< 0.08 in 0-EV) 100% untouched so +4 EV shadow
+                // fusion / WOLA denoising is preserved and coarse pyramid bands cannot ring
+                // into the dark ceiling surrounding an isolated night lamp.
+                let hl_gate = smoothstep(0.08, 0.22, tier_max_vn[0][row_off + lx]);
+                let alpha = wy * wx * hl_gate;
+                if alpha <= 1e-4 {
+                    continue;
+                }
+                for sub in 0..4_usize {
+                    let fy = y0_full + sub / 2;
+                    let fx = x0_full + sub % 2;
+                    if fy >= slab_y0 && fy < slab_y1 && fx < w {
+                        let out_idx = (fy - slab_y0) * w + fx;
+                        let orig = out_slab[out_idx];
+                        let fv = fused_planes[sub][row_off + lx];
+                        out_slab[out_idx] =
+                            (orig * (1.0 - alpha) + fv * alpha).clamp(-0.08, effective_headroom);
+                    }
+                }
+            }
+        }
+    }
 }
 
 fn finalize_merged_bayer_result(
@@ -4157,7 +5872,7 @@ fn compute_merged_highlight_diagnostics(merged: &[f32], w: usize, h: usize) -> (
             }
         }
     }
-    let green_on_main_diag = diag_cnt >= 16 && diag0_diff < diag1_diff * 0.85;
+    let green_on_main_diag = diag_cnt >= 64 && diag0_diff < diag1_diff * 0.85;
 
     for cy in (1..(ch - 1)).step_by(stride_1d) {
         let r0 = (cy * 2) * w;
@@ -4283,10 +5998,23 @@ fn merge_bayer_burst_generic<F: RawFramePixels>(
     let mut frame_aligned_ratios: Vec<f32> = Vec::with_capacity(frames.len().saturating_sub(1));
     let mut empirical_gain_ratios: Vec<f32> = Vec::with_capacity(frames.len().saturating_sub(1));
 
-    for (frame_idx, f) in frames.iter().enumerate() {
-        if frame_idx == best_ref_idx {
-            continue;
-        }
+    // Round 168: Process non-ref frames in ascending gain_to_ref order so shallower -EV
+    // brackets (e.g. -4 EV) align before deeper -EV brackets (-8 / -12+ EV) and can serve
+    // as warped 0-EV-space bridge reference pyramids.
+    let mut ordered_frame_indices: Vec<(usize, f32)> = frames
+        .iter()
+        .enumerate()
+        .filter(|&(i, _)| i != best_ref_idx)
+        .map(|(i, f)| {
+            let g = (ref_ev / f.exposure_product().max(1e-9)).clamp(1.0 / max_headroom, max_headroom);
+            (i, g)
+        })
+        .collect();
+    ordered_frame_indices.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
+    let mut minus_ev_bridge: Option<(f32, f32, RefAlignPyramid)> = None;
+
+    for (ord_pos, &(frame_idx, _)) in ordered_frame_indices.iter().enumerate() {
+        let f = &frames[frame_idx];
         if f.width() != w || f.height() != h || f.len() != w * h {
             dropped += 1;
             frame_aligned_ratios.push(0.0);
@@ -4296,30 +6024,60 @@ fn merge_bayer_burst_generic<F: RawFramePixels>(
         let f_ev = f.exposure_product().max(1e-9);
         let gain_to_ref = (ref_ev / f_ev).clamp(1.0 / max_headroom, max_headroom);
         let role = FrameRole::from_gain_to_ref(gain_to_ref);
-        let (_, _, alt_l0, alt_s0) = build_bayer_half_luma(f, gain_to_ref);
-        let align = align_half_luma_pyramid(
-            &ref_pyr,
-            &alt_l0,
-            &alt_s0,
-            gain_to_ref,
-            sigma_read_sq,
-            shot_slope,
-        );
+
+        let is_dropped_fn = |a: &TileAlignment| -> bool {
+            match role {
+                FrameRole::HighlightMinusEv => {
+                    (a.aligned_ratio < 0.20 && a.highlight_zone_ratio < 0.28)
+                        || a.good_info_tiles == 0
+                        || a.highlight_silhouette_overlap < 0.35
+                }
+                FrameRole::ShadowPlusEv => {
+                    (a.shadow_info_tiles >= 4 && a.shadow_zone_ratio < 0.25)
+                        || (a.shadow_info_tiles < 4 && a.aligned_ratio < 0.25)
+                        || a.good_info_tiles == 0
+                }
+                FrameRole::Base0Ev => a.aligned_ratio < 0.15 || a.good_info_tiles < 3,
+            }
+        };
+
+        let mut align_opt: Option<TileAlignment> = None;
+        if role == FrameRole::HighlightMinusEv {
+            if let Some((b_gain, b_noise_sq, ref b_pyr)) = minus_ev_bridge {
+                if gain_to_ref >= b_gain * 3.0 {
+                    let rel_gain = (gain_to_ref / b_gain).clamp(1.0, max_headroom);
+                    let (_, _, alt_l0_rel, alt_s0_rel) = build_bayer_half_luma(f, rel_gain);
+                    let bridged = align_half_luma_pyramid(
+                        b_pyr,
+                        &alt_l0_rel,
+                        &alt_s0_rel,
+                        rel_gain,
+                        b_noise_sq,
+                        shot_slope,
+                    );
+                    if !is_dropped_fn(&bridged) {
+                        align_opt = Some(bridged);
+                    }
+                }
+            }
+        }
+        let align = match align_opt {
+            Some(a) => a,
+            None => {
+                let (_, _, alt_l0, alt_s0) = build_bayer_half_luma(f, gain_to_ref);
+                align_half_luma_pyramid(
+                    &ref_pyr,
+                    &alt_l0,
+                    &alt_s0,
+                    gain_to_ref,
+                    sigma_read_sq,
+                    shot_slope,
+                )
+            }
+        };
         frame_aligned_ratios.push(align.aligned_ratio);
 
-        let should_drop = match role {
-            FrameRole::HighlightMinusEv => {
-                (align.aligned_ratio < 0.20 && align.highlight_zone_ratio < 0.28)
-                    || align.good_info_tiles == 0
-                    || align.highlight_silhouette_overlap < 0.35
-            }
-            FrameRole::ShadowPlusEv => {
-                (align.shadow_info_tiles >= 4 && align.shadow_zone_ratio < 0.25)
-                    || (align.shadow_info_tiles < 4 && align.aligned_ratio < 0.25)
-                    || align.good_info_tiles == 0
-            }
-            FrameRole::Base0Ev => align.aligned_ratio < 0.15 || align.good_info_tiles < 3,
-        };
+        let should_drop = is_dropped_fn(&align);
 
         if should_drop {
             dropped += 1;
@@ -4363,6 +6121,19 @@ fn merge_bayer_burst_generic<F: RawFramePixels>(
         } else {
             0.0
         };
+        // Lazily build a warped bridge pyramid only if a deeper -EV frame (>= 3x gain) follows.
+        if role == FrameRole::HighlightMinusEv && gain_to_ref >= 2.0 {
+            let has_deeper = ordered_frame_indices[ord_pos + 1..]
+                .iter()
+                .any(|&(_, ng)| ng >= gain_to_ref * 3.0);
+            if has_deeper {
+                let (_, _, nat_l0, nat_s0) = build_bayer_half_luma(f, 1.0);
+                let (w_l0, w_s0) = warp_half_luma_to_ref(&nat_l0, &nat_s0, hw, hh, &align);
+                let b_pyr = RefAlignPyramid::build(w_l0, w_s0, hw, hh);
+                let b_noise_sq = (alt_noise_std * alt_noise_std).max(1e-7);
+                minus_ev_bridge = Some((gain_to_ref, b_noise_sq, b_pyr));
+            }
+        }
         active_indices.push(frame_idx);
         active_metas.push(ActiveFrameMeta {
             gain_to_ref: effective_gain_to_ref,
@@ -4373,6 +6144,7 @@ fn merge_bayer_burst_generic<F: RawFramePixels>(
             alt_black_offset,
         });
     }
+    drop(minus_ev_bridge);
 
     drop(ref_pyr);
     let merged_frames = 1 + active_metas.len();
@@ -7445,30 +9217,98 @@ pub fn merge_raw_dng_burst_with_exposures(
     //   frames are freed immediately, keeping peak RAM < 240 MB).
     // - > 18 MP (e.g. 50 MP, 100 MB/frame): stream from disk via large 1024-row macro-slabs with
     //   persistent File handles and reused slab buffers.
-    for (idx, &p) in frame_paths.iter().enumerate() {
-        if idx == chosen_ref_idx {
-            continue;
+    // Round 168: Process non-ref frames in ascending exposure-gain order when exposure_products
+    // are known so shallower -EV brackets (-4 EV) align first and bridge deeper -EV (-8/-12+ EV).
+    let mut stream_order: Vec<(usize, f32)> = frame_paths
+        .iter()
+        .enumerate()
+        .filter(|&(i, _)| i != chosen_ref_idx)
+        .map(|(i, _)| {
+            let est_g = exposure_products
+                .and_then(|arr| arr.get(i).copied())
+                .filter(|&v| v.is_finite() && v > 1e-9)
+                .map(|ev| (ref_ev / ev).clamp(1.0 / max_headroom, max_headroom))
+                .unwrap_or(1.0);
+            (i, est_g)
+        })
+        .collect();
+    if exposure_products.is_some() {
+        stream_order.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
+    }
+    let mut minus_ev_bridge: Option<(f32, f32, RefAlignPyramid)> = None;
+    let stream_is_dropped = |role: FrameRole, a: &TileAlignment| -> bool {
+        match role {
+            FrameRole::HighlightMinusEv => {
+                (a.aligned_ratio < 0.20 && a.highlight_zone_ratio < 0.28)
+                    || a.good_info_tiles == 0
+                    || a.highlight_silhouette_overlap < 0.35
+            }
+            FrameRole::ShadowPlusEv => {
+                (a.shadow_info_tiles >= 4 && a.shadow_zone_ratio < 0.25)
+                    || (a.shadow_info_tiles < 4 && a.aligned_ratio < 0.25)
+                    || a.good_info_tiles == 0
+            }
+            FrameRole::Base0Ev => a.aligned_ratio < 0.15 || a.good_info_tiles < 3,
         }
+    };
+
+    for (ord_pos, &(idx, _)) in stream_order.iter().enumerate() {
+        let p = frame_paths[idx];
+        let has_deeper_after = |cur_g: f32| -> bool {
+            if cur_g * 3.0 > max_headroom || ord_pos + 1 >= stream_order.len() {
+                return false;
+            }
+            if exposure_products.is_some() {
+                stream_order[ord_pos + 1..].iter().any(|&(_, ng)| ng >= cur_g * 3.0)
+            } else {
+                true
+            }
+        };
         if let Some((frame, cached_half)) = preloaded_aux[idx].take() {
             let f_ev = frame.exposure_product.max(1e-9);
             let gain_to_ref = (ref_ev / f_ev).clamp(1.0 / max_headroom, max_headroom);
             let role = FrameRole::from_gain_to_ref(gain_to_ref);
             let t_a = Instant::now();
-            let (alt_l0, alt_s0) = match cached_half {
-                Some((l0, s0)) if (gain_to_ref - 1.0).abs() < 0.02 => (l0, s0),
-                _ => {
-                    let (_, _, l0, s0) = build_bayer_half_luma(&frame, gain_to_ref);
-                    (l0, s0)
+            let mut align_opt: Option<TileAlignment> = None;
+            if role == FrameRole::HighlightMinusEv {
+                if let Some((b_gain, b_noise_sq, ref b_pyr)) = minus_ev_bridge {
+                    if gain_to_ref >= b_gain * 3.0 {
+                        let rel_gain = (gain_to_ref / b_gain).clamp(1.0, max_headroom);
+                        let (_, _, alt_l0_rel, alt_s0_rel) = build_bayer_half_luma(&frame, rel_gain);
+                        let bridged = align_half_luma_pyramid(
+                            b_pyr,
+                            &alt_l0_rel,
+                            &alt_s0_rel,
+                            rel_gain,
+                            b_noise_sq,
+                            shot_slope,
+                        );
+                        if !stream_is_dropped(role, &bridged) {
+                            align_opt = Some(bridged);
+                        }
+                    }
+                }
+            }
+            let align = match align_opt {
+                Some(a) => a,
+                None => {
+                    let (alt_l0, alt_s0) = match cached_half {
+                        Some((l0, s0)) if (gain_to_ref - 1.0).abs() < 0.02 => (l0, s0),
+                        _ => {
+                            let (_, _, l0, s0) = build_bayer_half_luma(&frame, gain_to_ref);
+                            (l0, s0)
+                        }
+                    };
+                    align_half_luma_pyramid(
+                        &ref_pyr,
+                        &alt_l0,
+                        &alt_s0,
+                        gain_to_ref,
+                        sigma_read_sq,
+                        shot_slope,
+                    )
                 }
             };
-            let align = align_half_luma_pyramid(
-                &ref_pyr,
-                &alt_l0,
-                &alt_s0,
-                gain_to_ref,
-                sigma_read_sq,
-                shot_slope,
-            );
             frame_aligned_ratios.push(align.aligned_ratio);
             let should_drop = match role {
                 FrameRole::HighlightMinusEv => {
@@ -7529,6 +9369,12 @@ pub fn merge_raw_dng_burst_with_exposures(
             } else {
                 0.0
             };
+            if role == FrameRole::HighlightMinusEv && gain_to_ref >= 2.0 && has_deeper_after(gain_to_ref) {
+                let (_, _, nat_l0, nat_s0) = build_bayer_half_luma(&frame, 1.0);
+                let (w_l0, w_s0) = warp_half_luma_to_ref(&nat_l0, &nat_s0, hw, hh, &align);
+                let b_pyr = RefAlignPyramid::build(w_l0, w_s0, hw, hh);
+                minus_ev_bridge = Some((gain_to_ref, (alt_noise_std * alt_noise_std).max(1e-7), b_pyr));
+            }
             align_ms_acc += t_a.elapsed().as_millis() as u64;
             active_frames.push(ActiveDiskOrMem::Mem {
                 frame,
@@ -7574,17 +9420,40 @@ pub fn merge_raw_dng_burst_with_exposures(
                 decode_ms += t_d.elapsed().as_millis() as u64;
 
                 let t_a = Instant::now();
-                let (_, _, alt_l0, alt_s0) = build_bayer_half_luma(&frame, gain_to_ref);
-                let align = align_half_luma_pyramid(
-                    &ref_pyr,
-                    &alt_l0,
-                    &alt_s0,
-                    gain_to_ref,
-                    sigma_read_sq,
-                    shot_slope,
-                );
-                drop(alt_l0);
-                drop(alt_s0);
+                let mut align_opt: Option<TileAlignment> = None;
+                if role == FrameRole::HighlightMinusEv {
+                    if let Some((b_gain, b_noise_sq, ref b_pyr)) = minus_ev_bridge {
+                        if gain_to_ref >= b_gain * 3.0 {
+                            let rel_gain = (gain_to_ref / b_gain).clamp(1.0, max_headroom);
+                            let (_, _, alt_l0_rel, alt_s0_rel) = build_bayer_half_luma(&frame, rel_gain);
+                            let bridged = align_half_luma_pyramid(
+                                b_pyr,
+                                &alt_l0_rel,
+                                &alt_s0_rel,
+                                rel_gain,
+                                b_noise_sq,
+                                shot_slope,
+                            );
+                            if !stream_is_dropped(role, &bridged) {
+                                align_opt = Some(bridged);
+                            }
+                        }
+                    }
+                }
+                let align = match align_opt {
+                    Some(a) => a,
+                    None => {
+                        let (_, _, alt_l0, alt_s0) = build_bayer_half_luma(&frame, gain_to_ref);
+                        align_half_luma_pyramid(
+                            &ref_pyr,
+                            &alt_l0,
+                            &alt_s0,
+                            gain_to_ref,
+                            sigma_read_sq,
+                            shot_slope,
+                        )
+                    }
+                };
                 frame_aligned_ratios.push(align.aligned_ratio);
 
                 let should_drop = match role {
@@ -7647,6 +9516,12 @@ pub fn merge_raw_dng_burst_with_exposures(
                 } else {
                     0.0
                 };
+                if role == FrameRole::HighlightMinusEv && gain_to_ref >= 2.0 && has_deeper_after(gain_to_ref) {
+                    let (_, _, nat_l0, nat_s0) = build_bayer_half_luma(&frame, 1.0);
+                    let (w_l0, w_s0) = warp_half_luma_to_ref(&nat_l0, &nat_s0, hw, hh, &align);
+                    let b_pyr = RefAlignPyramid::build(w_l0, w_s0, hw, hh);
+                    minus_ev_bridge = Some((gain_to_ref, (alt_noise_std * alt_noise_std).max(1e-7), b_pyr));
+                }
                 align_ms_acc += t_a.elapsed().as_millis() as u64;
                 active_frames.push(ActiveDiskOrMem::Mem {
                     frame,
@@ -7663,22 +9538,46 @@ pub fn merge_raw_dng_burst_with_exposures(
             }
 
             let t_a = Instant::now();
-            let Ok((_, _, alt_l0, alt_s0)) = build_pmraw_half_luma_streaming(p, &hdr, gain_to_ref) else {
-                dropped += 1;
-                frame_aligned_ratios.push(0.0);
-                empirical_gain_ratios.push(1.0);
-                continue;
+            let mut align_opt: Option<TileAlignment> = None;
+            if role == FrameRole::HighlightMinusEv {
+                if let Some((b_gain, b_noise_sq, ref b_pyr)) = minus_ev_bridge {
+                    if gain_to_ref >= b_gain * 3.0 {
+                        let rel_gain = (gain_to_ref / b_gain).clamp(1.0, max_headroom);
+                        if let Ok((_, _, alt_l0_rel, alt_s0_rel)) = build_pmraw_half_luma_streaming(p, &hdr, rel_gain) {
+                            let bridged = align_half_luma_pyramid(
+                                b_pyr,
+                                &alt_l0_rel,
+                                &alt_s0_rel,
+                                rel_gain,
+                                b_noise_sq,
+                                shot_slope,
+                            );
+                            if !stream_is_dropped(role, &bridged) {
+                                align_opt = Some(bridged);
+                            }
+                        }
+                    }
+                }
+            }
+            let align = match align_opt {
+                Some(a) => a,
+                None => {
+                    let Ok((_, _, alt_l0, alt_s0)) = build_pmraw_half_luma_streaming(p, &hdr, gain_to_ref) else {
+                        dropped += 1;
+                        frame_aligned_ratios.push(0.0);
+                        empirical_gain_ratios.push(1.0);
+                        continue;
+                    };
+                    align_half_luma_pyramid(
+                        &ref_pyr,
+                        &alt_l0,
+                        &alt_s0,
+                        gain_to_ref,
+                        sigma_read_sq,
+                        shot_slope,
+                    )
+                }
             };
-            let align = align_half_luma_pyramid(
-                &ref_pyr,
-                &alt_l0,
-                &alt_s0,
-                gain_to_ref,
-                sigma_read_sq,
-                shot_slope,
-            );
-            drop(alt_l0);
-            drop(alt_s0);
             frame_aligned_ratios.push(align.aligned_ratio);
 
             let should_drop = match role {
@@ -7752,6 +9651,13 @@ pub fn merge_raw_dng_burst_with_exposures(
             } else {
                 0.0
             };
+            if role == FrameRole::HighlightMinusEv && gain_to_ref >= 2.0 && has_deeper_after(gain_to_ref) {
+                if let Ok((_, _, nat_l0, nat_s0)) = build_pmraw_half_luma_streaming(p, &hdr, 1.0) {
+                    let (w_l0, w_s0) = warp_half_luma_to_ref(&nat_l0, &nat_s0, hw, hh, &align);
+                    let b_pyr = RefAlignPyramid::build(w_l0, w_s0, hw, hh);
+                    minus_ev_bridge = Some((gain_to_ref, (alt_noise_std * alt_noise_std).max(1e-7), b_pyr));
+                }
+            }
             align_ms_acc += t_a.elapsed().as_millis() as u64;
             active_frames.push(ActiveDiskOrMem::PmRaw {
                 path: p.to_path_buf(),
@@ -7788,17 +9694,40 @@ pub fn merge_raw_dng_burst_with_exposures(
 
         let t_a = Instant::now();
         let role = FrameRole::from_gain_to_ref(gain_to_ref);
-        let (_, _, alt_l0, alt_s0) = build_bayer_half_luma(&frame, gain_to_ref);
-        let align = align_half_luma_pyramid(
-            &ref_pyr,
-            &alt_l0,
-            &alt_s0,
-            gain_to_ref,
-            sigma_read_sq,
-            shot_slope,
-        );
-        drop(alt_l0);
-        drop(alt_s0);
+        let mut align_opt: Option<TileAlignment> = None;
+        if role == FrameRole::HighlightMinusEv {
+            if let Some((b_gain, b_noise_sq, ref b_pyr)) = minus_ev_bridge {
+                if gain_to_ref >= b_gain * 3.0 {
+                    let rel_gain = (gain_to_ref / b_gain).clamp(1.0, max_headroom);
+                    let (_, _, alt_l0_rel, alt_s0_rel) = build_bayer_half_luma(&frame, rel_gain);
+                    let bridged = align_half_luma_pyramid(
+                        b_pyr,
+                        &alt_l0_rel,
+                        &alt_s0_rel,
+                        rel_gain,
+                        b_noise_sq,
+                        shot_slope,
+                    );
+                    if !stream_is_dropped(role, &bridged) {
+                        align_opt = Some(bridged);
+                    }
+                }
+            }
+        }
+        let align = match align_opt {
+            Some(a) => a,
+            None => {
+                let (_, _, alt_l0, alt_s0) = build_bayer_half_luma(&frame, gain_to_ref);
+                align_half_luma_pyramid(
+                    &ref_pyr,
+                    &alt_l0,
+                    &alt_s0,
+                    gain_to_ref,
+                    sigma_read_sq,
+                    shot_slope,
+                )
+            }
+        };
         frame_aligned_ratios.push(align.aligned_ratio);
 
         let should_drop = match role {
@@ -7861,6 +9790,12 @@ pub fn merge_raw_dng_burst_with_exposures(
         } else {
             0.0
         };
+        if role == FrameRole::HighlightMinusEv && gain_to_ref >= 2.0 && has_deeper_after(gain_to_ref) {
+            let (_, _, nat_l0, nat_s0) = build_bayer_half_luma(&frame, 1.0);
+            let (w_l0, w_s0) = warp_half_luma_to_ref(&nat_l0, &nat_s0, hw, hh, &align);
+            let b_pyr = RefAlignPyramid::build(w_l0, w_s0, hw, hh);
+            minus_ev_bridge = Some((gain_to_ref, (alt_noise_std * alt_noise_std).max(1e-7), b_pyr));
+        }
         align_ms_acc += t_a.elapsed().as_millis() as u64;
         active_frames.push(ActiveDiskOrMem::Mem {
             frame,
@@ -7875,6 +9810,7 @@ pub fn merge_raw_dng_burst_with_exposures(
         });
     }
 
+    drop(minus_ev_bridge);
     drop(ref_pyr);
 
     if active_frames.is_empty() {
@@ -11970,4 +13906,1055 @@ mod tests {
         );
     }
 
+
+    #[test]
+    fn round163_static_and_moving_highlight_no_black_outline_or_rainbow_blocks() {
+        let w = 160_usize;
+        let h = 160_usize;
+        let black = [64.0_f32; 4];
+        let white = [1023.0_f32; 4];
+        let span = white[0] - black[0];
+        // Realistic sensor WB: G is ~1.9x stronger than R/B in raw DN, so G clips first.
+        let raw_wb_inv = [0.55_f32, 1.0_f32, 1.0_f32, 0.52_f32];
+        let wb = [1.0 / 0.55, 1.0, 1.0 / 0.52, 1.0];
+
+        let make_frame = |exp: f32, sub_dx: f32, sub_dy: f32, move_dx: f32, seed: u64| -> RawBurstFrame {
+            let mut data = vec![0.0_f32; w * h];
+            let mut rng = seed;
+            for y in 0..h {
+                for x in 0..w {
+                    let sub = (y & 1) * 2 + (x & 1);
+                    let fx = x as f32 - sub_dx;
+                    let fy = y as f32 - sub_dy;
+                    // Static night headlight at (52, 52): steep core (6.0) + soft glow (0.18) on dark 0.02 bg
+                    let d_lamp = ((fx - 52.0).powi(2) + (fy - 52.0).powi(2)).sqrt();
+                    let mut scene = 0.02_f32;
+                    if d_lamp < 8.5 {
+                        scene = 6.0;
+                    } else if d_lamp < 16.0 {
+                        let t = (d_lamp - 8.5) / 7.5;
+                        scene = 0.02 + 0.30 * (1.0 - t) * (1.0 - t);
+                    }
+                    // Moving bright neutral object near (112, 108) shifted by move_dx across 0EV frames
+                    let d_mov = ((fx - (112.0 + move_dx)).powi(2) + (fy - 108.0).powi(2)).sqrt();
+                    if d_mov < 10.0 {
+                        scene = scene.max(0.75);
+                    }
+                    // High-contrast alignment grid in corners so alignment locks cleanly
+                    if (x < 24 || x > w - 24) && ((x / 4 + y / 4) % 2 == 0) {
+                        scene = scene.max(0.25);
+                    }
+                    rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1);
+                    let n = (((rng >> 40) as f32 / ((1_u32 << 24) as f32)) - 0.5) * 0.006;
+                    let raw_norm = (scene * exp * raw_wb_inv[sub] + n).clamp(0.0, 1.0);
+                    data[y * w + x] = black[sub] + raw_norm * span;
+                }
+            }
+            RawBurstFrame {
+                width: w,
+                height: h,
+                data,
+                black,
+                white,
+                exposure_product: exp,
+            }
+        };
+
+        let frames = vec![
+            make_frame(1.0, 0.0, 0.0, 0.0, 101),       // 0EV ref
+            make_frame(1.0, 0.35, -0.25, 10.0, 202),   // 0EV alt1 (subpixel shift + moving object)
+            make_frame(1.0, -0.30, 0.40, 18.0, 303),   // 0EV alt2
+            make_frame(0.125, 0.25, 0.25, 0.0, 404),   // -3EV
+            make_frame(0.015625, -0.20, 0.15, 0.0, 505), // -6EV
+        ];
+
+        let res = merge_bayer_burst_in_memory(&frames, 8.0);
+        let cfa = rawler::CFA::new("RGGB");
+        let identity = [[1.0_f32, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+        let (_, _, rgb) = crate::decode::demosaic_bayer_malvar_he_cutler(
+            &res.linear_bayer,
+            w,
+            h,
+            0,
+            0,
+            w,
+            h,
+            &cfa,
+            [0.0; 4],
+            [1.0; 4],
+            wb,
+            &identity,
+        );
+
+        // 1. Static headlight core recovered (> 3.0)
+        let core_g = res.linear_bayer[52 * w + 53];
+        assert!(core_g > 3.0, "headlight core must be recovered, got {core_g:.3}");
+
+        // 2. Zero 1px black-outline undershoot around static headlight perimeter (r in 7.5..12.5)
+        let mut min_rim_bayer = f32::INFINITY;
+        for y in 36..68 {
+            for x in 36..68 {
+                let d = (((x as f32) - 52.0).powi(2) + ((y as f32) - 52.0).powi(2)).sqrt();
+                if (7.5..=12.5).contains(&d) {
+                    let v = res.linear_bayer[y * w + x];
+                    if v < min_rim_bayer {
+                        min_rim_bayer = v;
+                    }
+                }
+            }
+        }
+        assert!(
+            min_rim_bayer >= -1e-4,
+            "static headlight rim must not undershoot into black outline: min_rim_bayer={min_rim_bayer:.5}"
+        );
+
+        // 3. Zero rainbow ring in outer halo (r in 10.5..24.0) & zero 16x16 rainbow blocks on moving object
+        let mut max_halo_chroma = 0.0_f32;
+        for y in 28..76 {
+            for x in 28..76 {
+                let d = (((x as f32) - 52.0).powi(2) + ((y as f32) - 52.0).powi(2)).sqrt();
+                if (10.5..=24.0).contains(&d) {
+                    let p = rgb[y * w + x];
+                    let spread = (p[0] - p[1]).abs().max((p[2] - p[1]).abs());
+                    if spread > max_halo_chroma {
+                        max_halo_chroma = spread;
+                    }
+                }
+            }
+        }
+        assert!(
+            max_halo_chroma < 0.08,
+            "static headlight halo must not exhibit rainbow chromatic rings: max_halo_chroma={max_halo_chroma:.4}"
+        );
+
+        let mut max_mov_chroma = 0.0_f32;
+        for y in 92..126 {
+            for x in 96..144 {
+                let p = rgb[y * w + x];
+                let spread = (p[0] - p[1]).abs().max((p[2] - p[1]).abs());
+                if spread > max_mov_chroma {
+                    max_mov_chroma = spread;
+                }
+            }
+        }
+        let single_res = merge_bayer_burst_in_memory(&frames[0..1], 8.0);
+        let (_, _, single_rgb) = crate::decode::demosaic_bayer_malvar_he_cutler(
+            &single_res.linear_bayer, w, h, 0, 0, w, h, &cfa, [0.0; 4], [1.0; 4], wb, &identity,
+        );
+        let mut single_mov_chroma = 0.0_f32;
+        let mut max_mov_chroma_delta = 0.0_f32;
+        for y in 92..126 {
+            for x in 96..144 {
+                let p = rgb[y * w + x];
+                let sp = single_rgb[y * w + x];
+                let spread = (p[0] - p[1]).abs().max((p[2] - p[1]).abs());
+                let s_spread = (sp[0] - sp[1]).abs().max((sp[2] - sp[1]).abs());
+                single_mov_chroma = single_mov_chroma.max(s_spread);
+                max_mov_chroma_delta = max_mov_chroma_delta.max(spread - s_spread);
+            }
+        }
+        assert!(
+            max_mov_chroma_delta < 0.05,
+            "moving bright object must not add 16x16 magenta/cyan monster blocks over single-frame baseline: merged={max_mov_chroma:.4}, single={single_mov_chroma:.4}, delta={max_mov_chroma_delta:.4}"
+        );
+    }
+    #[test]
+    fn round166_mid_ev_bloom_rim_avoids_saturated_shelf_and_dark_dip_at_8ev_and_12ev() {
+        // Reproduces PM_20261219_232348_683.pmdng:
+        // On a steep GBRG white lamp where shallower -EV frames bloom slightly wider than
+        // deeper -EV frames (at both 0/-4/-8 EV and 0/-4/-8/-12 EV multi-tier brackets),
+        // floor_consist must let the clean unsaturated deeper -EV frame take over smoothly
+        // without locking a saturated mid-EV shelf or punching a non-monotonic dark groove.
+        let w = 160usize;
+        let h = 160usize;
+        let black = [64.0_f32; 4];
+        let white = [4095.0_f32; 4];
+        let span = white[0] - black[0];
+        let wb = [1.535_f32, 1.0, 2.381]; // R, G, B (GBRG: 0=Gb, 1=B, 2=R, 3=Gr)
+
+        let make_frame = |gain_to_ref: f32, bloom_radius_boost: f32, core_peak: f32| -> RawBurstFrame {
+            let mut data = vec![0.0_f32; w * h];
+            for y in 0..h {
+                for x in 0..w {
+                    let sub = (y % 2) * 2 + (x % 2);
+                    let bg = 0.08 + 0.03 * ((x as f32 * 0.21).sin() * (y as f32 * 0.17).cos()).abs();
+                    let dy = (y as f32 - 80.0) / (18.0 + bloom_radius_boost);
+                    let dx = (x as f32 - 80.0) / (30.0 + bloom_radius_boost);
+                    let r = (dx * dx + dy * dy).sqrt();
+                    let lamp = if r <= 1.0 {
+                        core_peak
+                    } else {
+                        let d = r - 1.0;
+                        // Steep optical PSF cliff (~2x per pixel near rim)
+                        core_peak * (-d * 10.5).exp()
+                    };
+                    let ch_scale = match sub {
+                        0 | 3 => 1.0,          // Gb, Gr
+                        1 => 1.0 / wb[2],      // B
+                        _ => 1.0 / wb[0],      // R
+                    };
+                    let lin = (bg + lamp) * ch_scale;
+                    let norm = (lin / gain_to_ref).clamp(0.0, 1.0);
+                    data[y * w + x] = black[sub] + norm * span;
+                }
+            }
+            RawBurstFrame {
+                width: w,
+                height: h,
+                data,
+                black,
+                white,
+                exposure_product: 1.0 / gain_to_ref,
+            }
+        };
+
+        // Case A: 8-EV bracket (0 / -4 / -8 EV) with -4 EV blooming +2.2px wider than -8 EV
+        let frames_8ev = vec![
+            make_frame(1.0, 3.0, 320.0),
+            make_frame(16.0, 2.2, 320.0),
+            make_frame(256.0, 0.0, 320.0),
+        ];
+        let res8 = merge_bayer_burst_in_memory(&frames_8ev, 8.0);
+        // Walk vertically from outer halo (y=46) into top core (y=66) at x=80:
+        // must rise monotonically without a >15% dark dip or pinned 15.95-16.05 shelf with Gr/Gb split.
+        let mut prev_g = 0.0_f32;
+        let mut shelf_split_cells = 0usize;
+        for cy in 23..33 {
+            let y = cy * 2;
+            let gb = res8.linear_bayer[y * w + 80];
+            let gr = res8.linear_bayer[(y + 1) * w + 81];
+            let g_avg = 0.5 * (gb + gr);
+            assert!(
+                g_avg >= prev_g * 0.72,
+                "8-EV lamp rim must not dip non-monotonically at y={y}: prev={prev_g:.2}, cur={g_avg:.2} (gb={gb:.2}, gr={gr:.2})"
+            );
+            prev_g = g_avg;
+            if (14.5..=16.5).contains(&gb.max(gr)) {
+                let ratio = gr / gb.max(1e-4);
+                if !(0.80..=1.25).contains(&ratio) && (gb - gr).abs() > 2.0 {
+                    shelf_split_cells += 1;
+                }
+            }
+        }
+        assert_eq!(
+            shelf_split_cells, 0,
+            "8-EV lamp rim must have zero Gr/Gb-split -4EV shelf cells, got {shelf_split_cells}"
+        );
+
+        // Case B: 12-EV multi-tier bracket (0 / -4 / -8 / -12 EV) with -4 EV & -8 EV blooming wider
+        let frames_12ev = vec![
+            make_frame(1.0, 3.5, 4500.0),
+            make_frame(16.0, 2.5, 4500.0),
+            make_frame(256.0, 1.8, 4500.0),
+            make_frame(4096.0, 0.0, 4500.0),
+        ];
+        let res12 = merge_bayer_burst_in_memory(&frames_12ev, 12.0);
+        let mut prev_g12 = 0.0_f32;
+        for cy in 20..33 {
+            let y = cy * 2;
+            let gb = res12.linear_bayer[y * w + 80];
+            let gr = res12.linear_bayer[(y + 1) * w + 81];
+            let g_avg = 0.5 * (gb + gr);
+            assert!(
+                g_avg >= prev_g12 * 0.82,
+                "12-EV multi-tier lamp rim must not dip non-monotonically at y={y}: prev={prev_g12:.2}, cur={g_avg:.2}"
+            );
+            prev_g12 = g_avg;
+        }
+        let core_g12 = res12.linear_bayer[80 * w + 80];
+        assert!(
+            core_g12 >= 3500.0,
+            "12-EV core must preserve >8EV highlight headroom (>=3500), got {core_g12:.1}"
+        );
+    }
+
+    #[test]
+    fn round166_pass_b2_mid_ev_fallback_next_to_steep_cliff_has_no_gr_gb_zebra_or_dipole() {
+        // Forces a -4 EV (16x) fallback ring (where -8 EV is dark/PWM-off on the outer shelf)
+        // directly adjacent to a steep 2x-per-pixel -8 EV cliff in GBRG layout.
+        // Pass B2 must reject steep-cliff neighbors and never stamp Gr!=Gb zebra stripes
+        // or Cyan/Orange dipoles onto the flat mid-EV fallback cells.
+        let w = 128usize;
+        let h = 128usize;
+        let black = [64.0_f32; 4];
+        let white = [4095.0_f32; 4];
+        let span = white[0] - black[0];
+        let wb = [1.535_f32, 1.0, 2.381];
+
+        let make_frame = |gain_to_ref: f32, is_deep: bool| -> RawBurstFrame {
+            let mut data = vec![0.0_f32; w * h];
+            for y in 0..h {
+                for x in 0..w {
+                    let sub = (y % 2) * 2 + (x % 2);
+                    let bg = 0.06 + 0.025 * ((x as f32 * 0.23).sin() * (y as f32 * 0.19).cos()).abs();
+                    // Horizontal lamp band: core at y in [44..84], steep cliff at y in [38..44] & [84..90]
+                    // Outer -4EV-saturated shelf at y in [90..98] where deep -8EV drops to PWM-off (0.05)
+                    let lamp = if (44..=84).contains(&y) && (32..=96).contains(&x) {
+                        240.0
+                    } else if (85..=89).contains(&y) && (32..=96).contains(&x) {
+                        // Steep 2x-per-pixel vertical cliff: 160 -> 80 -> 40 -> 20 -> 10
+                        240.0 * 0.5_f32.powi((y - 84) as i32)
+                    } else if (90..=98).contains(&y) && (32..=96).contains(&x) {
+                        if is_deep { 0.2 } else { 22.0 }
+                    } else {
+                        0.0
+                    };
+                    let ch_scale = match sub {
+                        0 | 3 => 1.0,     // Gb, Gr
+                        1 => 1.0 / wb[2], // B
+                        _ => 1.0 / wb[0], // R
+                    };
+                    let lin = (bg + lamp) * ch_scale;
+                    let norm = (lin / gain_to_ref).clamp(0.0, 1.0);
+                    data[y * w + x] = black[sub] + norm * span;
+                }
+            }
+            RawBurstFrame {
+                width: w,
+                height: h,
+                data,
+                black,
+                white,
+                exposure_product: 1.0 / gain_to_ref,
+            }
+        };
+
+        let frames = vec![
+            make_frame(1.0, false),
+            make_frame(16.0, false),
+            make_frame(256.0, true),
+        ];
+        let res = merge_bayer_burst_in_memory(&frames, 8.0);
+        // Check the forced -4EV fallback shelf at y=92..96, x=56..72:
+        // Gb and Gr must remain tightly balanced (zero Pass B2 cliff-copied zebra stripes!)
+        let mut max_gr_gb_dev = 0.0_f32;
+        for cy in 46..48 {
+            let y = cy * 2;
+            for cx in 28..36 {
+                let x = cx * 2;
+                let gb = res.linear_bayer[y * w + x];
+                let gr = res.linear_bayer[(y + 1) * w + (x + 1)];
+                if gb.max(gr) >= 12.0 {
+                    let dev = (gr / gb.max(1e-4) - 1.0).abs();
+                    if dev > max_gr_gb_dev {
+                        max_gr_gb_dev = dev;
+                    }
+                }
+            }
+        }
+        assert!(
+            max_gr_gb_dev < 0.08,
+            "Pass B2 mid-EV fallback next to steep cliff must not split Gr/Gb: max_dev={max_gr_gb_dev:.4}"
+        );
+    }
+
+
+    #[test]
+    fn round167_deep_minus_ev_night_lamp_alignment_locks_large_shift_at_8ev_and_12ev() {
+        // Real-world PM_20261219_235511_528 regression:
+        // Night scene where >98% of pixels are dark (0.03) and two small bright lamps occupy <2%
+        // of the frame. Deep -EV (-8 EV / -12 EV) is shifted by (+10, -10) full-res px (+5, -5 half-res).
+        // Highlight-focused coarse search + sparse-highlight affine filtering must lock onto the
+        // true shift without being diluted to (0, 0) by the 98% dark background.
+        let w = 256_usize;
+        let h = 256_usize;
+        let black = [64.0_f32; 4];
+        let white = [1023.0_f32; 4];
+        let span = white[0] - black[0];
+
+        for &(hdr_stops, deep_gain, lamp_peak) in &[(8.0_f32, 256.0_f32, 160.0_f32), (12.0_f32, 4096.0_f32, 2400.0_f32)] {
+            let sample = |y: f32, x: f32| -> f32 {
+                // Two small bright lamps (~1.5% total area) on a dark 0.03 night ceiling
+                let d1 = ((y - 96.0).powi(2) + (x - 96.0).powi(2)).sqrt();
+                let d2 = ((y - 168.0).powi(2) + (x - 168.0).powi(2)).sqrt();
+                let mut v = 0.03_f32;
+                for d in [d1, d2] {
+                    if d < 10.0 {
+                        v = v.max(lamp_peak);
+                    } else if d < 14.0 {
+                        let t = (14.0 - d) / 4.0;
+                        v = v.max(0.03 + t * t * 14.0);
+                    }
+                }
+                v
+            };
+
+            let make_frame = |gain_to_ref: f32, sy_off: isize, sx_off: isize| -> RawBurstFrame {
+                let mut data = vec![0.0_f32; w * h];
+                for y in 0..h {
+                    for x in 0..w {
+                        let sy = (y as isize - sy_off).clamp(0, h as isize - 1) as f32;
+                        let sx = (x as isize - sx_off).clamp(0, w as isize - 1) as f32;
+                        let raw_n = (sample(sy, sx) / gain_to_ref).clamp(0.0, 1.0);
+                        data[y * w + x] = black[0] + raw_n * span;
+                    }
+                }
+                RawBurstFrame {
+                    width: w,
+                    height: h,
+                    data,
+                    black,
+                    white,
+                    exposure_product: 1.0 / gain_to_ref,
+                }
+            };
+
+            let frames = vec![
+                make_frame(1.0, 0, 0),
+                make_frame(16.0, 0, 0),
+                make_frame(deep_gain, 10, -10),
+            ];
+            let res = merge_bayer_burst_in_memory(&frames, hdr_stops);
+            assert_eq!(res.merged_frames, 3, "tier {hdr_stops}EV: all 3 frames must merge");
+            // Lamp 1 center at (96, 96) must recover true deep-EV lamp peak (not misaligned dark/shelf)
+            let core = res.linear_bayer[96 * w + 96];
+            assert!(
+                core > lamp_peak * 0.65,
+                "tier {hdr_stops}EV: aligned lamp core must recover >{:.1}, got {core:.2}",
+                lamp_peak * 0.65
+            );
+            // Opposite side (96+10, 96-10) = (106, 86) where unaligned lamp would have landed must stay dark!
+            let ghost = res.linear_bayer[106 * w + 86];
+            assert!(
+                ghost < 1.5,
+                "tier {hdr_stops}EV: unaligned lamp position must have zero ghost, got {ghost:.2}"
+            );
+        }
+    }
+
+    #[test]
+    fn round168_chained_bridge_ev_alignment_locks_per_lamp_rotation_shear_at_8ev_and_12ev() {
+        // Real-world PM_20261220_002033_238 regression:
+        // 4 bright lamps across a 10-bit night scene where 0-EV clips to huge flat 1.0 blobs
+        // (zero interior gradient), -4 EV captures crisp 2..15 lamp rims, and deep -EV (-8/-12 EV)
+        // has a real vertical rotation/tilt shear (top lamps shifted -4px y, bottom lamps +4px y,
+        // plus horizontal shift). Chained bridge-EV alignment (0 <- -4 <- -8 <- -12 EV) must lock
+        // every lamp's local position cleanly without eccentric crescent drift.
+        let w = 256_usize;
+        let h = 256_usize;
+        let black = [64.0_f32; 4];
+        let white = [1023.0_f32; 4];
+        let span = white[0] - black[0];
+
+        let lamps: [(f32, f32); 4] = [
+            (64.0, 64.0),
+            (64.0, 192.0),
+            (192.0, 64.0),
+            (192.0, 192.0),
+        ];
+
+        for &(hdr_stops, ref tiers, lamp_peak) in &[
+            (8.0_f32, vec![1.0_f32, 16.0, 256.0], 180.0_f32),
+            (12.0_f32, vec![1.0_f32, 16.0, 256.0, 4096.0], 2800.0_f32),
+        ] {
+            let sample = |y: f32, x: f32| -> f32 {
+                let mut v = 0.02_f32;
+                for &(ly, lx) in &lamps {
+                    let d = ((y - ly).powi(2) + (x - lx).powi(2)).sqrt();
+                    if d < 10.0 {
+                        v = v.max(lamp_peak);
+                    } else if d < 22.0 {
+                        // Crisp 2..15 rim visible in -4 EV, clipped flat 1.0 in 0-EV
+                        let t = (22.0 - d) / 12.0;
+                        v = v.max(0.02 + t * t * 18.0);
+                    } else if d < 32.0 {
+                        // Wide 0-EV bloom plateau (>1.0)
+                        let t = (32.0 - d) / 10.0;
+                        v = v.max(0.02 + t * 1.4);
+                    }
+                }
+                v
+            };
+
+            let make_frame = |gain_to_ref: f32, apply_shear: bool| -> RawBurstFrame {
+                let mut data = vec![0.0_f32; w * h];
+                for y in 0..h {
+                    for x in 0..w {
+                        // Apply opposite-sign vertical tilt/rotation shear on deepest -EV
+                        // (top lamps y=64 shift -4px, bottom lamps y=192 shift +4px, plus +4px x)
+                        let (sy, sx) = if apply_shear {
+                            let dy = ((y as f32 - 128.0) / 64.0) * 3.0;
+                            let dx = 4.0_f32;
+                            ((y as f32 - dy).clamp(0.0, (h - 1) as f32), (x as f32 - dx).clamp(0.0, (w - 1) as f32))
+                        } else {
+                            (y as f32, x as f32)
+                        };
+                        let raw_n = (sample(sy, sx) / gain_to_ref).clamp(0.0, 1.0);
+                        // Quantize to realistic 10-bit ADU so 0-EV ceiling is drowned in deep -EV
+                        let adu = (black[0] + raw_n * span).round();
+                        data[y * w + x] = adu;
+                    }
+                }
+                RawBurstFrame {
+                    width: w,
+                    height: h,
+                    data,
+                    black,
+                    white,
+                    exposure_product: 1.0 / gain_to_ref,
+                }
+            };
+
+            let deepest = *tiers.last().unwrap();
+            let frames: Vec<RawBurstFrame> = tiers
+                .iter()
+                .map(|&g| make_frame(g, (g - deepest).abs() < 1e-3))
+                .collect();
+            let res = merge_bayer_burst_in_memory(&frames, hdr_stops);
+            assert_eq!(
+                res.merged_frames,
+                frames.len(),
+                "tier {hdr_stops}EV: all {} frames must align and merge",
+                frames.len()
+            );
+
+            // Every single one of the 4 sheared lamps must recover its true core at the exact
+            // reference center and have zero shifted core ghost at the sheared offset!
+            for &(ly, lx) in &lamps {
+                let cy = ly as usize;
+                let cx = lx as usize;
+                let core = res.linear_bayer[cy * w + cx];
+                assert!(
+                    core > lamp_peak * 0.65,
+                    "tier {hdr_stops}EV lamp ({cy},{cx}): bridged core must recover >{:.1}, got {core:.2}",
+                    lamp_peak * 0.65
+                );
+                // Measure centroid of bright core (> lamp_peak * 0.35) around this lamp
+                let mut sy_sum = 0.0_f64;
+                let mut sx_sum = 0.0_f64;
+                let mut cnt = 0_usize;
+                for y in (cy - 20)..=(cy + 20) {
+                    for x in (cx - 20)..=(cx + 20) {
+                        if res.linear_bayer[y * w + x] > lamp_peak * 0.35 {
+                            sy_sum += y as f64;
+                            sx_sum += x as f64;
+                            cnt += 1;
+                        }
+                    }
+                }
+                assert!(cnt >= 50, "tier {hdr_stops}EV lamp ({cy},{cx}) core too small: {cnt}");
+                let err_y = (sy_sum / cnt as f64 - ly as f64).abs();
+                let err_x = (sx_sum / cnt as f64 - lx as f64).abs();
+                assert!(
+                    err_y <= 1.5 && err_x <= 1.5,
+                    "tier {hdr_stops}EV lamp ({cy},{cx}) centroid misaligned: err=({err_y:.2}y, {err_x:.2}x)"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn round168_bloomed_mid_ev_rim_hands_off_cleanly_without_grey_donut_or_purple() {
+        // Real-world PM_20261220_002033_238 regression (GBRG, WB=[R=1.51, G=1.0, B=2.42]):
+        // 1) Where -4 EV blooms to 16.0 while aligned -8 EV cleanly reads 6.0..14.0, floor_consist
+        //    [0.15, 0.35] must hand off cleanly to -8 EV (NO giant 16.0 grey donut!).
+        // 2) Where -8 EV is genuinely PWM-OFF dark (< 0.15x = 2.4), sat_floor=16.0 holds AND
+        //    Pass B2 smooth outer-halo fallback neutralizes R_wb/B_wb (NO neon purple!).
+        let w = 128_usize;
+        let h = 128_usize;
+        let black = [64.0_f32; 4];
+        let white = [1023.0_f32; 4];
+        let span = white[0] - black[0];
+        let inv_r = 1.0 / 1.51_f32;
+        let inv_b = 1.0 / 2.42_f32;
+
+        // Case 1: Symmetric 2D circular lamp where -4 EV blooms +3px wider (clipping at 16.0)
+        // while aligned -8 EV smoothly reads ~9.0..13.0 on the outer rim -> 80.0 in the core.
+        let make_bloom_frame = |gain_to_ref: f32, is_deep: bool| -> RawBurstFrame {
+            let mut data = vec![0.0_f32; w * h];
+            for y in 0..h {
+                for x in 0..w {
+                    let ch_mult = match (y & 1, x & 1) {
+                        (0, 0) | (1, 1) => 1.0_f32,
+                        (0, 1) => inv_b,
+                        _ => inv_r,
+                    };
+                    let d = ((y as f32 - 64.0).powi(2) + (x as f32 - 64.0).powi(2)).sqrt();
+                    let luma = if d <= 16.0 {
+                        80.0
+                    } else if d <= 22.0 {
+                        // -4 EV blooms to 24.0 (clips at 16.0), while -8 EV smoothly drops 14.0 -> 8.0
+                        if is_deep { 14.0 - (d - 16.0) } else { 24.0 }
+                    } else {
+                        (0.40 + 4.0 * (-(d - 22.0) * 0.25).exp()).max(0.05)
+                    };
+                    let raw_n = ((luma * ch_mult) / gain_to_ref).clamp(0.0, 1.0);
+                    data[y * w + x] = black[0] + raw_n * span;
+                }
+            }
+            RawBurstFrame { width: w, height: h, data, black, white, exposure_product: 1.0 / gain_to_ref }
+        };
+        let res_bloom = merge_bayer_burst_in_memory(
+            &[make_bloom_frame(1.0, false), make_bloom_frame(16.0, false), make_bloom_frame(256.0, true)],
+            8.0,
+        );
+        // At d=20 (y=44, x=64), -8 EV is 10.0 while -4 EV bloomed to 16.0: must hand off to ~10.0 (NO 16.0 grey donut!)
+        let rim_g = res_bloom.linear_bayer[44 * w + 64];
+        assert!(
+            rim_g < 12.5 && rim_g > 7.5,
+            "bloomed -4EV rim must hand off to clean -8EV (~10.0) without 16.0 grey donut, got {rim_g:.2}"
+        );
+
+        // Case 2: Genuine PWM-OFF dark gap (< 0.15x) next to steep cliff -> holds sat_floor=16.0
+        // AND Pass B2 outer-halo fallback neutralizes R_wb/B_wb (zero neon purple).
+        let make_pwm_frame = |gain_to_ref: f32, is_deep: bool| -> RawBurstFrame {
+            let mut data = vec![0.0_f32; w * h];
+            for y in 0..h {
+                for x in 0..w {
+                    let ch_mult = match (y & 1, x & 1) {
+                        (0, 0) | (1, 1) => 1.0_f32,
+                        (0, 1) => inv_b,
+                        _ => inv_r,
+                    };
+                    let luma = if y < 50 {
+                        0.60 + 0.01 * y as f32
+                    } else if y < 56 {
+                        if is_deep { 0.8_f32 } else { 32.0_f32 }
+                    } else {
+                        80.0_f32
+                    };
+                    let raw_n = ((luma * ch_mult) / gain_to_ref).clamp(0.0, 1.0);
+                    data[y * w + x] = black[0] + raw_n * span;
+                }
+            }
+            RawBurstFrame { width: w, height: h, data, black, white, exposure_product: 1.0 / gain_to_ref }
+        };
+        let res_pwm = merge_bayer_burst_in_memory(
+            &[make_pwm_frame(1.0, false), make_pwm_frame(16.0, false), make_pwm_frame(256.0, true)],
+            8.0,
+        );
+        let gb = res_pwm.linear_bayer[52 * w + 64];
+        let b_raw = res_pwm.linear_bayer[52 * w + 65];
+        let r_raw = res_pwm.linear_bayer[53 * w + 64];
+        let gr = res_pwm.linear_bayer[53 * w + 65];
+        assert!(gb >= 14.0, "genuine PWM-OFF must hold sat_floor, got gb={gb:.2}");
+        let b_wb_ratio = (b_raw * 2.42) / gb.max(1e-4);
+        let r_wb_ratio = (r_raw * 1.51) / gb.max(1e-4);
+        assert!(
+            b_wb_ratio < 1.35 && r_wb_ratio < 1.35,
+            "Pass B2 outer-halo fallback must eliminate neon purple cast: B_wb/G={b_wb_ratio:.3}, R_wb/G={r_wb_ratio:.3}"
+        );
+        assert!((gr / gb.max(1e-4) - 1.0).abs() < 0.08, "Gr/Gb must remain balanced");
+    }
+
+    #[test]
+    fn round170_blob_align_and_laplacian_fusion_eliminates_trench_crescent_and_purple_at_8ev_and_12ev() {
+        // End-to-end Round 170 regression test modeling PM_20261220_122628_293.pmdng:
+        // - GBRG Bayer CFA with real phone WB (R=1.573, G=1.0, B=2.255)
+        // - 99% pitch-black ceiling with 2 isolated lamps:
+        //   1) Center lamp (192, 256): stationary (0 px shift) with strong -4 EV optical bloom
+        //      (where old per-pixel hard switching produced V-shaped black trenches + 16.0 rings).
+        //   2) Corner lamp (84, 96): independent handheld roll/parallax shift (10 px in -4 EV,
+        //      12 px in -8/-12 EV) relative to the stationary center lamp.
+        // - Verifies BOTH 8 EV (0/-4/-8) and 12 EV (0/-4/-8/-12) scale-invariantly:
+        //   * Zero V-shaped trench/ring bounce along 4 radial directions
+        //   * Corner lamp locked with zero misaligned dark crescent
+        //   * Neutral WB chromaticity (no purple/magenta rim) across the entire transition band
+        //   * Pitch-dark ceiling remains clean (zero Laplacian halo bleed)
+        let w = 512_usize;
+        let h = 384_usize;
+        let black = [64.0_f32; 4];
+        let white = [1023.0_f32; 4];
+        let span = white[0] - black[0];
+        let wb_r = 1.573_f32;
+        let wb_b = 2.255_f32;
+        let inv_r = 1.0 / wb_r;
+        let inv_b = 1.0 / wb_b;
+
+        for &(label, evs, true_peak) in &[
+            ("8EV", &[0.0_f32, 4.0, 8.0][..], 160.0_f32),
+            ("12EV", &[0.0_f32, 4.0, 8.0, 12.0][..], 1800.0_f32),
+        ] {
+            let make_frame = |stops: f32| -> RawBurstFrame {
+                let gain = 2.0_f32.powf(stops);
+                // Corner lamp shifts independently due to handheld roll/parallax
+                let (c_dy, c_dx) = if stops < 1.0 {
+                    (0.0_f32, 0.0_f32)
+                } else if stops <= 5.0 {
+                    (4.0_f32, 10.0_f32)
+                } else {
+                    (6.0_f32, 12.0_f32)
+                };
+                // Optical bloom is wider on shallower tiers (0 EV & -4 EV) than deep tiers (-8/-12 EV)
+                let bloom_mult = if stops < 1.0 {
+                    1.45_f32
+                } else if stops <= 5.0 {
+                    1.28_f32
+                } else {
+                    1.00_f32
+                };
+
+                let mut data = vec![0.0_f32; w * h];
+                for y in 0..h {
+                    for x in 0..w {
+                        // GBRG: (0,0)=Gb, (0,1)=B, (1,0)=R, (1,1)=Gr
+                        let ch_mult = match (y & 1, x & 1) {
+                            (0, 0) | (1, 1) => 1.0_f32,
+                            (0, 1) => inv_b,
+                            _ => inv_r,
+                        };
+                        // Small neutral midtone patch at bottom-left so empirical gain calibration
+                        // has an unsaturated neutral reference (like any real scene), while >98%
+                        // of the frame remains pitch-black ceiling (0.015).
+                        let bg = if (300..348).contains(&y) && (40..104).contains(&x) {
+                            0.35_f32
+                        } else {
+                            0.015_f32
+                        };
+
+                        // Center lamp at (192, 256)
+                        let dy1 = y as f32 - 192.0;
+                        let dx1 = x as f32 - 256.0;
+                        let r1 = (dy1 * dy1 + dx1 * dx1).sqrt();
+                        let l1 = true_peak * (-(r1 / (6.8 * bloom_mult)).powi(2)).exp()
+                            + 12.0 * (-(r1 / (13.0 * bloom_mult)).powi(2)).exp();
+
+                        // Corner lamp at (84 + c_dy, 96 + c_dx)
+                        let dy2 = y as f32 - (84.0 + c_dy);
+                        let dx2 = x as f32 - (96.0 + c_dx);
+                        let r2 = (dy2 * dy2 + dx2 * dx2).sqrt();
+                        let l2 = true_peak * (-(r2 / (6.0 * bloom_mult)).powi(2)).exp()
+                            + 10.0 * (-(r2 / (11.5 * bloom_mult)).powi(2)).exp();
+
+                        let lin = (bg + l1 + l2) * ch_mult;
+                        let norm = (lin / gain).clamp(0.0, 1.0);
+                        data[y * w + x] = black[0] + norm * span;
+                    }
+                }
+                RawBurstFrame {
+                    width: w,
+                    height: h,
+                    data,
+                    black,
+                    white,
+                    exposure_product: 1.0 / gain,
+                }
+            };
+
+            let frames: Vec<RawBurstFrame> = evs.iter().map(|&s| make_frame(s)).collect();
+            let res = merge_bayer_burst_in_memory(&frames, *evs.last().unwrap());
+
+            // Check both lamps: center (192, 256) and shifted corner (84, 96)
+            for &(lamp_name, cy, cx) in &[("center", 192_usize, 256_usize), ("corner", 84_usize, 96_usize)] {
+                let peak_g = res.linear_bayer[cy * w + cx];
+                assert!(
+                    peak_g >= true_peak * 0.60,
+                    "[{label}/{lamp_name}] peak G collapsed: got {peak_g:.2}, expected >= {:.2}",
+                    true_peak * 0.60
+                );
+
+                // 1) Monotonicity check along 4 cardinal directions (no V-shaped trench + bright ring bounce)
+                for &(dy_step, dx_step, dir_name) in &[
+                    (0_isize, 2_isize, "right"),
+                    (0_isize, -2_isize, "left"),
+                    (2_isize, 0_isize, "down"),
+                    (-2_isize, 0_isize, "up"),
+                ] {
+                    let mut prof = Vec::new();
+                    for k in 0..=14_isize {
+                        let py = (cy as isize + dy_step * k) as usize;
+                        let px = (cx as isize + dx_step * k) as usize;
+                        // Average Gb and Gr in the 2x2 GBRG cell
+                        let gb = res.linear_bayer[py * w + px];
+                        let gr = res.linear_bayer[(py + 1) * w + (px + 1)];
+                        prof.push(0.5 * (gb + gr));
+                    }
+                    // Detect any V-shaped trench: a dip followed by a >15% rebound while still bright
+                    for i in 1..(prof.len() - 1) {
+                        if prof[i] > 0.35 && prof[i] < prof[i - 1] && prof[i + 1] > prof[i] * 1.15 {
+                            panic!(
+                                "[{label}/{lamp_name}/{dir_name}] V-shaped black trench detected at step {i}: {:.2} -> {:.2} -> {:.2}",
+                                prof[i - 1], prof[i], prof[i + 1]
+                            );
+                        }
+                    }
+                }
+
+                // 2) WB neutrality check across the entire highlight transition zone (no purple/magenta rim),
+                // comparing R and B against 4-neighbor co-located Green (eliminating 0.7 px Bayer offset on steep Gaussians).
+                let mut worst_r_wb = 1.0_f32;
+                let mut worst_b_wb = 1.0_f32;
+                for y in ((cy - 22)..=(cy + 22)).step_by(2) {
+                    for x in ((cx - 22)..=(cx + 22)).step_by(2) {
+                        let b_raw = res.linear_bayer[y * w + x + 1];
+                        let g_at_b = (res.linear_bayer[y * w + x].max(1e-6)
+                            * res.linear_bayer[y * w + x + 2].max(1e-6)
+                            * res.linear_bayer[(y - 1) * w + x + 1].max(1e-6)
+                            * res.linear_bayer[(y + 1) * w + x + 1].max(1e-6))
+                            .powf(0.25);
+                        let r_raw = res.linear_bayer[(y + 1) * w + x];
+                        let g_at_r = (res.linear_bayer[y * w + x].max(1e-6)
+                            * res.linear_bayer[(y + 2) * w + x].max(1e-6)
+                            * res.linear_bayer[(y + 1) * w + x - 1].max(1e-6)
+                            * res.linear_bayer[(y + 1) * w + x + 1].max(1e-6))
+                            .powf(0.25);
+                        if g_at_r >= 0.8 && g_at_r <= true_peak * 0.5 {
+                            let r_ratio = (r_raw * wb_r) / g_at_r;
+                            if (r_ratio - 1.0).abs() > (worst_r_wb - 1.0).abs() {
+                                worst_r_wb = r_ratio;
+                            }
+                        }
+                        if g_at_b >= 0.8 && g_at_b <= true_peak * 0.5 {
+                            let b_ratio = (b_raw * wb_b) / g_at_b;
+                            if (b_ratio - 1.0).abs() > (worst_b_wb - 1.0).abs() {
+                                worst_b_wb = b_ratio;
+                            }
+                        }
+                    }
+                }
+                assert!(
+                    (0.75..=1.28).contains(&worst_r_wb) && (0.75..=1.28).contains(&worst_b_wb),
+                    "[{label}/{lamp_name}] purple/color fringe in transition zone: worst R_wb/G={worst_r_wb:.3}, B_wb/G={worst_b_wb:.3}"
+                );
+            }
+
+            // 3) Pitch-dark ceiling far from lamps must remain clean (no Laplacian halo bleed)
+            let dark_g = res.linear_bayer[300 * w + 400];
+            assert!(
+                dark_g < 0.05,
+                "[{label}] dark ceiling lifted unexpectedly: got {dark_g:.4}"
+            );
+        }
+    }
+
+    /// Round 171 Fix 1 regression: 2x2 Bayer-coupled Catmull-Rom with steep-cliff negative-lobe
+    /// damping must keep WB-scaled R/G and B/G strictly neutral on a 25x lamp cliff under
+    /// sub-pixel shift, with zero G holes or magenta edge bands.
+    #[test]
+    fn test_r171_coupled_catmull_rom_no_magenta_edge_band() {
+        let w = 256_usize;
+        let h = 256_usize;
+        let black = [64.0_f32; 4];
+        let white = [1023.0_f32; 4];
+        let span = white[0] - black[0];
+        let wb_r = 1.623_f32;
+        let wb_b = 2.068_f32;
+
+        let make_frame = |ev: f32, shift_y: f32, shift_x: f32| -> RawBurstFrame {
+            let gain = 2.0_f32.powf(ev);
+            let mut data = vec![black[0]; w * h];
+            for y in 0..h {
+                for x in 0..w {
+                    let ch_mult = match (y & 1, x & 1) {
+                        (0, 1) => 1.0 / wb_b,
+                        (1, 0) => 1.0 / wb_r,
+                        _ => 1.0,
+                    };
+                    let fy = y as f32 + shift_y;
+                    let fx = x as f32 + shift_x;
+                    let bg = if (20..68).contains(&y) && (20..84).contains(&x) {
+                        0.30_f32
+                    } else {
+                        0.02_f32
+                    };
+                    let dy = fy - 128.0;
+                    let dx = fx - 128.0;
+                    let r = (dy * dy + dx * dx).sqrt();
+                    let core = 240.0 / (1.0 + ((r - 14.0) * 1.45).exp());
+                    let halo = 2.2 * (-(r / 24.0).powi(2)).exp();
+                    let lin = (bg + core + halo) * ch_mult;
+                    let norm = (lin / gain).clamp(0.0, 1.0);
+                    data[y * w + x] = black[0] + norm * span;
+                }
+            }
+            RawBurstFrame {
+                width: w,
+                height: h,
+                data,
+                black,
+                white,
+                exposure_product: 1.0 / gain,
+            }
+        };
+
+        let mut cliff_data = vec![black[0]; w * h];
+        for y in 0..h {
+            for x in 0..w {
+                let ch_mult = match (y & 1, x & 1) {
+                    (0, 1) => 1.0 / wb_b,
+                    (1, 0) => 1.0 / wb_r,
+                    _ => 1.0,
+                };
+                let lin = (2.0 + 240.0 / (1.0 + ((128.0 - x as f32) * 1.35).exp())) * ch_mult;
+                cliff_data[y * w + x] = black[0] + (lin / 256.0).clamp(0.0, 1.0) * span;
+            }
+        }
+        let view_m8 = FastRawWindow::from_slices(
+            FastRawData::F32(&cliff_data),
+            w,
+            0,
+            h,
+            black,
+            white,
+        );
+        let mut worst_r_ratio = 1.0_f32;
+        let mut worst_b_ratio = 1.0_f32;
+        for hx in 54..74_usize {
+            let vns = view_m8
+                .sample_cell_catmull_rom_coupled(
+                    64.35,
+                    hx as f32 + 0.45,
+                    h / 2,
+                    w / 2,
+                    h,
+                    w,
+                )
+                .expect("valid sample");
+            let gb = vns[0] * 256.0;
+            let b_wb = vns[1] * 256.0 * wb_b;
+            let r_wb = vns[2] * 256.0 * wb_r;
+            let gr = vns[3] * 256.0;
+            if (3.0..=60.0).contains(&gb) {
+                let rr = r_wb / gb.max(1e-4);
+                let br = b_wb / gr.max(1e-4);
+                if (rr - 1.0).abs() > (worst_r_ratio - 1.0).abs() {
+                    worst_r_ratio = rr;
+                }
+                if (br - 1.0).abs() > (worst_b_ratio - 1.0).abs() {
+                    worst_b_ratio = br;
+                }
+            }
+        }
+        assert!(
+            (0.98..=1.02).contains(&worst_r_ratio) && (0.98..=1.02).contains(&worst_b_ratio),
+            "coupled Catmull-Rom split channels on steep cliff: R_wb/Gb={worst_r_ratio:.3}, B_wb/Gr={worst_b_ratio:.3}"
+        );
+
+        let frames = vec![
+            make_frame(0.0, 0.0, 0.0),
+            make_frame(4.0, 0.0, 0.0),
+            make_frame(8.0, 0.70, 0.90),
+        ];
+        let res = merge_bayer_burst_in_memory(&frames, 8.0);
+        let mut edge_magenta = 0_usize;
+        for y in (104..152).step_by(2) {
+            for x in (104..152).step_by(2) {
+                let gb = res.linear_bayer[y * w + x];
+                let b_wb = res.linear_bayer[y * w + x + 1] * wb_b;
+                let r_wb = res.linear_bayer[(y + 1) * w + x] * wb_r;
+                let gr = res.linear_bayer[(y + 1) * w + x + 1];
+                let g_at_r = (gb.max(1e-5)
+                    * res.linear_bayer[(y + 2) * w + x].max(1e-5)
+                    * res.linear_bayer[(y + 1) * w + x - 1].max(1e-5)
+                    * gr.max(1e-5))
+                .powf(0.25);
+                let g_at_b = (gb.max(1e-5)
+                    * res.linear_bayer[y * w + x + 2].max(1e-5)
+                    * res.linear_bayer[(y - 1) * w + x + 1].max(1e-5)
+                    * gr.max(1e-5))
+                .powf(0.25);
+                if (2.5..=60.0).contains(&g_at_r) && (2.5..=60.0).contains(&g_at_b) {
+                    if r_wb / g_at_r > 1.35 && b_wb / g_at_b > 1.35 {
+                        edge_magenta += 1;
+                    }
+                }
+            }
+        }
+        assert_eq!(
+            edge_magenta, 0,
+            "steep cliff produced {edge_magenta} magenta edge pixels"
+        );
+    }
+
+    /// Round 171 Fix 2 regression: zero-clamped B read noise in -8 EV must never leak into the
+    /// outer halo (G = 0.4..2.5) as pure-yellow speckles, while monochromatic red highlights
+    /// (R = 120, G = 20, B = 0) must still recover cleanly.
+    #[test]
+    fn test_r171_halo_blue_noise_no_yellow_speckles() {
+        let w = 256_usize;
+        let h = 256_usize;
+        let black = [64.0_f32; 4];
+        let white = [1023.0_f32; 4];
+        let span = white[0] - black[0];
+        let wb_r = 1.623_f32;
+        let wb_b = 2.068_f32;
+
+        let make_frame = |ev: f32, inject_b_noise: bool| -> RawBurstFrame {
+            let gain = 2.0_f32.powf(ev);
+            let mut data = vec![black[0]; w * h];
+            for y in 0..h {
+                for x in 0..w {
+                    let is_b = (y & 1) == 0 && (x & 1) == 1;
+                    let is_r = (y & 1) == 1 && (x & 1) == 0;
+                    let ch_mult = if is_b {
+                        1.0 / wb_b
+                    } else if is_r {
+                        1.0 / wb_r
+                    } else {
+                        1.0
+                    };
+                    let bg = 0.02_f32;
+                    let dy1 = y as f32 - 128.0;
+                    let dx1 = x as f32 - 88.0;
+                    let r1 = (dy1 * dy1 + dx1 * dx1).sqrt();
+                    let l1 = (200.0 * (-(r1 / 6.0).powi(2)).exp()
+                        + 2.4 * (-(r1 / 18.0).powi(2)).exp())
+                        * ch_mult;
+
+                    let dy2 = y as f32 - 128.0;
+                    let dx2 = x as f32 - 176.0;
+                    let r2 = (dy2 * dy2 + dx2 * dx2).sqrt();
+                    let l2_base = 120.0 * (-(r2 / 5.5).powi(2)).exp();
+                    let l2 = if is_r {
+                        l2_base
+                    } else if is_b {
+                        0.0
+                    } else {
+                        l2_base * 0.16
+                    };
+
+                    let mut norm = ((bg + l1 + l2) / gain).clamp(0.0, 1.0);
+                    if inject_b_noise && is_b && r1 > 10.0 && r1 < 26.0 && ((y + x) % 4 == 1) {
+                        norm = 0.0;
+                    }
+                    data[y * w + x] = black[0] + norm * span;
+                }
+            }
+            RawBurstFrame {
+                width: w,
+                height: h,
+                data,
+                black,
+                white,
+                exposure_product: 1.0 / gain,
+            }
+        };
+
+        let frames = vec![
+            make_frame(0.0, false),
+            make_frame(4.0, false),
+            make_frame(8.0, true),
+        ];
+        let res = merge_bayer_burst_in_memory(&frames, 8.0);
+
+        let mut b_holes = 0_usize;
+        let mut worst_b_ratio = 1.0_f32;
+        for y in (102..154).step_by(2) {
+            for x in (62..114).step_by(2) {
+                let gb = res.linear_bayer[y * w + x];
+                let gr = res.linear_bayer[(y + 1) * w + x + 1];
+                let g = 0.5 * (gb + gr);
+                if (0.4..=2.5).contains(&g) {
+                    let b_wb = res.linear_bayer[y * w + x + 1] * wb_b;
+                    let ratio = b_wb / g;
+                    if ratio < worst_b_ratio {
+                        worst_b_ratio = ratio;
+                    }
+                    if ratio < 0.78 {
+                        b_holes += 1;
+                    }
+                }
+            }
+        }
+        assert_eq!(
+            b_holes, 0,
+            "outer halo leaked {b_holes} B-channel yellow speckles (worst B_wb/G={worst_b_ratio:.3})"
+        );
+
+        let red_peak = res.linear_bayer[129 * w + 176];
+        assert!(
+            red_peak >= 80.0,
+            "monochromatic red highlight was rejected by wsnr_min: got R={red_peak:.2}"
+        );
+    }
 }

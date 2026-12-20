@@ -100,6 +100,7 @@ class ReNodeList extends StatefulWidget {
     this.onLongPressPlateEyeStart,
     this.onLongPressPlateEyeEnd,
     this.onSelectMask,
+    this.onToggleInvertMask,
     this.onResetMask,
     this.onUpdateMask,
     this.onDeleteMask,
@@ -130,6 +131,7 @@ class ReNodeList extends StatefulWidget {
   final ValueChanged<String>? onLongPressPlateEyeStart;
   final VoidCallback? onLongPressPlateEyeEnd;
   final void Function(String groupId, String maskId)? onSelectMask;
+  final void Function(String groupId, String maskId)? onToggleInvertMask;
   final void Function(String groupId, String maskId)? onResetMask;
   final void Function(String groupId, ReMaskSpec updated, {bool commit})? onUpdateMask;
   final void Function(String groupId, String maskId)? onDeleteMask;
@@ -683,6 +685,53 @@ class _ReNodeListState extends State<ReNodeList> {
                         ),
                       ),
                     ),
+                    Tooltip(
+                      message: zh
+                          ? (mask.invert ? '反向选区（已开启：镂空外部）' : '反向选区')
+                          : (mask.invert ? 'Invert Selection (On: Cutout Outside)' : 'Invert Selection'),
+                      child: GestureDetector(
+                        key: ValueKey<String>('re_mask_invert_btn_${mask.id}'),
+                        behavior: HitTestBehavior.opaque,
+                        onTap: () => widget.onToggleInvertMask?.call(group.id, mask.id),
+                        child: AnimatedContainer(
+                          duration: const Duration(milliseconds: 160),
+                          curve: Curves.easeOutCubic,
+                          width: 24,
+                          height: 24,
+                          alignment: Alignment.center,
+                          decoration: BoxDecoration(
+                            color: mask.invert
+                                ? ReNodeList.fluorescentGreen.withValues(alpha: isDark ? 0.22 : 0.16)
+                                : _actionBoxFill(isDark),
+                            borderRadius: BorderRadius.circular(6),
+                            border: Border.all(
+                              color: mask.invert
+                                  ? ReNodeList.fluorescentGreen
+                                  : _actionBoxBorder(isDark),
+                              width: mask.invert ? 1.2 : 0.9,
+                            ),
+                            boxShadow: mask.invert
+                                ? <BoxShadow>[
+                                    BoxShadow(
+                                      color: ReNodeList.fluorescentGreen.withValues(alpha: 0.72),
+                                      blurRadius: 7,
+                                      spreadRadius: 0.6,
+                                    ),
+                                  ]
+                                : null,
+                          ),
+                          child: CustomPaint(
+                            size: const Size(14, 14),
+                            painter: _InvertCutoutIconPainter(
+                              color: mask.invert
+                                  ? ReNodeList.fluorescentGreen
+                                  : _actionIconFg(isDark),
+                            ),
+                          ),
+                        ),
+                      ),
+                    ),
+                    const SizedBox(width: 4),
                     _ReActionIconButton(
                       key: ValueKey<String>('re_mask_reset_btn_${mask.id}'),
                       icon: Icons.refresh_rounded,
@@ -1634,4 +1683,43 @@ class _CutoutMaskIconPainter extends CustomPainter {
 
   @override
   bool shouldRepaint(covariant _CutoutMaskIconPainter oldDelegate) => oldDelegate.color != color;
+}
+
+/// Half-solid, half-hollow circle icon representing invert-selection toggle.
+class _InvertCutoutIconPainter extends CustomPainter {
+  const _InvertCutoutIconPainter({required this.color});
+
+  final Color color;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    const double halfPi = 1.5707963267948966;
+    const double pi = 3.141592653589793;
+    final center = size.center(Offset.zero);
+    final radius = size.shortestSide * 0.39;
+    final circleRect = Rect.fromCircle(center: center, radius: radius);
+
+    final leftHalf = Path()
+      ..addArc(circleRect, halfPi, pi)
+      ..close();
+    canvas.drawPath(
+      leftHalf,
+      Paint()
+        ..color = color
+        ..style = PaintingStyle.fill
+        ..isAntiAlias = true,
+    );
+    canvas.drawCircle(
+      center,
+      radius,
+      Paint()
+        ..color = color
+        ..style = PaintingStyle.stroke
+        ..strokeWidth = 1.35
+        ..isAntiAlias = true,
+    );
+  }
+
+  @override
+  bool shouldRepaint(covariant _InvertCutoutIconPainter oldDelegate) => oldDelegate.color != color;
 }

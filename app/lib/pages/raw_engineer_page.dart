@@ -958,6 +958,24 @@ class _RawEngineerPageState extends State<RawEngineerPage> with SingleTickerProv
     _scheduleMainPreviewRender();
   }
 
+  void _toggleInvertMask(String groupId, String maskId) {
+    final g = _project.findGroup(groupId);
+    final m = g?.masks.where((e) => e.id == maskId).firstOrNull;
+    if (m == null) return;
+    _pushUndoSnapshot();
+    setState(() {
+      _project = _project.updateGroup(
+        groupId,
+        (grp) => grp.copyWith(
+          masks: grp.masks
+              .map((e) => e.id == maskId ? e.copyWith(invert: !e.invert) : e)
+              .toList(),
+        ),
+      );
+    });
+    _scheduleMainPreviewRender();
+  }
+
   void _resetMask(String groupId, String maskId) {
     final g = _project.findGroup(groupId);
     final m = g?.masks.where((e) => e.id == maskId).firstOrNull;
@@ -976,6 +994,7 @@ class _RawEngineerPageState extends State<RawEngineerPage> with SingleTickerProv
                         featherOutPx: 0.0,
                         gradientStrength: 0.0,
                         gradientAngleDeg: 0.0,
+                        invert: false,
                       )
                     : e,
               )
@@ -2647,6 +2666,7 @@ class _RawEngineerPageState extends State<RawEngineerPage> with SingleTickerProv
         onOpenGroupFilterCurve: _openGroupFilterCurve,
         onAddGroupMask: _addMaskToGroup,
         onSelectMask: _selectMask,
+        onToggleInvertMask: _toggleInvertMask,
         onResetMask: _resetMask,
         onUpdateMask: _updateMaskInGroup,
         onDeleteMask: _deleteMaskFromGroup,

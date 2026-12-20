@@ -178,6 +178,24 @@ void main() {
       );
       expect(
         find.byWidgetPredicate(
+          (w) => w.key is ValueKey<String> && (w.key as ValueKey<String>).value.startsWith('re_mask_invert_btn_'),
+        ),
+        findsOneWidget,
+      );
+      final invertBtnFinder = find.byWidgetPredicate(
+        (w) => w.key is ValueKey<String> && (w.key as ValueKey<String>).value.startsWith('re_mask_invert_btn_'),
+      );
+      await tester.tap(invertBtnFinder);
+      await tester.pumpAndSettle();
+      final activeContainer = tester.widget<AnimatedContainer>(
+        find.descendant(of: invertBtnFinder, matching: find.byType(AnimatedContainer)),
+      );
+      final activeDeco = activeContainer.decoration as BoxDecoration;
+      expect(activeDeco.boxShadow, isNotNull);
+      expect(activeDeco.boxShadow!.first.color.toARGB32() & 0x00FFFFFF, ReNodeList.fluorescentGreen.toARGB32() & 0x00FFFFFF);
+
+      expect(
+        find.byWidgetPredicate(
           (w) => w.key is ValueKey<String> && (w.key as ValueKey<String>).value.startsWith('re_mask_reset_btn_'),
         ),
         findsOneWidget,

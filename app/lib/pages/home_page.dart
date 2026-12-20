@@ -4,6 +4,7 @@ import 'dart:math' as math;
 import 'dart:ui' as ui;
 
 import 'package:file_picker/file_picker.dart';
+import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
@@ -1799,7 +1800,11 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
         title: Text(l10n.versionSelectTitle),
         content: SizedBox(
           width: 340,
-          child: ListenableBuilder(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              ListenableBuilder(
             listenable: _updateService,
             builder: (listCtx, _) {
               final releases = _updateService.releases;
@@ -1917,6 +1922,17 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                 ),
               );
             },
+          ),
+              const SizedBox(height: 12),
+              const Divider(height: 1),
+              const SizedBox(height: 10),
+              _GithubStarPrompt(
+                prefix: l10n.githubStarPrefix,
+                linkText: l10n.githubStarLinkText,
+                suffix: l10n.githubStarSuffix,
+                url: AppUpdateService.repoPageUrl,
+              ),
+            ],
           ),
         ),
         actions: [
@@ -3058,4 +3074,67 @@ class _BarcodeGlyphPainter extends CustomPainter {
   @override
   bool shouldRepaint(covariant _BarcodeGlyphPainter oldDelegate) =>
       oldDelegate.color != color;
+}
+class _GithubStarPrompt extends StatefulWidget {
+  const _GithubStarPrompt({
+    required this.prefix,
+    required this.linkText,
+    required this.suffix,
+    required this.url,
+  });
+
+  final String prefix;
+  final String linkText;
+  final String suffix;
+  final String url;
+
+  @override
+  State<_GithubStarPrompt> createState() => _GithubStarPromptState();
+}
+
+class _GithubStarPromptState extends State<_GithubStarPrompt> {
+  late final TapGestureRecognizer _tapRecognizer;
+
+  @override
+  void initState() {
+    super.initState();
+    _tapRecognizer = TapGestureRecognizer()
+      ..onTap = () {
+        unawaited(AppUpdateService.openExternalUrl(widget.url));
+      };
+  }
+
+  @override
+  void dispose() {
+    _tapRecognizer.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final baseStyle = theme.textTheme.bodySmall?.copyWith(height: 1.45);
+    final linkColor = theme.colorScheme.primary;
+    return Text.rich(
+      key: const ValueKey<String>('version_dialog_github_star_prompt'),
+      TextSpan(
+        style: baseStyle,
+        children: [
+          TextSpan(text: widget.prefix),
+          TextSpan(
+            text: widget.linkText,
+            style: baseStyle?.copyWith(
+              color: linkColor,
+              fontWeight: FontWeight.w600,
+              decoration: TextDecoration.underline,
+              decorationColor: linkColor,
+            ),
+            mouseCursor: SystemMouseCursors.click,
+            recognizer: _tapRecognizer,
+          ),
+          TextSpan(text: widget.suffix),
+        ],
+      ),
+    );
+  }
 }

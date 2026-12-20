@@ -3,7 +3,7 @@
   <h1>Photon Meteor (光子流星)</h1>
   <p><strong>Forward Physical-Spectral Photo Grading Pipeline &amp; RAW Camera for Android &amp; Windows</strong></p>
   <p>
-    <img alt="Version" src="https://img.shields.io/badge/version-1.3.0-blue.svg" />
+    <img alt="Version" src="https://img.shields.io/badge/version-1.3.1-blue.svg" />
     <img alt="License" src="https://img.shields.io/badge/License-CC%20BY--NC--SA%204.0-lightgrey.svg" />
     <img alt="Platforms" src="https://img.shields.io/badge/Platforms-Android%20(arm64)%20%7C%20Windows%20(x64)-success.svg" />
   </p>
@@ -46,16 +46,20 @@ flowchart TD
     F --> G["Background Export Queue (JPG / PNG / 8 & 16-bit TIFF / Ultra HDR GainMap JPG)"]
 ```
 
-### Built-in Lightplate Presets (v1.3.0)
-Photon Meteor ships with 9 built-in Style-type lightplates ready for grading and live Camera2 preview:
+### Built-in Lightplate Presets (v1.3.1)
+Photon Meteor ships with 13 built-in Style-type lightplates ready for grading and live Camera2 preview:
 - **Natural (`自然`)**: Neutral, color-accurate spectral baseline.
-- **Film (`胶片`)**: Classic balanced contrast and restrained inter-layer chromatic inhibition.
 - **Cold Water (`冷水`)**: The present moment rinsed once in clear water—slightly cool to the touch; things seem cleaner, yet nothing seems to have changed at all. You rinse it a second time: what was old remains old, and what was new remains new.
+- **Film (`胶片`)**: Classic balanced contrast and restrained inter-layer chromatic inhibition.
+- **After Rain (`雨后`)**: When you look out the window, the rain has already stopped. You open the sash to air out the room, and the crisp air draws you outside—damp pavement, glistening walls, leaves beaded with droplets, all freshly touched by a rain you missed.
+- **Zero Degree (`零度`)**: The whole scene simply sits there—no colors meant to stir emotion, no contrived light or shadow, noise scattered casually across the frame—as if you are photographing a scene scarcely worth photographing.
 - **Glass Room (`玻璃房`)**: Clean, clear, and solid. A glass room does nothing except let light pass through. Yet purity itself is moving—you know there is no impurity in that light and shadow, and what you see is real, just as you imagined…
+- **Corner (`角落`)**: Like peering out at the world from a dim corner, where everyday light feels both warm and blinding. You can no longer remember the last time you truly lived in this world… yet you still want to look at it one more time.
 - **Shy (`害羞`)**: Like growing young again, or an allergy to the atmosphere itself. Skin turns fair with a rosy blush, the world becomes impossibly delicate, and the moment blood rushes to your head, everything feels different.
 - **Evening Breeze (`傍晚的风`)**: Before the sun has set, traffic begins to swell. People finished with work and school crowd the streets while the afterglow of dusk squeezes through the gaps between passersby and leaves. A gentle breeze brushes past, mingling memories of yesterday with life in the present.
 - **Tomato soup (`番茄汤`)**: A vibrant tomato character that deliberately avoids a cold, sour edge—it is warm tomato soup. Blacks are gently lifted while preserving an immediate, present-tense contrast so the image never slips into a "fond memory of the past." Inside Tomato soup, warmth and beauty belong firmly to the present, rushing toward you from the photograph rather than fading away.
 - **Gold Leaf (`金箔`)**: A sheet of gold leaf laid across the negative—everything you see looks dusted in gold powder, shimmering with light. You know nothing has actually turned into gold, yet you forget that fact and sink into the illusory beauty the gold leaf brings.
+- **Whale (`鲸`)**: You sink into the deep sea, yet it is far from lifeless. That gentle leviathan keeps you company, and the world above the surface has never truly left you behind.
 - **Indika (`印蒂卡`)**: Named after the game of the same title. Indika is a nun who seizes an errand delivering a letter to escape the monastery that bound her spirit—only to discover along the road to freedom that love walks beside death, and freedom is bound to sin. The grade preserves that cold, austere snow-bound world while shaping skin tones with an ascetic heat—just like Indika herself.
 
 ### Acknowledgments & Scientific References
@@ -152,7 +156,7 @@ Models the **Virtual Ideal Sensor** geometry, exposure trim, color encoding, and
 ## 3. Raw Engineer, Android Pro Camera, Library & In-App Updates
 
 ### Raw Engineer (`底片工程`) & Double Exposure Assist
-- **Layered Multi-Exposure Compositing**: Multi-select photos on Home to create a **Raw Engineer** project (up to 50 plates and 3-level nested groups). Arrange plates with transform/flip controls, adjust per-plate Energy Curves, apply **Group Filters (`组滤镜`)**, paint interactive **Cutout (`镂空`)** masks with feather & directional gradient, and export merged 32-bit float `.pmdng` negatives in the background to `PMCamera/`.
+- **Layered Multi-Exposure Compositing**: Multi-select photos on Home to create a **Raw Engineer** project (up to 50 plates and 3-level nested groups). Arrange plates with transform/flip controls, adjust per-plate Energy Curves, apply **Group Filters (`组滤镜`)**, paint interactive **Cutout (`镂空`)** masks with inverted selection, feather & directional gradient, and export merged 32-bit float `.pmdng` negatives in the background to `PMCamera/`.
 - **Double Exposure Assist Camera**: Launch the double-exposure assist viewfinder directly from the Editor preview to align live shots against your current grade.
 
 ### Android Camera2 RAW & HDR Camera
@@ -166,7 +170,7 @@ Models the **Virtual Ideal Sensor** geometry, exposure trim, color encoding, and
 ### Non-Destructive Library, File Workflow & In-App Updater
 - **Non-Destructive Library & Unified Storage**: Imports `RAW/DNG/.pmdng`, `HEIC/HEIF`, `JPG/PNG/TIFF`, and Android system share intents without copying originals. On Windows, project files and exported images are stored cleanly together inside your configured export directory. Photos placed in `PMCamera/` are auto-imported on Home launch/resume: **green indicator dot** = RAW/`.pmdng` file, **red indicator dot** = `PMCamera` source *(deleting a red-dot item deletes the `PMCamera` file; for other photos, deleting only removes edit records and preserves originals)*.
 - **Android Launcher Shortcut & Bilingual App Name**: Includes a **Camera** app icon shortcut on Android and automatically switches the launcher app name between `光子流星` and `Photon Meteor` based on system language.
-- **In-App GitHub Version Selector & Updater**: Checks GitHub Releases (with multi-mirror fallback), lets you inspect release notes and install any release version directly inside Settings—launching APK installation on Android or silent background self-update & restart on Windows.
+- **In-App GitHub Version Selector & Updater**: Checks GitHub Releases (with multi-mirror fallback), lets you inspect release notes, jump to the GitHub repository page, and install any release version directly inside Settings—launching APK installation on Android or silent background self-update & restart on Windows.
 
 ---
 
@@ -199,9 +203,9 @@ copy app\android\key.properties.example app\android\key.properties
 .\scripts\package_release.ps1 -Target android -AllowDebugReleaseSigning
 ```
 
-Packaged outputs are placed in `dist/v1.3.0/`:
-- `Photon-Meteor-v1.3.0-android-arm64.apk`
-- `Photon-Meteor-v1.3.0-windows-x64.zip` (extract and run `photon_meteor.exe`)
+Packaged outputs are placed in `dist/v1.3.1/`:
+- `Photon-Meteor-v1.3.1-android-arm64.apk`
+- `Photon-Meteor-v1.3.1-windows-x64.zip` (extract and run `photon_meteor.exe`)
 - `SHA256SUMS.txt`
 
 ---

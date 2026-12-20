@@ -821,6 +821,30 @@ abstract class AppLocalizations {
   /// **'Indika'**
   String get presetIndikaName;
 
+  /// No description provided for @presetAfterRainName.
+  ///
+  /// In en, this message translates to:
+  /// **'After Rain'**
+  String get presetAfterRainName;
+
+  /// No description provided for @presetZeroDegreeName.
+  ///
+  /// In en, this message translates to:
+  /// **'Zero Degree'**
+  String get presetZeroDegreeName;
+
+  /// No description provided for @presetCornerName.
+  ///
+  /// In en, this message translates to:
+  /// **'Corner'**
+  String get presetCornerName;
+
+  /// No description provided for @presetWhaleName.
+  ///
+  /// In en, this message translates to:
+  /// **'Whale'**
+  String get presetWhaleName;
+
   /// No description provided for @filmModalTitle.
   ///
   /// In en, this message translates to:
@@ -1810,6 +1834,24 @@ abstract class AppLocalizations {
   /// In en, this message translates to:
   /// **'Raw Engineer project saved'**
   String get rawEngineerProjectSaved;
+
+  /// No description provided for @githubStarPrefix.
+  ///
+  /// In en, this message translates to:
+  /// **'If you like Photon Meteor~ please give my '**
+  String get githubStarPrefix;
+
+  /// No description provided for @githubStarLinkText.
+  ///
+  /// In en, this message translates to:
+  /// **'GitHub page'**
+  String get githubStarLinkText;
+
+  /// No description provided for @githubStarSuffix.
+  ///
+  /// In en, this message translates to:
+  /// **' a star'**
+  String get githubStarSuffix;
 }
 
 class _AppLocalizationsDelegate

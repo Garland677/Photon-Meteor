@@ -13,7 +13,7 @@ use crate::color_meta::detect_image_color_space;
 use crate::distortion::{parse_distortion_from_file, LensDistortionModel};
 use crate::dng_ljpeg::{try_compute_dng_spec_cam_to_rec2020, try_decode_dng_with_dri, try_inspect_dng_metadata};
 use crate::schema::OutputColorSpace;
-use crate::spectral::{mul_mat3, P3_TO_XYZ, SRGB_TO_XYZ, XYZ_TO_REC2020};
+use crate::spectral::{mul_mat3, P3_TO_REC2020, SRGB_TO_REC2020, XYZ_TO_REC2020};
 use crate::CoreError;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -431,9 +431,9 @@ pub fn decode_image_file_with_binning(
     let (mut w, mut h) = img.dimensions();
     let rgb16 = img.to_rgb16();
     let src_to_rec2020 = match detected_color_space {
-        Some(OutputColorSpace::DisplayP3) => combine_mat3(&XYZ_TO_REC2020, &P3_TO_XYZ),
+        Some(OutputColorSpace::DisplayP3) => P3_TO_REC2020,
         Some(OutputColorSpace::Rec2020) => [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
-        _ => combine_mat3(&XYZ_TO_REC2020, &SRGB_TO_XYZ),
+        _ => SRGB_TO_REC2020,
     };
 
     let mut pixels: Vec<[f32; 3]> = rgb16

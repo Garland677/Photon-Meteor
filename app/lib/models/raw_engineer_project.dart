@@ -56,6 +56,7 @@ class ReMaskSpec {
     this.featherOutPx = 0.0,
     this.gradientStrength = 0.0,
     this.gradientAngleDeg = 0.0,
+    this.invert = false,
   });
 
   final String id;
@@ -66,6 +67,7 @@ class ReMaskSpec {
   final double featherOutPx;
   final double gradientStrength;
   final double gradientAngleDeg;
+  final bool invert;
 
   bool get hasPolygon => vertices.length >= 3;
   bool get hasValidMask => hasPolygon;
@@ -79,6 +81,7 @@ class ReMaskSpec {
     double? featherOutPx,
     double? gradientStrength,
     double? gradientAngleDeg,
+    bool? invert,
   }) =>
       ReMaskSpec(
         id: id ?? this.id,
@@ -89,6 +92,7 @@ class ReMaskSpec {
         featherOutPx: featherOutPx ?? this.featherOutPx,
         gradientStrength: gradientStrength ?? this.gradientStrength,
         gradientAngleDeg: gradientAngleDeg ?? this.gradientAngleDeg,
+        invert: invert ?? this.invert,
       );
 
   Map<String, dynamic> toJson() => <String, dynamic>{
@@ -100,6 +104,7 @@ class ReMaskSpec {
         'feather_out': (featherOutPx / 100.0).clamp(0.0, 1.0),
         'gradient_strength': gradientStrength.clamp(0.0, 1.0),
         'gradient_angle_deg': gradientAngleDeg.clamp(-180.0, 180.0),
+        'invert': invert,
       };
 
   factory ReMaskSpec.fromJson(Map<String, dynamic> json) => ReMaskSpec(
@@ -120,6 +125,7 @@ class ReMaskSpec {
             .clamp(0.0, 100.0),
         gradientStrength: ((json['gradient_strength'] as num?)?.toDouble() ?? 0.0).clamp(0.0, 1.0),
         gradientAngleDeg: ((json['gradient_angle_deg'] as num?)?.toDouble() ?? 0.0).clamp(-180.0, 180.0),
+        invert: json['invert'] as bool? ?? false,
       );
 }
 

@@ -85,6 +85,9 @@ pub struct ReMaskSpec {
     /// Linear gradient direction in degrees [-180.0, 180.0].
     #[serde(default)]
     pub gradient_angle_deg: f32,
+    /// When true, cuts out the exterior of the polygon rather than the interior.
+    #[serde(default)]
+    pub invert: bool,
 }
 
 impl ReMaskSpec {
@@ -136,6 +139,7 @@ impl ReMaskSpec {
             } else {
                 0.0
             },
+            invert: self.invert,
         }
     }
 
@@ -714,11 +718,24 @@ fn evaluate_polygon_mask_map(m: &ReMaskSpec, w: u32, h: u32) -> Vec<f32> {
         }
     }
 
+    if m.invert {
+        for v in &mut base {
+            *v = (1.0 - *v).clamp(0.0, 1.0);
+        }
+    }
+
     if m.gradient_strength > 1e-5 {
         let (sin_g, cos_g) = (m.gradient_angle_deg + 90.0).to_radians().sin_cos();
         let mut proj_min = f32::MAX;
         let mut proj_max = f32::MIN;
-        for &(vx, vy) in &poly {
+        let canvas_corners = [
+            (0.0_f32, 0.0_f32),
+            (w as f32, 0.0_f32),
+            (w as f32, h as f32),
+            (0.0_f32, h as f32),
+        ];
+        let bounds_pts: &[(f32, f32)] = if m.invert { &canvas_corners } else { &poly };
+        for &(vx, vy) in bounds_pts {
             let p = vx * cos_g + vy * sin_g;
             if p < proj_min {
                 proj_min = p;
@@ -2215,6 +2232,7 @@ mod tests {
                         feather_out_px: 0.0,
                         gradient_strength: 0.0,
                         gradient_angle_deg: 0.0,
+                        invert: false,
                     }],
                     children: vec![ReNodeSpec::Plate {
                         id: "plate_2".into(),
@@ -2282,6 +2300,7 @@ mod tests {
             feather_out_px: 0.0,
             gradient_strength: 0.8,
             gradient_angle_deg: 0.0, // Default 0 deg = +Y direction: top edge solid, bottom edge faded
+            invert: false,
         };
         let map = evaluate_single_mask_map(&mask, 40, 40);
         // Outward feathering creates non-zero alpha just outside left border (x=8, y=20)
@@ -2313,6 +2332,7 @@ mod tests {
             feather_out_px: 0.0,
             gradient_strength: 0.0,
             gradient_angle_deg: 0.0,
+            invert: false,
         };
         let m0 = evaluate_single_mask_map(&make(0.0, 0.0, false), 80, 80);
         let m_low = evaluate_single_mask_map(&make(0.08, 0.0, false), 80, 80);
@@ -2453,6 +2473,7 @@ mod tests {
             feather_out_px: 0.0,
             gradient_strength: 0.0,
             gradient_angle_deg: 0.0,
+            invert: false,
         };
         let full_block = evaluate_group_masks_map(&[mask.clone()], 1.0, 4, 1).unwrap();
         assert!((full_block[0] - 1.0).abs() < 1e-4 && full_block[3] < 1e-4);
@@ -2481,6 +2502,7 @@ mod tests {
             feather_out_px: 0.0,
             gradient_strength: 1.0,
             gradient_angle_deg: 0.0,
+            invert: false,
         };
         let map = evaluate_single_mask_map(&mask, 40, 40);
         // Far bottom edge of core (y=29) and outward feather past it (y=31) must be completely blocked (0.0)
@@ -2610,6 +2632,7 @@ mod tests {
                     feather_out_px: 0.0,
                     gradient_strength: 0.0,
                     gradient_angle_deg: 0.0,
+                    invert: false,
                 }],
                 children: vec![ReNodeSpec::Plate {
                     id: "plate_1".into(),
@@ -2641,6 +2664,68 @@ mod tests {
         assert!(blocked_spot[1] < 0.05, "x=58 should be blocked, got {}", blocked_spot[1]);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn round172_invert_cutout_mask_opens_outside_and_blocks_inside_with_smooth_feather() {
+        let base_mask = ReMaskSpec {
+            id: "m_inv".into(),
+            name: "CenterBox".into(),
+            vertices: vec![
+                RePolygonVertex { x: 0.30, y: 0.30, smooth: false },
+                RePolygonVertex { x: 0.70, y: 0.30, smooth: false },
+                RePolygonVertex { x: 0.70, y: 0.70, smooth: false },
+                RePolygonVertex { x: 0.30, y: 0.70, smooth: false },
+            ],
+            strength: 1.0,
+            feather_in: 0.20,
+            feather_out: 0.15,
+            feather_in_px: 0.0,
+            feather_out_px: 0.0,
+            gradient_strength: 0.0,
+            gradient_angle_deg: 0.0,
+            invert: false,
+        };
+        let mut inv_mask = base_mask.clone();
+        inv_mask.invert = true;
+
+        let w = 80_u32;
+        let h = 80_u32;
+        let normal = evaluate_single_mask_map(&base_mask, w, h);
+        let inverted = evaluate_single_mask_map(&inv_mask, w, h);
+
+        // Exact complement pixel-by-pixel when gradient_strength == 0
+        for (a, b) in normal.iter().zip(inverted.iter()) {
+            assert!(
+                ((a + b) - 1.0).abs() < 1e-5,
+                "inverted mask should complement normal mask: a={a}, b={b}"
+            );
+        }
+        // Center (inside polygon) is blocked (~0), outer corner is open (~1)
+        assert!(inverted[40 * 80 + 40] < 0.02, "inside center should be blocked");
+        assert!(inverted[2 * 80 + 2] > 0.98, "outside corner should be open");
+
+        // Monotonic smooth transition from center (x=40) outward to left border (x=0)
+        for x in (1..=40).rev() {
+            let cur = inverted[40 * 80 + x];
+            let next = inverted[40 * 80 + (x - 1)];
+            assert!(
+                next + 1e-5 >= cur,
+                "inverted feather should be monotonically non-decreasing outward at x={x}: cur={cur}, next={next}"
+            );
+        }
+
+        // With gradient_strength > 0 on inverted mask, exterior top (y=4) > exterior bottom (y=76)
+        let mut inv_grad = inv_mask.clone();
+        inv_grad.gradient_strength = 0.85;
+        inv_grad.gradient_angle_deg = 0.0;
+        let grad_map = evaluate_single_mask_map(&inv_grad, w, h);
+        assert!(
+            grad_map[4 * 80 + 40] > grad_map[76 * 80 + 40] + 0.35,
+            "inverted mask gradient should span full canvas exterior: top={}, bottom={}",
+            grad_map[4 * 80 + 40],
+            grad_map[76 * 80 + 40]
+        );
     }
 
 }

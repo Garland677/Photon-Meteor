@@ -662,6 +662,198 @@ fn estimate_jpeg_shadow_tone_curve(
     }
 }
 
+/// Round 163: Monotone piecewise-linear highlight shoulder curve + conservative WB alignment
+/// mapping `-EV` JPEG luma/chroma -> `0EV` OEM shoulder response, then smoothly extrapolating
+/// past `1.0` with C1-matched upper slope. Eliminates hard contour lines inside front-camera
+/// skin highlights caused by OEM S-curve / auto-WB divergence between 0EV and -EV JPEGs.
+#[derive(Clone)]
+struct HighlightToneCurve {
+    knots_x: Vec<f32>,
+    knots_y: Vec<f32>,
+    fallback_gain: f32,
+    wb_scale: [f32; 3],
+}
+
+impl HighlightToneCurve {
+    #[inline]
+    fn map_rgb(&self, ap_raw: [f32; 3], max_peak_cap: f32) -> [f32; 3] {
+        let wb_ap = [
+            ap_raw[0] * self.wb_scale[0],
+            ap_raw[1] * self.wb_scale[1],
+            ap_raw[2] * self.wb_scale[2],
+        ];
+        let al = rec2020_luma(wb_ap);
+        if al <= 1e-6 || self.knots_x.len() < 2 {
+            return [
+                (wb_ap[0] * self.fallback_gain).min(max_peak_cap),
+                (wb_ap[1] * self.fallback_gain).min(max_peak_cap),
+                (wb_ap[2] * self.fallback_gain).min(max_peak_cap),
+            ];
+        }
+        let target_luma = self.eval_luma(al);
+        let scale = (target_luma / al)
+            .clamp(self.fallback_gain * 0.55, self.fallback_gain * 1.90);
+        [
+            (wb_ap[0] * scale).min(max_peak_cap),
+            (wb_ap[1] * scale).min(max_peak_cap),
+            (wb_ap[2] * scale).min(max_peak_cap),
+        ]
+    }
+
+    #[inline]
+    fn eval_luma(&self, x: f32) -> f32 {
+        let n = self.knots_x.len();
+        if n < 2 {
+            return x * self.fallback_gain;
+        }
+        if x <= self.knots_x[0] {
+            return self.knots_y[0];
+        }
+        let last = n - 1;
+        if x >= self.knots_x[last] {
+            // Extrapolate smoothly with linear fallback_gain above the highest matched 0EV knot
+            // so C0 continuity holds at the shoulder while full highlight headroom is preserved.
+            return (self.knots_y[last] + (x - self.knots_x[last]) * self.fallback_gain).max(0.0);
+        }
+        for i in 0..last {
+            if x <= self.knots_x[i + 1] {
+                let x0 = self.knots_x[i];
+                let x1 = self.knots_x[i + 1];
+                let t = ((x - x0) / (x1 - x0).max(1e-6)).clamp(0.0, 1.0);
+                return self.knots_y[i] + t * (self.knots_y[i + 1] - self.knots_y[i]);
+            }
+        }
+        x * self.fallback_gain
+    }
+}
+
+fn estimate_jpeg_highlight_tone_curve(
+    ref_rgb: &[[f32; 3]],
+    alt_rgb: &[[f32; 3]],
+    w: usize,
+    h: usize,
+    aln: &TileAlignment,
+    emp_gain: f32,
+) -> HighlightToneCurve {
+    const NUM_BINS: usize = 8;
+    let a_min = (0.015_f32 / (emp_gain / 8.0).max(1.0)).clamp(0.003, 0.025);
+    let a_max = 0.84_f32;
+    let log_min = a_min.ln();
+    let log_max = a_max.ln();
+    let inv_span = (NUM_BINS as f32) / (log_max - log_min).max(1e-4);
+
+    let mut bins: Vec<Vec<(f32, f32)>> = (0..NUM_BINS).map(|_| Vec::with_capacity(128)).collect();
+    let mut ch_ratios: [Vec<f32>; 3] = [
+        Vec::with_capacity(256),
+        Vec::with_capacity(256),
+        Vec::with_capacity(256),
+    ];
+
+    let step_y = (h / 56).max(2);
+    let step_x = (w / 56).max(2);
+    let mut y = step_y;
+    while y + step_y < h {
+        let mut x = step_x;
+        while x + step_x < w {
+            let (dx, dy, conf) = sample_tile_shift_and_conf(aln, x as f32 * 0.5, y as f32 * 0.5);
+            if conf >= 0.55 {
+                let rp = ref_rgb[y * w + x];
+                let r_peak = rp[0].max(rp[1]).max(rp[2]);
+                let rl = rec2020_luma(rp);
+                if r_peak < 0.94 && rl >= 0.20 && rl <= 0.92 {
+                    let ap = sample_rgb_bilinear(alt_rgb, w, h, x as f32 + dx, y as f32 + dy);
+                    let a_peak = ap[0].max(ap[1]).max(ap[2]);
+                    let al = rec2020_luma(ap);
+                    if a_peak < 0.88 && al >= a_min && al <= a_max {
+                        let ratio = rl / al;
+                        if ratio.is_finite()
+                            && ratio >= emp_gain * 0.45
+                            && ratio <= emp_gain * 2.10
+                        {
+                            let b = (((al.ln() - log_min) * inv_span).floor() as isize)
+                                .clamp(0, (NUM_BINS - 1) as isize)
+                                as usize;
+                            bins[b].push((al, rl));
+                            // Collect shoulder WB ratio on well-exposed upper midtones / shoulder
+                            if rl >= 0.48 && rl <= 0.88 {
+                                for c in 0..3 {
+                                    if ap[c] > a_min && rp[c] > 0.10 {
+                                        let rel_c = (rp[c] / ap[c]) / ratio.max(1e-6);
+                                        if rel_c.is_finite() && rel_c > 0.70 && rel_c < 1.40 {
+                                            ch_ratios[c].push(rel_c);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            x += step_x;
+        }
+        y += step_y;
+    }
+
+    let mut wb_scale = [1.0_f32; 3];
+    if ch_ratios[0].len() >= 16 && ch_ratios[1].len() >= 16 && ch_ratios[2].len() >= 16 {
+        for c in 0..3 {
+            ch_ratios[c].sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+            wb_scale[c] = ch_ratios[c][ch_ratios[c].len() / 2].clamp(0.88, 1.12);
+        }
+        let luma_norm = rec2020_luma(wb_scale).max(1e-4);
+        for c in 0..3 {
+            wb_scale[c] = (wb_scale[c] / luma_norm).clamp(0.88, 1.12);
+        }
+    }
+
+    let mut knots_x: Vec<f32> = Vec::with_capacity(NUM_BINS + 1);
+    let mut knots_y: Vec<f32> = Vec::with_capacity(NUM_BINS + 1);
+    knots_x.push(0.0);
+    knots_y.push(0.0);
+
+    for bin in &mut bins {
+        if bin.len() < 8 {
+            continue;
+        }
+        bin.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+        let med_x = bin[bin.len() / 2].0;
+        bin.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
+        let med_y = bin[bin.len() / 2].1;
+        let prev_x = *knots_x.last().unwrap_or(&0.0);
+        let prev_y = *knots_y.last().unwrap_or(&0.0);
+        if med_x > prev_x + 1e-4 {
+            let min_y = prev_y + (med_x - prev_x) * (emp_gain * 0.40);
+            let max_y = prev_y + (med_x - prev_x) * (emp_gain * 2.10);
+            let clamped_y = med_y.clamp(min_y, max_y);
+            knots_x.push(med_x);
+            knots_y.push(clamped_y);
+        }
+    }
+
+    if knots_x.len() >= 4 {
+        let mut smoothed_y = knots_y.clone();
+        for i in 1..(knots_x.len() - 1) {
+            let y_lin = knots_y[i - 1]
+                + (knots_y[i + 1] - knots_y[i - 1])
+                    * ((knots_x[i] - knots_x[i - 1]) / (knots_x[i + 1] - knots_x[i - 1]).max(1e-6));
+            smoothed_y[i] = 0.65 * knots_y[i] + 0.35 * y_lin;
+        }
+        for i in 1..smoothed_y.len() {
+            if smoothed_y[i] < smoothed_y[i - 1] {
+                smoothed_y[i] = smoothed_y[i - 1];
+            }
+        }
+        knots_y = smoothed_y;
+    }
+
+    HighlightToneCurve {
+        knots_x,
+        knots_y,
+        fallback_gain: emp_gain,
+        wb_scale,
+    }
+}
+
 /// Round 150: Edge-preserving bilateral luma + chroma denoising & impulse clamp for amplified
 /// 8-bit JPEG `-EV` highlight frames.
 ///
@@ -949,6 +1141,7 @@ pub fn merge_jpeg_burst_to_pmdng(
         aln: TileAlignment,
         denoised_hl_rgb: Option<Vec<[f32; 3]>>,
         shadow_curve: Option<ShadowToneCurve>,
+        highlight_curve: Option<HighlightToneCurve>,
     }
     let mut accepted: Vec<AcceptedJpegFrame> = Vec::new();
     let mut frame_aligned_ratios: Vec<f32> = Vec::with_capacity(decoded_frames.len());
@@ -1041,6 +1234,18 @@ pub fn merge_jpeg_burst_to_pmdng(
         } else {
             None
         };
+        let highlight_curve = if role == FrameRole::HighlightMinusEv {
+            Some(estimate_jpeg_highlight_tone_curve(
+                &decoded_frames[ref_idx].0,
+                &decoded_frames[i].0,
+                ref_w,
+                ref_h,
+                &aln,
+                emp_gain,
+            ))
+        } else {
+            None
+        };
         empirical_gain_ratios.push(emp_gain);
         accepted.push(AcceptedJpegFrame {
             frame_idx: i,
@@ -1050,6 +1255,7 @@ pub fn merge_jpeg_burst_to_pmdng(
             aln,
             denoised_hl_rgb,
             shadow_curve,
+            highlight_curve,
         });
     }
     let align_ms = t_aln.elapsed().as_millis() as u64;
@@ -1165,7 +1371,11 @@ pub fn merge_jpeg_burst_to_pmdng(
                     let dev_from_alt = (r_lum - alt_med_lum).abs();
                     let impulse_thresh = (ghost_sig * 0.75 + 0.02 * alt_med_lum).max(0.018);
 
-                    if alt_spread <= consensus_tol && dev_from_alt > impulse_thresh {
+                    // Round 163: Never allow Step A impulse cancellation to replace a bright
+                    // highlight edge pixel (r_lum >= 0.55 and brighter than alternates) with dark
+                    // shifted alternates, which otherwise punches 1px black rims around front-cam highlights.
+                    let is_bright_highlight_edge = r_lum >= 0.55 && r_lum > alt_med_lum;
+                    if !is_bright_highlight_edge && alt_spread <= consensus_tol && dev_from_alt > impulse_thresh {
                         // Verify spatial isolation in ref_rgb so real moving objects (spatially
                         // coherent across 3x3) keep ref_rgb anchor while isolated black speckles
                         // or structured ISP dots in ref_rgb are cancelled by the clean alternates.
@@ -1284,16 +1494,47 @@ pub fn merge_jpeg_burst_to_pmdng(
                     }
                 }
 
-                // Step C: -EV highlight extension (Round 150: strict clipping-shoulder handoff,
-                // chroma-denoised -EV frames, tiered inverse-variance weights, and smooth confidence gate).
-                let peak_0ev = base_0ev[0].max(base_0ev[1]).max(base_0ev[2]);
-                let mut out_px = base_0ev;
-                if !highlight_frames.is_empty() && peak_0ev > 0.91 {
-                    let w_hl = smoothstep_f32(0.91, 0.985, peak_0ev);
+                out_row[x] = [base_0ev[0].max(0.0), base_0ev[1].max(0.0), base_0ev[2].max(0.0)];
+            }
+        });
+
+    // Step C (Round 163): Shoulder-matched -EV highlight extension with 5x5 edge-aware weight
+    // feathering and monotonic non-darkening floor.
+    // 1. Widens handoff shoulder from [0.91, 0.985] (0.11 EV) to [0.68, 0.96] (~0.50 EV).
+    // 2. Uses HighlightToneCurve + conservative WB alignment to match OEM 0EV skin highlights.
+    // 3. Prevents -EV narrower PSF/motion from darkening 0EV highlight rims (no 1px black outline).
+    // 4. Feathers eff_w_hl spatially so smooth skin gradients have zero hard contour lines.
+    if !highlight_frames.is_empty() {
+        let total_px = ref_w * ref_h;
+        let mut hl_cand_rgb = vec![[0.0_f32; 3]; total_px];
+        let mut hl_raw_w = vec![0.0_f32; total_px];
+        let any_hl_active = std::sync::atomic::AtomicBool::new(false);
+
+        hl_cand_rgb
+            .par_chunks_mut(ref_w)
+            .zip(hl_raw_w.par_chunks_mut(ref_w))
+            .enumerate()
+            .for_each(|(y, (cand_row, w_row))| {
+                let yf = y as f32;
+                let hy = yf * 0.5;
+                let row_off = y * ref_w;
+                let mut row_has_hl = false;
+                for x in 0..ref_w {
+                    let base_0ev = merged_rgb[row_off + x];
+                    let peak_0ev = base_0ev[0].max(base_0ev[1]).max(base_0ev[2]);
+                    if peak_0ev <= 0.86 {
+                        cand_row[x] = base_0ev;
+                        w_row[x] = 0.0;
+                        continue;
+                    }
+                    let xf = x as f32;
+                    let hx = xf * 0.5;
+                    let w_hl = smoothstep_f32(0.86, 0.99, peak_0ev);
                     let mut hl_acc = [0.0_f32; 3];
                     let mut hl_wsum = 0.0_f32;
                     let mut hl_best_gate = 0.0_f32;
                     let mut shallow_covered = 0.0_f32;
+
                     for (h_idx, hf) in highlight_frames.iter().enumerate() {
                         let (dx, dy, conf) = sample_tile_shift_and_conf(&hf.aln, hx, hy);
                         let conf_w = smoothstep_f32(0.12, 0.35, conf);
@@ -1315,20 +1556,22 @@ pub fn merge_jpeg_burst_to_pmdng(
                         if unsat <= 1e-4 {
                             continue;
                         }
-                        let ap = [
-                            (ap_raw[0] * hf.emp_gain).min(max_peak_cap),
-                            (ap_raw[1] * hf.emp_gain).min(max_peak_cap),
-                            (ap_raw[2] * hf.emp_gain).min(max_peak_cap),
-                        ];
-                        // Reject dark moving-object occlusion over a bright 0EV highlight
+                        let ap = if let Some(ref curve) = hf.highlight_curve {
+                            curve.map_rgb(ap_raw, max_peak_cap)
+                        } else {
+                            [
+                                (ap_raw[0] * hf.emp_gain).min(max_peak_cap),
+                                (ap_raw[1] * hf.emp_gain).min(max_peak_cap),
+                                (ap_raw[2] * hf.emp_gain).min(max_peak_cap),
+                            ]
+                        };
+                        // Reject dark moving-object occlusion or narrower -EV bloom rim
                         let a_scaled_peak = ap[0].max(ap[1]).max(ap[2]);
                         let bright_gate =
-                            smoothstep_f32(peak_0ev * 0.55, peak_0ev * 0.92, a_scaled_peak);
+                            smoothstep_f32(peak_0ev * 0.42, peak_0ev * 0.80, a_scaled_peak);
                         if bright_gate <= 1e-4 {
                             continue;
                         }
-                        // Strict tiering: once a shallower -EV frame cleanly covers this highlight,
-                        // suppress deeper -EV frames (e.g. -6EV/-9EV) so 64x..512x noise never leaks in.
                         let deep_suppress = (1.0_f32 - shallow_covered).clamp(0.0, 1.0);
                         if deep_suppress <= 1e-4 {
                             break;
@@ -1344,28 +1587,134 @@ pub fn merge_jpeg_burst_to_pmdng(
                         if gate_strength > hl_best_gate {
                             hl_best_gate = gate_strength;
                         }
-                        // Update shallow coverage after consuming this tier
                         shallow_covered =
                             (shallow_covered + gate_strength * hf.gain_conf).min(1.0);
                     }
+
                     if hl_wsum > 1e-8 && hl_best_gate > 1e-4 {
-                        let hl_est = [
+                        let mut hl_est = [
                             hl_acc[0] / hl_wsum,
                             hl_acc[1] / hl_wsum,
                             hl_acc[2] / hl_wsum,
                         ];
-                        // Smoothly gate blend by highlight confidence so low-conf tiles never hard-cut
-                        let eff_w_hl = (w_hl * hl_best_gate).clamp(0.0, 1.0);
-                        // Joint 3-channel handoff preserves highlight hue without pink/cyan rims
-                        out_px[0] = base_0ev[0] * (1.0 - eff_w_hl) + hl_est[0] * eff_w_hl;
-                        out_px[1] = base_0ev[1] * (1.0 - eff_w_hl) + hl_est[1] * eff_w_hl;
-                        out_px[2] = base_0ev[2] * (1.0 - eff_w_hl) + hl_est[2] * eff_w_hl;
+                        // Non-darkening highlight floor: -EV highlight recovery must never punch a
+                        // dark ring/outline darker than clean 0EV on highlight boundaries or skin.
+                        let base_lum = rec2020_luma(base_0ev);
+                        let hl_lum = rec2020_luma(hl_est);
+                        let hl_peak = hl_est[0].max(hl_est[1]).max(hl_est[2]);
+                        let mut eff_w_hl = (w_hl * hl_best_gate).clamp(0.0, 1.0);
+                        if hl_peak < peak_0ev * 0.98 && hl_peak > 1e-4 {
+                            // Smoothly pull back weight if -EV is significantly darker (edge PSF mismatch)
+                            let non_drop_w = smoothstep_f32(peak_0ev * 0.72, peak_0ev * 0.98, hl_peak);
+                            eff_w_hl *= non_drop_w;
+                        }
+                        if hl_lum > 1e-4 && hl_lum < base_lum * 0.98 {
+                            let lift = (base_lum * 0.98 / hl_lum).min(1.35);
+                            hl_est = [
+                                (hl_est[0] * lift).min(max_peak_cap),
+                                (hl_est[1] * lift).min(max_peak_cap),
+                                (hl_est[2] * lift).min(max_peak_cap),
+                            ];
+                        }
+                        cand_row[x] = hl_est;
+                        w_row[x] = eff_w_hl;
+                        if eff_w_hl > 1e-4 {
+                            row_has_hl = true;
+                        }
+                    } else {
+                        cand_row[x] = base_0ev;
+                        w_row[x] = 0.0;
                     }
                 }
+                if row_has_hl {
+                    any_hl_active.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
+            });
 
-                out_row[x] = [out_px[0].max(0.0), out_px[1].max(0.0), out_px[2].max(0.0)];
-            }
-        });
+        if any_hl_active.load(std::sync::atomic::Ordering::Relaxed) {
+            // Edge-aware 5x5 spatial feathering of hl_raw_w so smooth skin highlights transition
+            // with C1 visual continuity without bleeding across steep lamp-to-dark edges.
+            const K5: [f32; 5] = [1.0, 4.0, 6.0, 4.0, 1.0];
+            let base_luma_buf: Vec<f32> = merged_rgb.par_iter().map(|&p| rec2020_luma(p)).collect();
+            let mut hl_w_h = vec![0.0_f32; total_px];
+            let inv_2sig2 = 1.0_f32 / (2.0_f32 * 0.16_f32 * 0.16_f32);
+
+            hl_w_h
+                .par_chunks_mut(ref_w)
+                .enumerate()
+                .for_each(|(y, dst_row)| {
+                    let row_off = y * ref_w;
+                    let wi = ref_w as isize;
+                    for x in 0..ref_w {
+                        let wc = hl_raw_w[row_off + x];
+                        let lc = base_luma_buf[row_off + x];
+                        if wc <= 1e-5 && lc < 0.55 {
+                            dst_row[x] = 0.0;
+                            continue;
+                        }
+                        let mut acc = 0.0_f32;
+                        let mut wsum = 0.0_f32;
+                        for (ki, dx) in (-2_isize..=2).enumerate() {
+                            let nx = (x as isize + dx).clamp(0, wi - 1) as usize;
+                            let dl = base_luma_buf[row_off + nx] - lc;
+                            let rw = (-dl * dl * inv_2sig2).exp();
+                            let kw = K5[ki] * rw;
+                            acc += hl_raw_w[row_off + nx] * kw;
+                            wsum += kw;
+                        }
+                        dst_row[x] = if wsum > 1e-6 { acc / wsum } else { wc };
+                    }
+                });
+
+            merged_rgb
+                .par_chunks_mut(ref_w)
+                .enumerate()
+                .for_each(|(y, out_row)| {
+                    let row_off = y * ref_w;
+                    let hi = ref_h as isize;
+                    for x in 0..ref_w {
+                        let base_0ev = out_row[x];
+                        let peak_0ev = base_0ev[0].max(base_0ev[1]).max(base_0ev[2]);
+                        if peak_0ev <= 0.855 {
+                            continue;
+                        }
+                        let lc = base_luma_buf[row_off + x];
+                        let mut acc = 0.0_f32;
+                        let mut wsum = 0.0_f32;
+                        for (ki, dy) in (-2_isize..=2).enumerate() {
+                            let ny = (y as isize + dy).clamp(0, hi - 1) as usize;
+                            let nidx = ny * ref_w + x;
+                            let dl = base_luma_buf[nidx] - lc;
+                            let rw = (-dl * dl * inv_2sig2).exp();
+                            let kw = K5[ki] * rw;
+                            acc += hl_w_h[nidx] * kw;
+                            wsum += kw;
+                        }
+                        let w_smooth = if wsum > 1e-6 {
+                            (acc / wsum).clamp(0.0, 1.0)
+                        } else {
+                            hl_raw_w[row_off + x]
+                        };
+                        // Gate feathered weight to stay strictly 0 outside the highlight shoulder
+                        // and allow full recovery inside clipped 0EV cores (peak_0ev >= 0.96).
+                        let shoulder_gate = smoothstep_f32(0.855, 0.92, peak_0ev);
+                        let eff_w = if peak_0ev >= 0.97 {
+                            w_smooth.max(hl_raw_w[row_off + x])
+                        } else {
+                            w_smooth * shoulder_gate
+                        };
+                        if eff_w > 1e-5 {
+                            let hl_est = hl_cand_rgb[row_off + x];
+                            out_row[x] = [
+                                (base_0ev[0] * (1.0 - eff_w) + hl_est[0] * eff_w).max(0.0),
+                                (base_0ev[1] * (1.0 - eff_w) + hl_est[1] * eff_w).max(0.0),
+                                (base_0ev[2] * (1.0 - eff_w) + hl_est[2] * eff_w).max(0.0),
+                            ];
+                        }
+                    }
+                });
+        }
+    }
     let fusion_ms = t_fus.elapsed().as_millis() as u64;
 
     // 5. Write standard Adobe DNG 1.4 32-bit float RGGB Bayer CFA `.pmdng` (`PMHDRv3`)
@@ -2070,6 +2419,141 @@ mod tests {
         assert!(
             wobble <= 2.0,
             "dark doorframe edge should remain straight with no wavy warp: min_x={min_edge_x}, max_x={max_edge_x}, wobble={wobble}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn round163_front_jpeg_skin_highlight_smooth_shoulder_and_no_black_rim() {
+        let dir = std::env::temp_dir().join(format!(
+            "pm_jpeg_hdr_r163_skin_hl_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let w = 256_u32;
+        let h = 256_u32;
+        let mut paths = Vec::new();
+        let mut exps = Vec::new();
+
+        // Simulate 4x 0EV (with OEM soft shoulder compression + mild warm WB shift) + 1x -3EV (narrower lamp PSF)
+        let specs: &[(f32, bool, u64)] = &[
+            (1.0, false, 11),
+            (1.0, false, 22),
+            (1.0, false, 33),
+            (1.0, false, 44),
+            (0.125, true, 55),
+        ];
+
+        for (i, &(exp_scale, is_hl, seed)) in specs.iter().enumerate() {
+            let mut img = image::RgbImage::new(w, h);
+            let mut rng = seed;
+            for y in 0..h {
+                for x in 0..w {
+                    // Top half (y in 20..120): smooth warm skin highlight ramp (0.45 -> 1.85 across x)
+                    // Bottom-right (180, 180): sharp bright lamp on dark background (narrower PSF in -EV)
+                    let mut p = [0.18_f32, 0.16, 0.15];
+                    if (20..120).contains(&y) && (20..236).contains(&x) {
+                        let t = (x - 20) as f32 / 215.0;
+                        let base = 0.45 + 1.40 * t;
+                        p = [base * 1.06, base * 0.90, base * 0.76];
+                    }
+                    let d_lamp = (((x as f32) - 180.0).powi(2) + ((y as f32) - 180.0).powi(2)).sqrt();
+                    let lamp_r = if is_hl { 10.0 } else { 12.0 };
+                    if d_lamp < lamp_r {
+                        p = [3.5, 3.5, 3.5];
+                    } else if d_lamp < lamp_r + 5.0 {
+                        let u = 1.0 - (d_lamp - lamp_r) / 5.0;
+                        let glow = 0.10 + 0.85 * u * u;
+                        p = [glow, glow, glow];
+                    }
+                    // Alignment texture in bottom-left
+                    if y >= 140 && x < 120 && ((x / 8 + y / 8) % 2 == 0) {
+                        p = [0.42, 0.40, 0.38];
+                    }
+
+                    // Apply OEM-like gentle shoulder compression on 0EV frames
+                    let mut c = [p[0] * exp_scale, p[1] * exp_scale, p[2] * exp_scale];
+                    if !is_hl {
+                        // Subtle OEM skin shoulder compression + slight warm WB delta
+                        for ch in &mut c {
+                            if *ch > 0.75 {
+                                *ch = 0.75 + 0.25 * (1.0 - (-(*ch - 0.75) * 2.2).exp());
+                            }
+                        }
+                        c[0] *= 1.03;
+                        c[2] *= 0.97;
+                    }
+                    rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1);
+                    let n = (((rng >> 40) as f32 / ((1_u32 << 24) as f32)) - 0.5) * 0.004;
+                    img.put_pixel(
+                        x,
+                        y,
+                        image::Rgb([
+                            lin_to_srgb_u8(c[0] + n),
+                            lin_to_srgb_u8(c[1] + n),
+                            lin_to_srgb_u8(c[2] + n),
+                        ]),
+                    );
+                }
+            }
+            let fp = dir.join(format!("r163_{i}.jpg"));
+            let mut out = Vec::new();
+            let mut enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 95);
+            enc.encode_image(&image::DynamicImage::ImageRgb8(img))
+                .unwrap();
+            std::fs::write(&fp, out).unwrap();
+            paths.push(fp);
+            exps.push(exp_scale);
+        }
+
+        let out_pmdng = dir.join("merged_r163_skin_hl.pmdng");
+        let path_refs: Vec<&Path> = paths.iter().map(|p| p.as_path()).collect();
+        let rep = merge_jpeg_burst_to_pmdng(&path_refs, Some(&exps), &out_pmdng, 4.0);
+        assert!(rep.ok, "merge failed: {:?}", rep.error);
+
+        let dec =
+            crate::decode::decode_image_file(&out_pmdng, None).expect("decode output .pmdng");
+
+        // 1. Check skin highlight ramp along row y=70 for hard contour jumps / non-monotonic dips
+        let y_row = 70_usize;
+        let mut max_step_jump = 0.0_f32;
+        let mut max_dip = 0.0_f32;
+        let mut prev_l = rec2020_luma(dec.linear_rec2020[y_row * w as usize + 30]);
+        for x in 31..225 {
+            let l = rec2020_luma(dec.linear_rec2020[y_row * w as usize + x]);
+            let diff = l - prev_l;
+            if diff.abs() > max_step_jump {
+                max_step_jump = diff.abs();
+            }
+            if diff < -max_dip {
+                max_dip = -diff;
+            }
+            prev_l = l;
+        }
+        assert!(
+            max_step_jump < 0.06 && max_dip < 0.025,
+            "skin highlight transition must be smooth with no hard contour line: max_step_jump={max_step_jump:.4}, max_dip={max_dip:.4}"
+        );
+
+        // 2. Check sharp lamp rim (r in 9.5..14.0) has no black-outline trough
+        let mut min_rim_luma = f32::INFINITY;
+        for y in 164..196 {
+            for x in 164..196 {
+                let d = (((x as f32) - 180.0).powi(2) + ((y as f32) - 180.0).powi(2)).sqrt();
+                if (9.5..=14.0).contains(&d) {
+                    let l = rec2020_luma(dec.linear_rec2020[(y * w + x) as usize]);
+                    if l < min_rim_luma {
+                        min_rim_luma = l;
+                    }
+                }
+            }
+        }
+        assert!(
+            min_rim_luma > 0.25,
+            "front-camera highlight rim must not collapse into a black outline: min_rim_luma={min_rim_luma:.4}"
         );
 
         let _ = std::fs::remove_dir_all(&dir);

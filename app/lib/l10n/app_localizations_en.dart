@@ -376,6 +376,18 @@ class AppLocalizationsEn extends AppLocalizations {
   String get presetIndikaName => 'Indika';
 
   @override
+  String get presetAfterRainName => 'After Rain';
+
+  @override
+  String get presetZeroDegreeName => 'Zero Degree';
+
+  @override
+  String get presetCornerName => 'Corner';
+
+  @override
+  String get presetWhaleName => 'Whale';
+
+  @override
   String get filmModalTitle => 'Packaged Lightplates';
 
   @override
@@ -916,4 +928,13 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get rawEngineerProjectSaved => 'Raw Engineer project saved';
+
+  @override
+  String get githubStarPrefix => 'If you like Photon Meteor~ please give my ';
+
+  @override
+  String get githubStarLinkText => 'GitHub page';
+
+  @override
+  String get githubStarSuffix => ' a star';
 }

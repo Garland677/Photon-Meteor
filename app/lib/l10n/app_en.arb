@@ -121,6 +121,10 @@
   "presetColdWaterName": "Cold Water",
   "presetGoldLeafName": "Gold Leaf",
   "presetIndikaName": "Indika",
+  "presetAfterRainName": "After Rain",
+  "presetZeroDegreeName": "Zero Degree",
+  "presetCornerName": "Corner",
+  "presetWhaleName": "Whale",
   "filmModalTitle": "Packaged Lightplates",
   "presetNameHint": "Lightplate name",
   "saveCurrentAsPreset": "Save & Export .pm",
@@ -395,5 +399,8 @@
   "rawEngineerMaskGradient": "Gradient (Strength / Angle)",
   "rawEngineerMaskHint": "Paint strokes on preview to segment cutout",
   "rawEngineerUngroup": "Ungroup",
-  "rawEngineerProjectSaved": "Raw Engineer project saved"
+  "rawEngineerProjectSaved": "Raw Engineer project saved",
+  "githubStarPrefix": "If you like Photon Meteor~ please give my ",
+  "githubStarLinkText": "GitHub page",
+  "githubStarSuffix": " a star"
 }

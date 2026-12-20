@@ -567,6 +567,22 @@ class MainActivity : FlutterActivity() {
                         result.success(false)
                     }
                 }
+                "openUrl" -> {
+                    val url = call.argument<String>("url")?.trim()
+                    if (url.isNullOrEmpty() || (!url.startsWith("https://") && !url.startsWith("http://"))) {
+                        result.success(false)
+                        return@setMethodCallHandler
+                    }
+                    try {
+                        val intent = Intent(Intent.ACTION_VIEW, Uri.parse(url)).apply {
+                            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                        }
+                        startActivity(intent)
+                        result.success(true)
+                    } catch (_: Exception) {
+                        result.success(false)
+                    }
+                }
                 "installApk" -> {
                     val apkPath = call.argument<String>("apkPath")
                     if (apkPath.isNullOrBlank()) {

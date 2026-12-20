@@ -5440,4 +5440,297 @@ mod tests {
             "interactive fast scattering glow must stay visually close to static full quality: hi={halo_hi:.2}, fast={halo_fast:.2}, rel_diff={rel_diff:.3}"
         );
     }
+
+    #[test]
+    fn round173_multi_layer_scattering_continuous_no_layering_full_and_zoomed() {
+        use photon_core::schema::{AutoExposureMode, EditDocument, FilterLayer, LayerItem, LayerKind};
+
+        let engine = test_engine();
+        let w = 384_u32;
+        let h = 288_u32;
+        let mut px = vec![[0.01_f32, 0.01, 0.01]; (w * h) as usize];
+        for y in 0..h {
+            for x in 220..w {
+                px[(y * w + x) as usize] = [12.0, 12.0, 12.0];
+            }
+        }
+        let img = DecodedImage {
+            width: w,
+            height: h,
+            linear_rec2020: px,
+            is_raw: true,
+            camera_make: None,
+            camera_model: None,
+            distortion: None,
+            detected_color_space: None,
+        };
+
+        let make_doc = |num_scatter: usize| {
+            let mut doc = EditDocument::default();
+            doc.print.auto_exposure_mode = AutoExposureMode::FollowRestore;
+            for i in 0..num_scatter {
+                doc.layers.insert(
+                    (i * 2).min(doc.layers.len()),
+                    LayerItem {
+                        id: format!("scatter_173_{i}"),
+                        name: format!("Scatter {i}"),
+                        visible: true,
+                        collapsed: false,
+                        kind: LayerKind::Filter(FilterLayer {
+                            scattering: 1.0,
+                            scattering_threshold: 0.0,
+                            ..FilterLayer::default()
+                        }),
+                    },
+                );
+            }
+            doc
+        };
+
+        // Verify 1, 2, and 3 stacked scattering layers at full view:
+        // - Visible halo outside bright edge
+        // - Strictly monotonic outward decay (<= 1 LSB tolerance)
+        // - Smooth outer gradient with no shelf/cliff (drop <= 8 LSB/px outside inner edge)
+        // - More stacked layers spread energy further into the outer halo
+        let mut outer_means = Vec::new();
+        for n_layers in [1_usize, 2, 3] {
+            let doc = make_doc(n_layers);
+            let spec = ViewportRoiSpec {
+                roi_left: 0.0,
+                roi_top: 0.0,
+                roi_w: 1.0,
+                roi_h: 1.0,
+                viewport_short_px: 288,
+                is_zoomed: false,
+                quality_level: 2,
+                max_work_px: 1_500_000,
+            };
+            let out = engine
+                .render_viewport_roi(&img, 17300 + n_layers as u64, None, &doc, &spec, 1.0, None)
+                .unwrap();
+
+            let y = out.height / 2;
+            let sample_r = |x: u32| -> i32 {
+                out.rgba8[((y * out.width + x) * 4) as usize] as i32
+            };
+
+            let near_edge = sample_r(212);
+            let far_dark = sample_r(30);
+            assert!(
+                near_edge > far_dark + 35,
+                "n={n_layers} scattering must produce visible glow outside bright edge: near={near_edge}, far={far_dark}"
+            );
+
+            for x in (31..=218).rev() {
+                let cur = sample_r(x);
+                let next = sample_r(x - 1);
+                assert!(
+                    next <= cur + 1,
+                    "n={n_layers} scattering halo must decay monotonically outward without secondary ring rebound at x={x}: cur={cur}, next={next}"
+                );
+                if x <= 195 && x >= 60 {
+                    let drop = cur - next;
+                    assert!(
+                        drop <= 8,
+                        "n={n_layers} outer scattering halo must not exhibit a hard shelf/cliff at x={x}: cur={cur}, next={next}, drop={drop}"
+                    );
+                }
+            }
+
+            let outer_sum: i32 = (120..180).map(sample_r).sum();
+            outer_means.push(outer_sum as f32 / 60.0);
+        }
+        assert!(
+            outer_means[1] >= outer_means[0] - 2.0 && outer_means[2] >= outer_means[1] - 2.0,
+            "stacked scattering layers should progressively spread light outward without collapsing: {:?}",
+            outer_means
+        );
+
+        // Verify 332%-zoomed ROI on 2 stacked scattering layers (reproducing the zoomed layering case)
+        let doc2 = make_doc(2);
+        let zoom_spec = ViewportRoiSpec {
+            roi_left: 0.35,
+            roi_top: 0.25,
+            roi_w: 0.30,
+            roi_h: 0.30,
+            viewport_short_px: 288,
+            is_zoomed: true,
+            quality_level: 2,
+            max_work_px: 1_500_000,
+        };
+        let out_zoom = engine
+            .render_viewport_roi(&img, 17310, None, &doc2, &zoom_spec, 1.0, None)
+            .unwrap();
+        let yz = out_zoom.height / 2;
+        // Bright edge at x=220/384=0.5729 maps into roi [0.35, 0.65] at u = (0.5729-0.35)/0.30 = 0.743
+        let edge_x = ((0.743_f32 * out_zoom.width as f32).round() as u32).min(out_zoom.width - 2);
+        let sample_z = |x: u32| -> i32 {
+            out_zoom.rgba8[((yz * out_zoom.width + x) * 4) as usize] as i32
+        };
+        let near_z = sample_z(edge_x.saturating_sub(6));
+        let far_z = sample_z(12);
+        assert!(
+            near_z > far_z + 25,
+            "332% zoomed dual scattering must preserve visible halo: near={near_z}, far={far_z}"
+        );
+        for x in (13..=edge_x.saturating_sub(2)).rev() {
+            let cur = sample_z(x);
+            let next = sample_z(x - 1);
+            assert!(
+                next <= cur + 1,
+                "332% zoomed dual scattering must decay monotonically without local/global seam rebound at x={x}: cur={cur}, next={next}"
+            );
+            if x <= edge_x.saturating_sub(15) && x >= 20 {
+                let drop = cur - next;
+                assert!(
+                    drop <= 6,
+                    "332% zoomed dual scattering must not have a local/global handoff cliff at x={x}: cur={cur}, next={next}, drop={drop}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn round174_mid_filter_scattering_halo_has_no_color_layering_banding() {
+        use photon_core::schema::{
+            AutoExposureMode, EditDocument, FilterLayer, InputMeteringMode, LayerItem, LayerKind,
+            OutputColorSpace,
+        };
+        let engine = test_engine();
+        let w = 256_u32;
+        let h = 256_u32;
+        let mut px = vec![[0.25_f32, 0.25, 0.25]; (w * h) as usize];
+        for y in 0..h {
+            for x in 0..w {
+                let dx = x as f32 - 128.0;
+                let dy = y as f32 - 128.0;
+                if dx * dx + dy * dy <= 42.0 * 42.0 {
+                    px[(y * w + x) as usize] = [14.0, 14.0, 14.0];
+                }
+            }
+        }
+        let img = DecodedImage {
+            width: w,
+            height: h,
+            linear_rec2020: px,
+            is_raw: true,
+            camera_make: None,
+            camera_model: None,
+            distortion: None,
+            detected_color_space: None,
+        };
+        let mut doc = EditDocument::default();
+        doc.input.auto_exposure_mode = InputMeteringMode::Manual;
+        doc.print.auto_exposure_mode = AutoExposureMode::FollowRestore;
+        doc.print.exposure_ev = 0.0;
+        doc.print.output_color_space = OutputColorSpace::SRgb;
+        // Default order is [Blue, Green, Red]; place Red + Green above mid-stack scattering Filter
+        // and Red below it so only the lower Red layer sees the scattered halo.
+        let red_top = doc.layers[2].clone();
+        let green_top = doc.layers[1].clone();
+        let mut red_bot = doc.layers[2].clone();
+        red_bot.id = "r174_red_bot".into();
+        red_bot.name = "Red Bot".into();
+        doc.layers = vec![
+            red_top,
+            green_top,
+            LayerItem {
+                id: "r174_mid_flt".into(),
+                name: "Mid Filter".into(),
+                visible: true,
+                collapsed: false,
+                kind: LayerKind::Filter(FilterLayer {
+                    scattering: 1.0,
+                    scattering_threshold: 0.0,
+                    ..FilterLayer::default()
+                }),
+            },
+            red_bot,
+        ];
+
+        let out = engine
+            .render_frame(&img, &doc, false)
+            .expect("mid-filter render failed");
+        let y = 128_usize;
+        let far_g = out.rgba8[(y * w as usize + 245) * 4 + 1] as i32;
+        let mut min_g_halo = 255_i32;
+        let mut max_g_step = 0_i32;
+        let mut prev_g = out.rgba8[(y * w as usize + 175) * 4 + 1] as i32;
+        for x in 175..240 {
+            let g = out.rgba8[(y * w as usize + x) * 4 + 1] as i32;
+            if g < min_g_halo {
+                min_g_halo = g;
+            }
+            max_g_step = max_g_step.max((g - prev_g).abs());
+            prev_g = g;
+        }
+        // With Rec.2020-first AgX DRT, the red scattered halo transitions smoothly without
+        // crushing green to zero or creating a sharp contour cliff.
+        assert!(
+            min_g_halo >= far_g - 24 && max_g_step <= 6,
+            "Mid-stack scattering halo must not crush green into a contour band: min_g_halo={min_g_halo}, far_g={far_g}, max_g_step={max_g_step}"
+        );
+    }
+    #[test]
+    fn round174_wide_gamut_p3_and_rec2020_preserve_saturation_without_srgb_clip() {
+        use photon_core::schema::{AutoExposureMode, EditDocument, InputMeteringMode, OutputColorSpace};
+        let engine = test_engine();
+        let w = 16_u32;
+        let h = 16_u32;
+        let img = DecodedImage {
+            width: w,
+            height: h,
+            linear_rec2020: vec![[0.0_f32, 0.45, 0.0]; (w * h) as usize],
+            is_raw: true,
+            camera_make: None,
+            camera_model: None,
+            distortion: None,
+            detected_color_space: None,
+        };
+        let srgb_to_lin = |u: u8| -> f32 {
+            let x = u as f32 / 255.0;
+            if x <= 0.04045 { x / 12.92 } else { ((x + 0.055) / 1.055).powf(2.4) }
+        };
+        let render_cs = |cs: OutputColorSpace| -> [f32; 3] {
+            let mut doc = EditDocument::default();
+            doc.input.auto_exposure_mode = InputMeteringMode::Manual;
+            doc.print.auto_exposure_mode = AutoExposureMode::FollowRestore;
+            doc.print.exposure_ev = 0.0;
+            doc.print.output_color_space = cs;
+            let out = engine.render_frame(&img, &doc, false).unwrap();
+            let idx = (8 * w as usize + 8) * 4;
+            [
+                srgb_to_lin(out.rgba8[idx]),
+                srgb_to_lin(out.rgba8[idx + 1]),
+                srgb_to_lin(out.rgba8[idx + 2]),
+            ]
+        };
+        let lin_srgb = render_cs(OutputColorSpace::SRgb);
+        let lin_p3 = render_cs(OutputColorSpace::DisplayP3);
+        let lin_2020 = render_cs(OutputColorSpace::Rec2020);
+
+        let r20_from_srgb = photon_core::spectral::mul_mat3(&photon_core::spectral::SRGB_TO_REC2020, lin_srgb);
+        let r20_from_p3 = photon_core::spectral::mul_mat3(&photon_core::spectral::P3_TO_REC2020, lin_p3);
+        let purity = |c: [f32; 3]| -> f32 { c[1] / (c[0] + c[1] + c[2]).max(1e-6) };
+        let p_srgb = purity(r20_from_srgb);
+        let p_p3 = purity(r20_from_p3);
+        let p_2020 = purity(lin_2020);
+        assert!(
+            p_p3 > p_srgb + 0.05 && p_2020 > p_p3 + 0.05,
+            "Wide-gamut exports must preserve wider chromaticity than sRGB: p_srgb={p_srgb:.4}, p_p3={p_p3:.4}, p_2020={p_2020:.4}"
+        );
+
+        let mut doc_srgb = EditDocument::default();
+        doc_srgb.input.auto_exposure_mode = InputMeteringMode::Manual;
+        doc_srgb.print.auto_exposure_mode = AutoExposureMode::FollowRestore;
+        doc_srgb.print.output_color_space = OutputColorSpace::SRgb;
+        let mut doc_2020 = doc_srgb.clone();
+        doc_2020.print.output_color_space = OutputColorSpace::Rec2020;
+        let prev_srgb = engine.render_preview_cached(&img, 17401, &doc_srgb, None, None, None, None).unwrap();
+        let prev_2020 = engine.render_preview_cached(&img, 17402, &doc_2020, None, None, None, None).unwrap();
+        assert_eq!(
+            prev_srgb.rgba8, prev_2020.rgba8,
+            "Preview RGBA8 must stay fixed in sRGB display gamut regardless of export color space"
+        );
+    }
 }

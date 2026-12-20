@@ -58,5 +58,6 @@ Reference/*.PMDNG
 Thumbs.db
 .DS_Store
 
-# Local incremental development patches (never commit or push)
+# Local incremental development patches & root delivery scripts (never commit or push)
 /*.patch
+/*.ps1
