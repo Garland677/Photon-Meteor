@@ -47,7 +47,7 @@ flowchart TD
 ```
 
 ### Built-in Lightplate Presets (v1.3.2)
-Photon Meteor ships with 16 built-in Style-type lightplates ready for grading and live Camera2 preview:
+Photon Meteor ships with 16 built-in lightplates ready for grading and live Camera2 preview:
 - **Natural (`自然`)**: Neutral, color-accurate spectral baseline.
 - **Cold Water (`冷水`)**: The present moment rinsed once in clear water—slightly cool to the touch; things seem cleaner, yet nothing seems to have changed at all. You rinse it a second time: what was old remains old, and what was new remains new.
 - **Film (`胶片`)**: Classic balanced contrast and restrained inter-layer chromatic inhibition.
