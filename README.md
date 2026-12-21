@@ -50,7 +50,7 @@ flowchart TD
 Photon Meteor ships with 16 built-in lightplates ready for grading and live Camera2 preview:
 - **Natural (`自然`)**: Neutral, color-accurate spectral baseline.
 - **Cold Water (`冷水`)**: The present moment rinsed once in clear water—slightly cool to the touch; things seem cleaner, yet nothing seems to have changed at all. You rinse it a second time: what was old remains old, and what was new remains new.
-- **Film (`胶片`)**: Classic balanced contrast and restrained inter-layer chromatic inhibition.
+- **Film (`胶片`)**: Classic Photon Meteor lightplate.
 - **Vivid (`鲜活`)**: The air is crisp, your spirits are high, the fruit is sweet, and even the coats of small animals gleam with richer color. The world feels joyful—you love this world.
 - **Zero Degree (`零度`)**: The whole scene simply sits there—no colors meant to stir emotion, no contrived light or shadow, noise scattered casually across the frame—as if you are photographing a scene scarcely worth photographing.
 - **Glass Room (`玻璃房`)**: Clean, clear, and solid. A glass room does nothing except let light pass through. Yet purity itself is moving—you know there is no impurity in that light and shadow, and what you see is real, just as you imagined…
