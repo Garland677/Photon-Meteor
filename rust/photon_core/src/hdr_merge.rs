@@ -7110,7 +7110,7 @@ fn write_rebuilt_tiff_ifd(
         buf.extend_from_slice(raw);
     }
     buf.extend_from_slice(&if le { orig_next_ifd.to_le_bytes() } else { orig_next_ifd.to_be_bytes() });
-    if ptr_loc + 4 <= buf.len() {
+    if ptr_loc.checked_add(4).is_some_and(|end| end <= buf.len()) {
         write_u32_e(buf, ptr_loc, new_off, le);
     }
     Some(new_off)
@@ -7415,22 +7415,103 @@ fn write_float32_hdr_dng(
         let new_ev = (orig_ev + headroom_ev).clamp(-8.0, 14.0);
         let be_off = append_tiff_srational_ev(base_bytes, new_ev, le)?;
 
-        let mut entries: Vec<(u16, [u8; 12])> = orig_entries
+        // Extract CFA pattern (0x828E) & AsShotNeutral (0xC628) if present for preview WB
+        let cfa_pat: [u8; 4] = orig_entries
+            .iter()
+            .find(|(t, _)| *t == 0x828E)
+            .map(|(_, raw)| [raw[8], raw[9], raw[10], raw[11]])
+            .unwrap_or([0, 1, 1, 2]);
+        let mut wb_gains = [1.0_f32, 1.0, 1.0];
+        if let Some((_, raw)) = orig_entries.iter().find(|(t, _)| *t == 0xC628) {
+            let off = read_u32_e(raw, 8, le) as usize;
+            if off + 24 <= base_bytes.len() {
+                let mut inv = [1.0_f32; 3];
+                for c in 0..3 {
+                    let num = read_u32_e(base_bytes, off + c * 8, le) as f32;
+                    let den = read_u32_e(base_bytes, off + c * 8 + 4, le) as f32;
+                    if num > 1e-6 && den > 1e-6 {
+                        inv[c] = den / num;
+                    }
+                }
+                let g_ref = inv[1].max(1e-4);
+                wb_gains = [
+                    (inv[0] / g_ref).clamp(0.5, 4.0),
+                    1.0,
+                    (inv[2] / g_ref).clamp(0.5, 4.0),
+                ];
+            }
+        }
+        let (pw, ph, prev_rgb8) = crate::double_exposure::build_rgb8_preview_from_bayer_f32(
+            linear_bayer,
+            expected_w,
+            expected_h,
+            cfa_pat,
+            wb_gains,
+            512,
+        );
+        while base_bytes.len() % 4 != 0 {
+            base_bytes.push(0);
+        }
+        let prev_off = u32::try_from(base_bytes.len()).ok()?;
+        let prev_len = u32::try_from(prev_rgb8.len()).ok()?;
+        base_bytes.extend_from_slice(&prev_rgb8);
+        while base_bytes.len() % 4 != 0 {
+            base_bytes.push(0);
+        }
+        let bps8_off = u32::try_from(base_bytes.len()).ok()?;
+        for _ in 0..3 {
+            base_bytes.extend_from_slice(&if le { 8_u16.to_le_bytes() } else { 8_u16.to_be_bytes() });
+        }
+
+        // Write full-res 32-bit float CFA into a dedicated SubIFD (NewSubfileType = 0)
+        let mut sub_entries: Vec<(u16, [u8; 12])> = orig_entries
+            .iter()
+            .copied()
+            .filter(|(tag, _)| {
+                !matches!(
+                    *tag,
+                    0x00FE | 0x0102 | 0x0103 | 0x010F | 0x0110 | 0x0111 | 0x0112 | 0x0116
+                        | 0x0117 | 0x0131 | 0x0132 | 0x0142 | 0x0143 | 0x0144 | 0x0145 | 0x014A
+                        | 0x0153 | 0x8769 | 0x8825 | 0xC612 | 0xC613 | 0xC614 | 0xC618 | 0xC619
+                        | 0xC61A | 0xC61B | 0xC61C | 0xC61D | 0xC621 | 0xC622 | 0xC623 | 0xC624
+                        | 0xC627 | 0xC628 | 0xC62A | 0xC65A | 0xC65B | 0xC714 | 0xC715
+                )
+            })
+            .collect();
+        sub_entries.push((0x00FE, make_tiff_ifd_entry(0x00FE, 4, 1, 0, le))); // Full-res RAW
+        push_f32_raw_tags(&mut sub_entries);
+        let sub_ifd_off = write_rebuilt_tiff_ifd(base_bytes, sub_entries, 0, usize::MAX, le)?;
+
+        // Rebuild IFD0 as 8-bit RGB preview (NewSubfileType = 1) + DNG metadata + SubIFDs (0x014A)
+        let mut ifd0_entries: Vec<(u16, [u8; 12])> = orig_entries
             .into_iter()
             .filter(|(tag, _)| {
                 !matches!(
                     *tag,
-                    0x0102 | 0x0103 | 0x0111 | 0x0116 | 0x0117 | 0x0142 | 0x0143 | 0x0144 | 0x0145
-                        | 0x0153 | 0xC612 | 0xC613 | 0xC618 | 0xC619 | 0xC61A | 0xC61B | 0xC61C
-                        | 0xC61D | 0xC62A
+                    0x00FE | 0x0100 | 0x0101 | 0x0102 | 0x0103 | 0x0106 | 0x0111 | 0x0115
+                        | 0x0116 | 0x0117 | 0x011C | 0x0142 | 0x0143 | 0x0144 | 0x0145 | 0x014A
+                        | 0x0153 | 0x828D | 0x828E | 0xC612 | 0xC613 | 0xC616 | 0xC617 | 0xC618
+                        | 0xC619 | 0xC61A | 0xC61B | 0xC61C | 0xC61D | 0xC61E | 0xC61F | 0xC620
+                        | 0xC62A | 0xC68D
                 )
             })
             .collect();
-        push_f32_raw_tags(&mut entries);
-        entries.push((0xC612, make_tiff_byte4_entry(0xC612, dng_ver, le)));
-        entries.push((0xC613, make_tiff_byte4_entry(0xC613, [1, 4, 0, 0], le)));
-        entries.push((0xC62A, make_tiff_ifd_entry(0xC62A, 10, 1, be_off, le)));
-        write_rebuilt_tiff_ifd(base_bytes, entries, orig_next_ifd, 4, le)?;
+        ifd0_entries.push((0x00FE, make_tiff_ifd_entry(0x00FE, 4, 1, 1, le))); // Reduced-res preview
+        ifd0_entries.push((0x0100, make_tiff_ifd_entry(0x0100, 4, 1, pw, le)));
+        ifd0_entries.push((0x0101, make_tiff_ifd_entry(0x0101, 4, 1, ph, le)));
+        ifd0_entries.push((0x0102, make_tiff_ifd_entry(0x0102, 3, 3, bps8_off, le))); // [8, 8, 8]
+        ifd0_entries.push((0x0103, make_tiff_ifd_entry(0x0103, 3, 1, 1, le))); // Uncompressed
+        ifd0_entries.push((0x0106, make_tiff_ifd_entry(0x0106, 3, 1, 2, le))); // RGB
+        ifd0_entries.push((0x0111, make_tiff_ifd_entry(0x0111, 4, 1, prev_off, le)));
+        ifd0_entries.push((0x0115, make_tiff_ifd_entry(0x0115, 3, 1, 3, le))); // SamplesPerPixel = 3
+        ifd0_entries.push((0x0116, make_tiff_ifd_entry(0x0116, 4, 1, ph, le)));
+        ifd0_entries.push((0x0117, make_tiff_ifd_entry(0x0117, 4, 1, prev_len, le)));
+        ifd0_entries.push((0x011C, make_tiff_ifd_entry(0x011C, 3, 1, 1, le))); // Chunky
+        ifd0_entries.push((0x014A, make_tiff_ifd_entry(0x014A, 4, 1, sub_ifd_off, le)));
+        ifd0_entries.push((0xC612, make_tiff_byte4_entry(0xC612, dng_ver, le)));
+        ifd0_entries.push((0xC613, make_tiff_byte4_entry(0xC613, [1, 4, 0, 0], le)));
+        ifd0_entries.push((0xC62A, make_tiff_ifd_entry(0xC62A, 10, 1, be_off, le)));
+        write_rebuilt_tiff_ifd(base_bytes, ifd0_entries, orig_next_ifd, 4, le)?;
         Some((1, new_ev))
     } else {
         // Step A: Rebuild RAW SubIFD / IFD1 first so raw_ifd_ptr_loc (which may live inside old IFD0)
@@ -13575,13 +13656,14 @@ mod tests {
         assert_eq!(report.dng_white_level, 1, "DNG 1.4 float32 WhiteLevel must be 1");
         assert!((report.dng_baseline_exposure - report.headroom_stops).abs() < 0.01);
 
-        // Verify dead 16-bit strip was compacted (file size ~ w*h*4 + small header, NOT w*h*6)
+        // Verify dead 16-bit strip was compacted (file size ~ w*h*4 + RGB8 preview + small header, NOT w*h*6)
         let bytes = fs::read(&out_dng).unwrap();
+        let preview_budget = (w / 2) * (h / 2) * 3;
         assert!(
-            bytes.len() < w * h * 4 + 4096,
+            bytes.len() < w * h * 4 + preview_budget + 4096,
             "dead 16-bit strip must be reclaimed: file len={} vs expected ~{}",
             bytes.len(),
-            w * h * 4
+            w * h * 4 + preview_budget
         );
 
         let le = &bytes[0..2] == b"II";
@@ -13589,11 +13671,11 @@ mod tests {
         let (entries, _) = parse_tiff_ifd_entries(&bytes, ifd0_off, le).unwrap();
 
         for pair in entries.windows(2) {
-            assert!(pair[0].0 < pair[1].0, "IFD tags not strictly sorted: 0x{:04X} >= 0x{:04X}", pair[0].0, pair[1].0);
+            assert!(pair[0].0 < pair[1].0, "IFD0 tags not strictly sorted: 0x{:04X} >= 0x{:04X}", pair[0].0, pair[1].0);
         }
 
-        let find_u32 = |tag: u16| -> Option<u32> {
-            entries.iter().find(|(t, _)| *t == tag).map(|(_, raw)| {
+        let find_u32_in = |list: &[(u16, [u8; 12])], tag: u16| -> Option<u32> {
+            list.iter().find(|(t, _)| *t == tag).map(|(_, raw)| {
                 let typ = read_u16_e(raw, 2, le);
                 if typ == 3 { read_u16_e(raw, 8, le) as u32 } else { read_u32_e(raw, 8, le) }
             })
@@ -13602,14 +13684,23 @@ mod tests {
             entries.iter().find(|(t, _)| *t == tag).map(|(_, raw)| [raw[8], raw[9], raw[10], raw[11]])
         };
 
-        assert_eq!(find_u32(0x0153), Some(3), "SampleFormat must be 3 (IEEEFP)");
-        assert_eq!(find_u32(0x0102), Some(32), "BitsPerSample must be 32");
-        assert_eq!(find_u32(0x0103), Some(1), "Compression must be 1 (uncompressed)");
-        assert_eq!(find_u32(0x0117), Some((w * h * 4) as u32), "StripByteCounts must be w*h*4");
-        assert_eq!(find_u32(0xC61A), Some(0), "BlackLevel must be 0");
-        assert_eq!(find_u32(0xC61D), Some(1), "WhiteLevel must be 1 (Adobe DNG 1.4 float standard)");
+        // IFD0 carries the 8-bit RGB preview + DNG version/exposure + SubIFDs pointer
+        assert_eq!(find_u32_in(&entries, 0x00FE), Some(1), "IFD0 must be reduced-res preview");
+        assert_eq!(find_u32_in(&entries, 0x0106), Some(2), "IFD0 preview must be RGB");
         assert_eq!(find_b4(0xC612), Some([1, 4, 0, 0]), "DNGVersion must be >= 1.4.0.0");
         assert_eq!(find_b4(0xC613), Some([1, 4, 0, 0]), "DNGBackwardVersion must be 1.4.0.0");
+        let sub_ifd_off = find_u32_in(&entries, 0x014A).expect("SubIFDs tag must exist") as usize;
+        let (sub_entries, _) = parse_tiff_ifd_entries(&bytes, sub_ifd_off, le).unwrap();
+        for pair in sub_entries.windows(2) {
+            assert!(pair[0].0 < pair[1].0, "SubIFD tags not strictly sorted: 0x{:04X} >= 0x{:04X}", pair[0].0, pair[1].0);
+        }
+
+        assert_eq!(find_u32_in(&sub_entries, 0x0153), Some(3), "SampleFormat must be 3 (IEEEFP)");
+        assert_eq!(find_u32_in(&sub_entries, 0x0102), Some(32), "BitsPerSample must be 32");
+        assert_eq!(find_u32_in(&sub_entries, 0x0103), Some(1), "Compression must be 1 (uncompressed)");
+        assert_eq!(find_u32_in(&sub_entries, 0x0117), Some((w * h * 4) as u32), "StripByteCounts must be w*h*4");
+        assert_eq!(find_u32_in(&sub_entries, 0xC61A), Some(0), "BlackLevel must be 0");
+        assert_eq!(find_u32_in(&sub_entries, 0xC61D), Some(1), "WhiteLevel must be 1 (Adobe DNG 1.4 float standard)");
 
         let be_ev = entries
             .iter()
@@ -13620,7 +13711,7 @@ mod tests {
 
         // Simulate Adobe Photoshop 2026 Camera Raw / dng_sdk decode:
         // raw_f32 in [0.0, 1.0] (WhiteLevel=1.0), scene_lin = raw_f32 * 2^BaselineExposure
-        let strip_off = find_u32(0x0111).unwrap() as usize;
+        let strip_off = find_u32_in(&sub_entries, 0x0111).unwrap() as usize;
         let read_acr_lin = |y: usize, x: usize| -> f32 {
             let off = strip_off + (y * w + x) * 4;
             let raw_f = f32::from_le_bytes([bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3]]);

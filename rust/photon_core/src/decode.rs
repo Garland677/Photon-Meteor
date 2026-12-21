@@ -9,7 +9,7 @@ use rawler::{Orientation, RawImage, RawImageData};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
-use crate::color_meta::detect_image_color_space;
+use crate::color_meta::{detect_image_color_space, detect_image_input_color_space, InputColorSpace};
 use crate::distortion::{parse_distortion_from_file, LensDistortionModel};
 use crate::dng_ljpeg::{try_compute_dng_spec_cam_to_rec2020, try_decode_dng_with_dri, try_inspect_dng_metadata};
 use crate::schema::OutputColorSpace;
@@ -27,6 +27,474 @@ pub struct ImageMetadata {
     pub has_distortion: bool,
     pub distortion_source: Option<String>,
     pub detected_color_space: Option<OutputColorSpace>,
+    pub exposure_time_s: Option<f64>,
+    pub f_number: Option<f64>,
+    pub iso: Option<u32>,
+    pub focal_length_mm: Option<f64>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ExifPhotoDetails {
+    pub make: Option<String>,
+    pub model: Option<String>,
+    pub exposure_time_s: Option<f64>,
+    pub f_number: Option<f64>,
+    pub iso: Option<u32>,
+    pub focal_length_mm: Option<f64>,
+}
+
+impl ExifPhotoDetails {
+    fn merge_missing(&mut self, other: ExifPhotoDetails) {
+        if self.make.is_none() { self.make = other.make; }
+        if self.model.is_none() { self.model = other.model; }
+        if self.exposure_time_s.is_none() { self.exposure_time_s = other.exposure_time_s; }
+        if self.f_number.is_none() { self.f_number = other.f_number; }
+        if self.iso.is_none() { self.iso = other.iso; }
+        if self.focal_length_mm.is_none() { self.focal_length_mm = other.focal_length_mm; }
+    }
+}
+
+fn parse_jpeg_exif_details_from_reader<R: std::io::Read + std::io::Seek>(
+    r: &mut R,
+    jpeg_start: u64,
+) -> ExifPhotoDetails {
+    if r.seek(SeekFrom::Start(jpeg_start + 2)).is_err() {
+        return ExifPhotoDetails::default();
+    }
+    for _ in 0..64 {
+        let mut hdr = [0_u8; 2];
+        if r.read_exact(&mut hdr).is_err() {
+            break;
+        }
+        while hdr[0] == 0xFF && hdr[1] == 0xFF {
+            let mut next = [0_u8; 1];
+            if r.read_exact(&mut next).is_err() {
+                return ExifPhotoDetails::default();
+            }
+            hdr[1] = next[0];
+        }
+        if hdr[0] != 0xFF {
+            break;
+        }
+        let marker = hdr[1];
+        if marker == 0xDA || marker == 0xD9 {
+            break;
+        }
+        if (0xD0..=0xD8).contains(&marker) || marker == 0x01 {
+            continue;
+        }
+        let mut len_b = [0_u8; 2];
+        if r.read_exact(&mut len_b).is_err() {
+            break;
+        }
+        let seg_len = u16::from_be_bytes(len_b) as usize;
+        if seg_len < 2 {
+            break;
+        }
+        let payload_len = seg_len - 2;
+        if marker == 0xE1 && (14..=1024 * 1024).contains(&payload_len) {
+            let mut payload = vec![0_u8; payload_len];
+            if r.read_exact(&mut payload).is_ok() && &payload[..6] == b"Exif\0\0" {
+                return parse_tiff_exif_details_slice(&payload[6..]);
+            }
+        } else if r.seek(SeekFrom::Current(payload_len as i64)).is_err() {
+            break;
+        }
+    }
+    ExifPhotoDetails::default()
+}
+
+fn extract_png_exif_chunk<R: std::io::Read + std::io::Seek>(r: &mut R) -> Option<Vec<u8>> {
+    r.seek(SeekFrom::Start(8)).ok()?;
+    for _ in 0..256 {
+        let mut hdr = [0_u8; 8];
+        if r.read_exact(&mut hdr).is_err() {
+            break;
+        }
+        let len = u32::from_be_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]) as usize;
+        let kind = &hdr[4..8];
+        if kind == b"eXIf" && (14..=1024 * 1024).contains(&len) {
+            let mut payload = vec![0_u8; len];
+            if r.read_exact(&mut payload).is_ok() {
+                return Some(payload);
+            }
+            break;
+        }
+        if kind == b"IEND" {
+            break;
+        }
+        let skip = (len as i64).checked_add(4)?;
+        if r.seek(SeekFrom::Current(skip)).is_err() {
+            break;
+        }
+    }
+    None
+}
+
+fn extract_webp_exif_chunk<R: std::io::Read + std::io::Seek>(r: &mut R) -> Option<Vec<u8>> {
+    r.seek(SeekFrom::Start(12)).ok()?;
+    for _ in 0..256 {
+        let mut hdr = [0_u8; 8];
+        if r.read_exact(&mut hdr).is_err() {
+            break;
+        }
+        let fourcc = &hdr[0..4];
+        let size = u32::from_le_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]) as usize;
+        if fourcc == b"EXIF" && (14..=1024 * 1024).contains(&size) {
+            let mut payload = vec![0_u8; size];
+            if r.read_exact(&mut payload).is_ok() {
+                if payload.len() >= 6 && &payload[0..6] == b"Exif\0\0" {
+                    return Some(payload[6..].to_vec());
+                }
+                return Some(payload);
+            }
+            break;
+        }
+        let padded = (size as i64).checked_add((size & 1) as i64)?;
+        if r.seek(SeekFrom::Current(padded)).is_err() {
+            break;
+        }
+    }
+    None
+}
+
+/// Walks Canon CR3 ISOBMFF boxes (`moov` -> Canon UUID `85c0b687-820f-11e0-8111-f4ce462b6a48`)
+/// to extract `CMT1` (IFD0: make/model) and `CMT2` (ExifIFD: shutter/aperture/ISO/focal length).
+fn parse_cr3_exif_details_file(f: &mut File) -> ExifPhotoDetails {
+    const CANON_UUID: [u8; 16] = [
+        0x85, 0xC0, 0xB6, 0x87, 0x82, 0x0F, 0x11, 0xE0,
+        0x81, 0x11, 0xF4, 0xCE, 0x46, 0x2B, 0x6A, 0x48,
+    ];
+    let file_len = f.metadata().map(|m| m.len()).unwrap_or(0);
+    if file_len < 32 {
+        return ExifPhotoDetails::default();
+    }
+    let read_box_hdr = |f: &mut File, pos: u64, end: u64| -> Option<(u64, [u8; 4], u64)> {
+        if pos + 8 > end {
+            return None;
+        }
+        f.seek(SeekFrom::Start(pos)).ok()?;
+        let mut h = [0_u8; 8];
+        f.read_exact(&mut h).ok()?;
+        let sz32 = u32::from_be_bytes([h[0], h[1], h[2], h[3]]) as u64;
+        let kind = [h[4], h[5], h[6], h[7]];
+        if sz32 == 1 {
+            if pos + 16 > end { return None; }
+            let mut ext = [0_u8; 8];
+            f.read_exact(&mut ext).ok()?;
+            let sz64 = u64::from_be_bytes(ext);
+            if sz64 < 16 || pos + sz64 > end { return None; }
+            Some((sz64, kind, pos + 16))
+        } else if sz32 == 0 {
+            Some((end - pos, kind, pos + 8))
+        } else if sz32 >= 8 && pos + sz32 <= end {
+            Some((sz32, kind, pos + 8))
+        } else {
+            None
+        }
+    };
+
+    let mut out = ExifPhotoDetails::default();
+    let mut pos = 0_u64;
+    for _ in 0..64 {
+        let Some((sz, kind, body_start)) = read_box_hdr(f, pos, file_len) else {
+            break;
+        };
+        let box_end = pos + sz;
+        if &kind == b"moov" {
+            let mut mpos = body_start;
+            for _ in 0..64 {
+                let Some((msz, mkind, mbody)) = read_box_hdr(f, mpos, box_end) else {
+                    break;
+                };
+                let mend = mpos + msz;
+                if &mkind == b"uuid" && mbody + 16 <= mend {
+                    let mut uuid = [0_u8; 16];
+                    if f.seek(SeekFrom::Start(mbody)).is_ok()
+                        && f.read_exact(&mut uuid).is_ok()
+                        && uuid == CANON_UUID
+                    {
+                        let mut cpos = mbody + 16;
+                        for _ in 0..64 {
+                            let Some((csz, ckind, cbody)) = read_box_hdr(f, cpos, mend) else {
+                                break;
+                            };
+                            let cend = cpos + csz;
+                            let clen = (cend - cbody) as usize;
+                            if (&ckind == b"CMT1" || &ckind == b"CMT2") && (14..=1024 * 1024).contains(&clen) {
+                                let mut buf = vec![0_u8; clen];
+                                if f.seek(SeekFrom::Start(cbody)).is_ok() && f.read_exact(&mut buf).is_ok() {
+                                    out.merge_missing(parse_tiff_exif_details_slice(&buf));
+                                }
+                            }
+                            cpos = cend;
+                        }
+                        break;
+                    }
+                }
+                mpos = mend;
+            }
+            break;
+        }
+        pos = box_end;
+    }
+    out
+}
+
+/// Fast header-only EXIF reader for JPEG, PNG (`eXIf`), WebP (`EXIF`), TIFF/DNG/ARW/NEF/CR2/PEF/SRW,
+/// Panasonic RW2 (`IIU `), Olympus ORF (`IIRO`), Fujifilm RAF (`FUJIFILMCCD-RAW`), and Canon CR3 (`ftypcrx `).
+pub fn read_exif_photo_details(path: &Path) -> ExifPhotoDetails {
+    let Ok(mut f) = std::fs::File::open(path) else {
+        return ExifPhotoDetails::default();
+    };
+    let mut head16 = [0_u8; 16];
+    let n = f.read(&mut head16).unwrap_or(0);
+    if n < 4 {
+        return ExifPhotoDetails::default();
+    }
+    let head: [u8; 4] = [head16[0], head16[1], head16[2], head16[3]];
+    // JPEG APP1 EXIF
+    if head[0] == 0xFF && head[1] == 0xD8 {
+        return parse_jpeg_exif_details_from_reader(&mut f, 0);
+    }
+    // PNG eXIf chunk
+    if n >= 8 && &head16[0..8] == b"\x89PNG\r\n\x1a\n" {
+        if let Some(exif_tiff) = extract_png_exif_chunk(&mut f) {
+            return parse_tiff_exif_details_slice(&exif_tiff);
+        }
+        return ExifPhotoDetails::default();
+    }
+    // RIFF WebP EXIF chunk
+    if n >= 12 && &head16[0..4] == b"RIFF" && &head16[8..12] == b"WEBP" {
+        if let Some(exif_tiff) = extract_webp_exif_chunk(&mut f) {
+            return parse_tiff_exif_details_slice(&exif_tiff);
+        }
+        return ExifPhotoDetails::default();
+    }
+    // Fujifilm RAF: header bytes 84..88 store BE u32 offset to embedded JPEG preview with full EXIF
+    if n >= 15 && &head16[0..15] == b"FUJIFILMCCD-RAW" {
+        let mut off_b = [0_u8; 4];
+        if f.seek(SeekFrom::Start(84)).is_ok() && f.read_exact(&mut off_b).is_ok() {
+            let jpeg_off = u32::from_be_bytes(off_b) as u64;
+            let mut soi = [0_u8; 2];
+            if jpeg_off >= 92
+                && f.seek(SeekFrom::Start(jpeg_off)).is_ok()
+                && f.read_exact(&mut soi).is_ok()
+                && soi == [0xFF, 0xD8]
+            {
+                return parse_jpeg_exif_details_from_reader(&mut f, jpeg_off);
+            }
+        }
+        return ExifPhotoDetails::default();
+    }
+    // Canon CR3 ISOBMFF container
+    if n >= 12 && &head16[4..12] == b"ftypcrx " {
+        return parse_cr3_exif_details_file(&mut f);
+    }
+    // TIFF / DNG / ARW / NEF / CR2 / Panasonic RW2 (IIU ) / Olympus ORF (IIRO / IIRS)
+    if &head == b"II*\0" || &head == b"MM\0*" || &head == b"IIU\0" || &head == b"IIRO" || &head == b"IIRS" {
+        return parse_tiff_exif_details_file(&mut f, &head);
+    }
+    ExifPhotoDetails::default()
+}
+
+fn parse_tiff_exif_details_slice(tiff: &[u8]) -> ExifPhotoDetails {
+    let mut cur = std::io::Cursor::new(tiff);
+    let mut head = [0_u8; 4];
+    if std::io::Read::read_exact(&mut cur, &mut head).is_err() {
+        return ExifPhotoDetails::default();
+    }
+    parse_tiff_exif_details_file(&mut cur, &head)
+}
+
+fn parse_tiff_exif_details_file<R: std::io::Read + std::io::Seek>(
+    r: &mut R,
+    head: &[u8; 4],
+) -> ExifPhotoDetails {
+    let le = if head == b"II*\0" || head == b"IIU\0" || head == b"IIRO" || head == b"IIRS" {
+        true
+    } else if head == b"MM\0*" {
+        false
+    } else {
+        return ExifPhotoDetails::default();
+    };
+    let u16_at = |b: &[u8], i: usize| -> u16 {
+        if le { u16::from_le_bytes([b[i], b[i + 1]]) } else { u16::from_be_bytes([b[i], b[i + 1]]) }
+    };
+    let u32_at = |b: &[u8], i: usize| -> u32 {
+        if le { u32::from_le_bytes([b[i], b[i + 1], b[i + 2], b[i + 3]]) }
+        else { u32::from_be_bytes([b[i], b[i + 1], b[i + 2], b[i + 3]]) }
+    };
+    let read_exact_at = |r: &mut R, off: u64, len: usize| -> Option<Vec<u8>> {
+        if len > 65536 { return None; }
+        r.seek(std::io::SeekFrom::Start(off)).ok()?;
+        let mut buf = vec![0_u8; len];
+        r.read_exact(&mut buf).ok()?;
+        Some(buf)
+    };
+    let read_ascii = |r: &mut R, entry: &[u8]| -> Option<String> {
+        let typ = u16_at(entry, 2);
+        let cnt = u32_at(entry, 4) as usize;
+        if typ != 2 || cnt == 0 || cnt > 256 { return None; }
+        let bytes = if cnt <= 4 {
+            entry[8..8 + cnt].to_vec()
+        } else {
+            read_exact_at(r, u32_at(entry, 8) as u64, cnt)?
+        };
+        let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
+        let s = String::from_utf8_lossy(&bytes[..end]).trim().to_string();
+        if s.is_empty() { None } else { Some(s) }
+    };
+    let read_rational = |r: &mut R, entry: &[u8]| -> Option<f64> {
+        let typ = u16_at(entry, 2);
+        if typ != 5 && typ != 10 { return None; }
+        let b = read_exact_at(r, u32_at(entry, 8) as u64, 8)?;
+        if typ == 5 {
+            let num = u32_at(&b, 0) as f64;
+            let den = u32_at(&b, 4) as f64;
+            if den > 0.0 { Some(num / den) } else { None }
+        } else {
+            let num = u32_at(&b, 0) as i32 as f64;
+            let den = u32_at(&b, 4) as i32 as f64;
+            if den != 0.0 { Some(num / den) } else { None }
+        }
+    };
+    let read_u32_first = |r: &mut R, entry: &[u8]| -> Option<u32> {
+        let typ = u16_at(entry, 2);
+        let cnt = u32_at(entry, 4);
+        if cnt == 0 { return None; }
+        match typ {
+            3 => {
+                if cnt <= 2 {
+                    Some(u16_at(entry, 8) as u32)
+                } else {
+                    let b = read_exact_at(r, u32_at(entry, 8) as u64, 2)?;
+                    Some(u16_at(&b, 0) as u32)
+                }
+            }
+            4 => {
+                if cnt == 1 {
+                    Some(u32_at(entry, 8))
+                } else {
+                    let b = read_exact_at(r, u32_at(entry, 8) as u64, 4)?;
+                    Some(u32_at(&b, 0))
+                }
+            }
+            _ => None,
+        }
+    };
+
+    let Some(off_b) = read_exact_at(r, 4, 4) else {
+        return ExifPhotoDetails::default();
+    };
+    let ifd0_off = u32_at(&off_b, 0) as u64;
+    let Some(cnt_b) = read_exact_at(r, ifd0_off, 2) else {
+        return ExifPhotoDetails::default();
+    };
+    let n0 = (u16_at(&cnt_b, 0) as usize).min(256);
+    let Some(entries0) = read_exact_at(r, ifd0_off + 2, n0 * 12) else {
+        return ExifPhotoDetails::default();
+    };
+
+    let parse_exif_block = |r: &mut R, entries: &[u8], n: usize, out: &mut ExifPhotoDetails| {
+        let mut iso_rei: Option<u32> = None;
+        let mut iso_speed: Option<u32> = None;
+        let mut apex_shutter: Option<f64> = None;
+        let mut apex_aperture: Option<f64> = None;
+        for i in 0..n {
+            let e = &entries[i * 12..(i + 1) * 12];
+            match u16_at(e, 0) {
+                0x829A => out.exposure_time_s = read_rational(r, e).filter(|v| v.is_finite() && *v > 0.0),
+                0x829D => out.f_number = read_rational(r, e).filter(|v| v.is_finite() && *v > 0.0),
+                0x8827 => {
+                    if let Some(v) = read_u32_first(r, e).filter(|&v| v > 0) {
+                        out.iso = Some(v);
+                    }
+                }
+                0x8832 => {
+                    if let Some(v) = read_u32_first(r, e).filter(|&v| v > 0) {
+                        iso_rei = Some(v);
+                    }
+                }
+                0x8833 => {
+                    if let Some(v) = read_u32_first(r, e).filter(|&v| v > 0) {
+                        iso_speed = Some(v);
+                    }
+                }
+                0x9201 => {
+                    if let Some(tv) = read_rational(r, e).filter(|v| v.is_finite() && (-16.0..=24.0).contains(v)) {
+                        apex_shutter = Some(2.0_f64.powf(-tv));
+                    }
+                }
+                0x9202 => {
+                    if let Some(av) = read_rational(r, e).filter(|v| v.is_finite() && (0.0..=16.0).contains(v)) {
+                        apex_aperture = Some(2.0_f64.powf(av * 0.5));
+                    }
+                }
+                0x920A => out.focal_length_mm = read_rational(r, e).filter(|v| v.is_finite() && *v > 0.0),
+                _ => {}
+            }
+        }
+        if out.iso.is_none() {
+            out.iso = iso_rei.or(iso_speed);
+        }
+        if out.exposure_time_s.is_none() {
+            out.exposure_time_s = apex_shutter;
+        }
+        if out.f_number.is_none() {
+            out.f_number = apex_aperture;
+        }
+    };
+
+    let mut out = ExifPhotoDetails::default();
+    let mut unique_model: Option<String> = None;
+    let mut exif_off: Option<u64> = None;
+    let mut rw2_jpg_off: Option<u64> = None;
+    for i in 0..n0 {
+        let e = &entries0[i * 12..(i + 1) * 12];
+        match u16_at(e, 0) {
+            0x010F => out.make = read_ascii(r, e),
+            0x0110 => out.model = read_ascii(r, e),
+            0xC614 => unique_model = read_ascii(r, e),
+            0x8769 => {
+                let ptr = u32_at(e, 8) as u64;
+                if ptr > 0 { exif_off = Some(ptr); }
+            }
+            0x002E if head == b"IIU\0" => {
+                // Panasonic RW2 embedded JPEG preview (`JpgFromRaw`) carries complete standard EXIF
+                let ptr = u32_at(e, 8) as u64;
+                if ptr > 0 { rw2_jpg_off = Some(ptr); }
+            }
+            _ => {}
+        }
+    }
+    if out.model.is_none() {
+        out.model = unique_model;
+    }
+    // Also scan IFD0 directly for EXIF shooting tags (handles Canon CR3 CMT2 where IFD0 IS the ExifIFD)
+    parse_exif_block(r, &entries0, n0, &mut out);
+
+    if let Some(eo) = exif_off {
+        if let Some(ec_b) = read_exact_at(r, eo, 2) {
+            let ne = (u16_at(&ec_b, 0) as usize).min(256);
+            if let Some(entries_e) = read_exact_at(r, eo + 2, ne * 12) {
+                parse_exif_block(r, &entries_e, ne, &mut out);
+            }
+        }
+    }
+    if let Some(joff) = rw2_jpg_off {
+        if out.exposure_time_s.is_none() || out.iso.is_none() || out.make.is_none() {
+            let mut soi = [0_u8; 2];
+            if r.seek(SeekFrom::Start(joff)).is_ok()
+                && r.read_exact(&mut soi).is_ok()
+                && soi == [0xFF, 0xD8]
+            {
+                let embedded = parse_jpeg_exif_details_from_reader(r, joff);
+                out.merge_missing(embedded);
+            }
+        }
+    }
+    out
 }
 
 #[derive(Debug, Clone)]
@@ -74,6 +542,7 @@ fn is_raw_extension(path: &Path) -> bool {
             | "dcr"
             | "sr2"
             | "srf"
+            | "gpr"
     )
 }
 
@@ -103,14 +572,14 @@ fn is_heif_extension(path: &Path) -> bool {
     let Some(ext) = path.extension().and_then(|s| s.to_str()) else {
         return false;
     };
-    matches!(ext.to_ascii_lowercase().as_str(), "heic" | "heif" | "hif")
+    matches!(ext.to_ascii_lowercase().as_str(), "heic" | "heif" | "hif" | "avif")
 }
 
 fn is_heif_magic(hdr: &[u8; 16]) -> bool {
     &hdr[4..8] == b"ftyp"
         && matches!(
             &hdr[8..12],
-            b"heic" | b"heix" | b"hevc" | b"hevx" | b"mif1" | b"msf1"
+            b"heic" | b"heix" | b"hevc" | b"hevx" | b"mif1" | b"msf1" | b"avif" | b"avis"
         )
 }
 
@@ -143,6 +612,7 @@ fn inspect_raw_metadata(
     distortion: Option<LensDistortionModel>,
     detected_color_space: Option<OutputColorSpace>,
 ) -> Result<ImageMetadata, CoreError> {
+    let exif = read_exif_photo_details(path);
     if let Some(dng_meta) =
         try_inspect_dng_metadata(path, distortion.clone(), detected_color_space)
     {
@@ -167,6 +637,10 @@ fn inspect_raw_metadata(
                 has_distortion: distortion.is_some(),
                 distortion_source: distortion.map(|d| d.source),
                 detected_color_space,
+            exposure_time_s: exif.exposure_time_s,
+            f_number: exif.f_number,
+            iso: exif.iso,
+            focal_length_mm: exif.focal_length_mm,
             })
         }
         Err(e) => Err(CoreError::Decode(e.to_string())),
@@ -244,6 +718,20 @@ fn read_standard_exif_orientation(path: &Path) -> u16 {
     if &data[0..2] == b"II" || &data[0..2] == b"MM" {
         return parse_tiff_exif_orientation(data).unwrap_or(1);
     }
+    // PNG eXIf chunk (may appear after IDAT, so seek chunk-by-chunk)
+    if data.len() >= 8 && &data[0..8] == b"\x89PNG\r\n\x1a\n" {
+        if let Some(exif_tiff) = extract_png_exif_chunk(&mut f) {
+            return parse_tiff_exif_orientation(&exif_tiff).unwrap_or(1);
+        }
+        return 1;
+    }
+    // RIFF WebP EXIF chunk (often appears after VP8/VP8L, so seek chunk-by-chunk)
+    if data.len() >= 12 && &data[0..4] == b"RIFF" && &data[8..12] == b"WEBP" {
+        if let Some(exif_tiff) = extract_webp_exif_chunk(&mut f) {
+            return parse_tiff_exif_orientation(&exif_tiff).unwrap_or(1);
+        }
+        return 1;
+    }
     // JPEG SOI (FF D8) -> scan APP1 (FF E1) for "Exif\0\0"
     if data[0] == 0xFF && data[1] == 0xD8 {
         let mut pos = 2usize;
@@ -301,12 +789,41 @@ fn decode_standard_to_dyn(path: &Path) -> Result<image::DynamicImage, CoreError>
     Ok(apply_exif_orientation_dyn(img, ori))
 }
 
+/// Linear AdobeRGB (1998, D65) -> Linear Rec.2020 (D65)
+const ADOBE_RGB_TO_REC2020: [[f32; 3]; 3] = [
+    [0.87742793, 0.07749200, 0.04516208],
+    [0.09663301, 0.89150674, 0.01184739],
+    [0.02292356, 0.04303567, 0.93382645],
+];
+
+/// Linear ProPhoto RGB (ROMM RGB, D50 -> D65 Bradford adapted) -> Linear Rec.2020 (D65)
+const PROPHOTO_TO_REC2020: [[f32; 3]; 3] = [
+    [1.20067655, -0.05746417, -0.14313051],
+    [-0.06992397, 1.08059336, -0.01068236],
+    [0.00553538, -0.04076767, 1.03501797],
+];
+
 #[inline]
 fn srgb_to_linear(v: f32) -> f32 {
     if v <= 0.04045 {
         v / 12.92
     } else {
         ((v + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+#[inline]
+fn adobe_rgb_to_linear(v: f32) -> f32 {
+    v.clamp(0.0, 1.0).powf(563.0 / 256.0)
+}
+
+#[inline]
+fn prophoto_to_linear(v: f32) -> f32 {
+    let c = v.clamp(0.0, 1.0);
+    if c < 16.0 / 512.0 {
+        c / 16.0
+    } else {
+        c.powf(1.8)
     }
 }
 
@@ -334,16 +851,21 @@ pub fn inspect_image_metadata(path: &Path) -> Result<ImageMetadata, CoreError> {
         if let Ok((raw_w, raw_h)) = reader.into_dimensions() {
             let ori = read_standard_exif_orientation(path);
             let (w, h) = if matches!(ori, 5 | 6 | 7 | 8) { (raw_h, raw_w) } else { (raw_w, raw_h) };
+            let exif = read_exif_photo_details(path);
             return Ok(ImageMetadata {
                 path: path.display().to_string(),
                 width: w,
                 height: h,
                 is_raw: false,
-                camera_make: None,
-                camera_model: None,
+                camera_make: exif.make,
+                camera_model: exif.model,
                 has_distortion: distortion.is_some(),
                 distortion_source: distortion.map(|d| d.source),
                 detected_color_space,
+                exposure_time_s: exif.exposure_time_s,
+                f_number: exif.f_number,
+                iso: exif.iso,
+                focal_length_mm: exif.focal_length_mm,
             });
         }
     }
@@ -376,7 +898,8 @@ pub fn decode_image_file_with_binning(
         )));
     }
     let distortion = parse_distortion_from_file(path);
-    let detected_color_space = detect_image_color_space(path);
+    let input_color_space = detect_image_input_color_space(path);
+    let detected_color_space = input_color_space.map(InputColorSpace::to_output_fallback);
 
     if sniff_prefer_raw(path) {
         match decode_raw_to_rec2020(
@@ -407,48 +930,115 @@ pub fn decode_image_file_with_binning(
             return Err(std_err);
         }
     };
-    let (orig_w, orig_h) = dyn_img.dimensions();
-    // When bin == 1 and max_long_edge < orig, resize early with CatmullRom for speed;
-    // when bin > 1, linearize at full resolution and apply variance-weighted pixel binning first.
-    let img = if bin == 1 {
-        if let Some(limit) = max_long_edge {
-            let long = orig_w.max(orig_h);
-            if long > limit && limit > 0 {
-                let scale = limit as f32 / long as f32;
-                let nw = (orig_w as f32 * scale).round().max(1.0) as u32;
-                let nh = (orig_h as f32 * scale).round().max(1.0) as u32;
-                dyn_img.resize_exact(nw, nh, image::imageops::FilterType::CatmullRom)
-            } else {
-                dyn_img
-            }
-        } else {
-            dyn_img
-        }
-    } else {
-        dyn_img
-    };
-
-    let (mut w, mut h) = img.dimensions();
-    let rgb16 = img.to_rgb16();
-    let src_to_rec2020 = match detected_color_space {
-        Some(OutputColorSpace::DisplayP3) => P3_TO_REC2020,
-        Some(OutputColorSpace::Rec2020) => [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+    let src_to_rec2020 = match input_color_space {
+        Some(InputColorSpace::DisplayP3) => P3_TO_REC2020,
+        Some(InputColorSpace::Rec2020) => [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+        Some(InputColorSpace::AdobeRgb) => ADOBE_RGB_TO_REC2020,
+        Some(InputColorSpace::ProPhotoRgb) => PROPHOTO_TO_REC2020,
         _ => SRGB_TO_REC2020,
     };
 
-    let mut pixels: Vec<[f32; 3]> = rgb16
-        .as_raw()
-        .par_chunks_exact(3)
-        .map(|px| {
-            let lin = [
-                srgb_to_linear(px[0] as f32 / 65535.0),
-                srgb_to_linear(px[1] as f32 / 65535.0),
-                srgb_to_linear(px[2] as f32 / 65535.0),
-            ];
-            let rec = mul_mat3(&src_to_rec2020, lin);
-            [rec[0].max(0.0), rec[1].max(0.0), rec[2].max(0.0)]
-        })
-        .collect();
+    let (mut w, mut h, mut pixels): (u32, u32, Vec<[f32; 3]>) = match &dyn_img {
+        // 32-bit float TIFF / HDR images are already scene-linear; bypass to_rgb16() and EOTF
+        // so >1.0 HDR highlights are preserved without clipping or double-gamma darkening.
+        image::DynamicImage::ImageRgb32F(buf) => {
+            let (fw, fh) = buf.dimensions();
+            let mut lin_px: Vec<[f32; 3]> = buf
+                .as_raw()
+                .par_chunks_exact(3)
+                .map(|px| {
+                    let lin = [px[0].max(0.0), px[1].max(0.0), px[2].max(0.0)];
+                    let rec = mul_mat3(&src_to_rec2020, lin);
+                    [rec[0].max(0.0), rec[1].max(0.0), rec[2].max(0.0)]
+                })
+                .collect();
+            let (mut ow, mut oh) = (fw, fh);
+            if bin == 1 {
+                if let Some(limit) = max_long_edge {
+                    let long = ow.max(oh);
+                    if long > limit && limit > 0 {
+                        let scale = limit as f32 / long as f32;
+                        let nw = (ow as f32 * scale).round().max(1.0) as u32;
+                        let nh = (oh as f32 * scale).round().max(1.0) as u32;
+                        lin_px = resize_linear_bilinear_pub(&lin_px, ow, oh, nw, nh);
+                        ow = nw;
+                        oh = nh;
+                    }
+                }
+            }
+            (ow, oh, lin_px)
+        }
+        image::DynamicImage::ImageRgba32F(buf) => {
+            let (fw, fh) = buf.dimensions();
+            let mut lin_px: Vec<[f32; 3]> = buf
+                .as_raw()
+                .par_chunks_exact(4)
+                .map(|px| {
+                    let lin = [px[0].max(0.0), px[1].max(0.0), px[2].max(0.0)];
+                    let rec = mul_mat3(&src_to_rec2020, lin);
+                    [rec[0].max(0.0), rec[1].max(0.0), rec[2].max(0.0)]
+                })
+                .collect();
+            let (mut ow, mut oh) = (fw, fh);
+            if bin == 1 {
+                if let Some(limit) = max_long_edge {
+                    let long = ow.max(oh);
+                    if long > limit && limit > 0 {
+                        let scale = limit as f32 / long as f32;
+                        let nw = (ow as f32 * scale).round().max(1.0) as u32;
+                        let nh = (oh as f32 * scale).round().max(1.0) as u32;
+                        lin_px = resize_linear_bilinear_pub(&lin_px, ow, oh, nw, nh);
+                        ow = nw;
+                        oh = nh;
+                    }
+                }
+            }
+            (ow, oh, lin_px)
+        }
+        _ => {
+            let (orig_w, orig_h) = dyn_img.dimensions();
+            // When bin == 1 and max_long_edge < orig, resize early with CatmullRom for speed;
+            // when bin > 1, linearize at full resolution and apply variance-weighted pixel binning first.
+            let img = if bin == 1 {
+                if let Some(limit) = max_long_edge {
+                    let long = orig_w.max(orig_h);
+                    if long > limit && limit > 0 {
+                        let scale = limit as f32 / long as f32;
+                        let nw = (orig_w as f32 * scale).round().max(1.0) as u32;
+                        let nh = (orig_h as f32 * scale).round().max(1.0) as u32;
+                        dyn_img.resize_exact(nw, nh, image::imageops::FilterType::CatmullRom)
+                    } else {
+                        dyn_img
+                    }
+                } else {
+                    dyn_img
+                }
+            } else {
+                dyn_img
+            };
+            let (iw, ih) = img.dimensions();
+            let rgb16 = img.to_rgb16();
+            let eotf: fn(f32) -> f32 = match input_color_space {
+                Some(InputColorSpace::AdobeRgb) => adobe_rgb_to_linear,
+                Some(InputColorSpace::ProPhotoRgb) => prophoto_to_linear,
+                _ => srgb_to_linear,
+            };
+            let px_vec: Vec<[f32; 3]> = rgb16
+                .as_raw()
+                .par_chunks_exact(3)
+                .map(|px| {
+                    let lin = [
+                        eotf(px[0] as f32 / 65535.0),
+                        eotf(px[1] as f32 / 65535.0),
+                        eotf(px[2] as f32 / 65535.0),
+                    ];
+                    let rec = mul_mat3(&src_to_rec2020, lin);
+                    [rec[0].max(0.0), rec[1].max(0.0), rec[2].max(0.0)]
+                })
+                .collect();
+            (iw, ih, px_vec)
+        }
+    };
 
     if bin > 1 {
         (w, h, pixels) = bin_linear_rec2020_robust(&pixels, w, h, bin);
@@ -1160,6 +1750,11 @@ fn decode_raw_to_rec2020(
                 }
             }
             _ if raw.cpp >= 3 => {
+                let min_denom = if matches!(raw.data, RawImageData::Float(_)) {
+                    1e-6_f32
+                } else {
+                    1.0_f32
+                };
                 let raw_slice = &raw_f32;
                 let out: Vec<[f32; 3]> = (0..crop_h)
                     .into_par_iter()
@@ -1174,10 +1769,10 @@ fn decode_raw_to_rec2020(
                             let w0 = white_at(0);
                             let w1 = white_at(1);
                             let w2 = white_at(2);
-                            let r = ((raw_slice[idx] - b0) / (w0 - b0).max(1.0)) * wb[0];
-                            let g = ((raw_slice[idx + 1] - b1) / (w1 - b1).max(1.0)) * wb[1];
-                            let b = ((raw_slice[idx + 2] - b2) / (w2 - b2).max(1.0)) * wb[2];
-                            let rec = mul_mat3(&cam_to_rec2020, clip_wb_highlights_cam_rgb([r, g, b], wb));
+                            let r = ((raw_slice[idx] - b0) / (w0 - b0).max(min_denom)) * wb[0];
+                            let g = ((raw_slice[idx + 1] - b1) / (w1 - b1).max(min_denom)) * wb[1];
+                            let b = ((raw_slice[idx + 2] - b2) / (w2 - b2).max(min_denom)) * wb[2];
+                            let rec = mul_mat3(&cam_to_rec2020_hdr, clip_wb_highlights_cam_rgb([r, g, b], wb));
                             clamp_rec2020_preserve_neutral(rec)
                         })
                     })
@@ -1190,6 +1785,11 @@ fn decode_raw_to_rec2020(
             }
             _ => {
                 // Monochrome fallback
+                let min_denom = if matches!(raw.data, RawImageData::Float(_)) {
+                    1e-6_f32
+                } else {
+                    1.0_f32
+                };
                 let mut out = Vec::with_capacity(crop_w * crop_h);
                 for row in 0..crop_h {
                     let y = crop_y + row;
@@ -1198,7 +1798,7 @@ fn decode_raw_to_rec2020(
                         let idx = y * raw.width + x;
                         let b0 = black_at(y, x, 0);
                         let w0 = white_at(0);
-                        let lum = ((raw_f32[idx] - b0) / (w0 - b0).max(1.0)).max(0.0);
+                        let lum = (((raw_f32[idx] - b0) / (w0 - b0).max(min_denom)) * post_hdr_gain).max(0.0);
                         out.push([lum, lum, lum]);
                     }
                 }
@@ -4850,5 +5450,315 @@ mod hot_pixel_tests {
                 "bin={bin} produced severe color blotches on moire screen: max_chroma_err={max_chroma_err:.3}"
             );
         }
+    }
+
+    fn build_minimal_tiff_exif(
+        magic: &[u8; 4],
+        make: &str,
+        model: &str,
+        orientation: u16,
+        shutter_num: u32,
+        shutter_den: u32,
+        fnum_num: u32,
+        fnum_den: u32,
+        iso: u16,
+        focal_num: u32,
+        focal_den: u32,
+    ) -> Vec<u8> {
+        let mut buf = Vec::new();
+        buf.extend_from_slice(magic);
+        buf.extend_from_slice(&8_u32.to_le_bytes()); // IFD0 at 8
+        // IFD0: 4 entries (0x010F Make, 0x0110 Model, 0x0112 Orientation, 0x8769 ExifIFD)
+        let ifd0_entries = 4_u16;
+        let ifd0_end = 8 + 2 + (ifd0_entries as usize) * 12 + 4;
+        let mut make_b = make.as_bytes().to_vec();
+        make_b.push(0);
+        let mut model_b = model.as_bytes().to_vec();
+        model_b.push(0);
+        let make_off = ifd0_end as u32;
+        let model_off = make_off + make_b.len() as u32;
+        let exif_ifd_off = model_off + model_b.len() as u32;
+        // ExifIFD: 4 entries (0x829A, 0x829D, 0x8827, 0x920A)
+        let exif_entries = 4_u16;
+        let exif_end = exif_ifd_off as usize + 2 + (exif_entries as usize) * 12 + 4;
+        let shutter_off = exif_end as u32;
+        let fnum_off = shutter_off + 8;
+        let focal_off = fnum_off + 8;
+
+        let push_entry = |b: &mut Vec<u8>, tag: u16, typ: u16, cnt: u32, val: u32| {
+            b.extend_from_slice(&tag.to_le_bytes());
+            b.extend_from_slice(&typ.to_le_bytes());
+            b.extend_from_slice(&cnt.to_le_bytes());
+            b.extend_from_slice(&val.to_le_bytes());
+        };
+        buf.extend_from_slice(&ifd0_entries.to_le_bytes());
+        let inline_or_off = |bytes: &[u8], off: u32| -> u32 {
+            if bytes.len() <= 4 {
+                let mut v = [0_u8; 4];
+                v[..bytes.len()].copy_from_slice(bytes);
+                u32::from_le_bytes(v)
+            } else {
+                off
+            }
+        };
+        push_entry(&mut buf, 0x010F, 2, make_b.len() as u32, inline_or_off(&make_b, make_off));
+        push_entry(&mut buf, 0x0110, 2, model_b.len() as u32, inline_or_off(&model_b, model_off));
+        push_entry(&mut buf, 0x0112, 3, 1, orientation as u32);
+        push_entry(&mut buf, 0x8769, 4, 1, exif_ifd_off);
+        buf.extend_from_slice(&0_u32.to_le_bytes());
+        buf.extend_from_slice(&make_b);
+        buf.extend_from_slice(&model_b);
+
+        assert_eq!(buf.len(), exif_ifd_off as usize);
+        buf.extend_from_slice(&exif_entries.to_le_bytes());
+        push_entry(&mut buf, 0x829A, 5, 1, shutter_off);
+        push_entry(&mut buf, 0x829D, 5, 1, fnum_off);
+        push_entry(&mut buf, 0x8827, 3, 1, iso as u32);
+        push_entry(&mut buf, 0x920A, 5, 1, focal_off);
+        buf.extend_from_slice(&0_u32.to_le_bytes());
+        buf.extend_from_slice(&shutter_num.to_le_bytes());
+        buf.extend_from_slice(&shutter_den.to_le_bytes());
+        buf.extend_from_slice(&fnum_num.to_le_bytes());
+        buf.extend_from_slice(&fnum_den.to_le_bytes());
+        buf.extend_from_slice(&focal_num.to_le_bytes());
+        buf.extend_from_slice(&focal_den.to_le_bytes());
+        buf
+    }
+
+    fn build_minimal_jpeg_with_exif(exif_tiff: &[u8]) -> Vec<u8> {
+        let mut jpg = vec![0xFF, 0xD8, 0xFF, 0xE1];
+        let seg_len = (2 + 6 + exif_tiff.len()) as u16;
+        jpg.extend_from_slice(&seg_len.to_be_bytes());
+        jpg.extend_from_slice(b"Exif\0\0");
+        jpg.extend_from_slice(exif_tiff);
+        jpg.extend_from_slice(&[0xFF, 0xD9]);
+        jpg
+    }
+
+    fn build_synthetic_icc(rx: f32, ry: f32, gx: f32, gy: f32) -> Vec<u8> {
+        let mut icc = vec![0_u8; 132 + 2 * 12 + 2 * 20];
+        icc[36..40].copy_from_slice(b"acsp");
+        icc[128..132].copy_from_slice(&2_u32.to_be_bytes());
+        let r_off = (132 + 2 * 12) as u32;
+        let g_off = r_off + 20;
+        icc[132..136].copy_from_slice(b"rXYZ");
+        icc[136..140].copy_from_slice(&r_off.to_be_bytes());
+        icc[140..144].copy_from_slice(&20_u32.to_be_bytes());
+        icc[144..148].copy_from_slice(b"gXYZ");
+        icc[148..152].copy_from_slice(&g_off.to_be_bytes());
+        icc[152..156].copy_from_slice(&20_u32.to_be_bytes());
+        let write_xyz = |dst: &mut [u8], x: f32, y: f32| {
+            dst[0..4].copy_from_slice(b"XYZ ");
+            dst[8..12].copy_from_slice(&((x * 65536.0).round() as i32).to_be_bytes());
+            dst[12..16].copy_from_slice(&((y * 65536.0).round() as i32).to_be_bytes());
+        };
+        write_xyz(&mut icc[r_off as usize..r_off as usize + 20], rx, ry);
+        write_xyz(&mut icc[g_off as usize..g_off as usize + 20], gx, gy);
+        icc
+    }
+
+    #[test]
+    fn round181_bmp_gif_webp_decode_and_color_meta() {
+        let dir = std::env::temp_dir().join("pm_r181_std_formats");
+        let _ = std::fs::create_dir_all(&dir);
+
+        // 1. BMP
+        let bmp_path = dir.join("sample.bmp");
+        let img = image::RgbImage::from_pixel(12, 8, image::Rgb([180, 120, 60]));
+        img.save_with_format(&bmp_path, ImageFormat::Bmp).expect("save bmp");
+        let dec_bmp = decode_image_file(&bmp_path, None).expect("decode bmp");
+        assert_eq!((dec_bmp.width, dec_bmp.height), (12, 8));
+        assert!(dec_bmp.linear_rec2020[0][0] > dec_bmp.linear_rec2020[0][2]);
+
+        // 2. GIF
+        let gif_path = dir.join("sample.gif");
+        img.save_with_format(&gif_path, ImageFormat::Gif).expect("save gif");
+        let dec_gif = decode_image_file(&gif_path, None).expect("decode gif");
+        assert_eq!((dec_gif.width, dec_gif.height), (12, 8));
+
+        // 3. WebP + ICCP (AdobeRGB) + EXIF (Orientation=6 + shooting details)
+        let webp_path = dir.join("sample.webp");
+        img.save_with_format(&webp_path, ImageFormat::WebP).expect("save webp");
+        let dec_webp = decode_image_file(&webp_path, None).expect("decode webp");
+        assert_eq!((dec_webp.width, dec_webp.height), (12, 8));
+
+        // Synthetic RIFF WebP with ICCP (AdobeRGB) and EXIF chunk
+        let adobe_icc = build_synthetic_icc(0.6097, 0.3111, 0.2053, 0.6257);
+        let exif_tiff = build_minimal_tiff_exif(b"II*\0", "SONY", "ILCE-7M4", 6, 1, 250, 28, 10, 400, 50, 1);
+        let mut riff = Vec::new();
+        riff.extend_from_slice(b"RIFF");
+        riff.extend_from_slice(&0_u32.to_le_bytes()); // placeholder size
+        riff.extend_from_slice(b"WEBP");
+        riff.extend_from_slice(b"ICCP");
+        riff.extend_from_slice(&(adobe_icc.len() as u32).to_le_bytes());
+        riff.extend_from_slice(&adobe_icc);
+        if adobe_icc.len() % 2 == 1 { riff.push(0); }
+        riff.extend_from_slice(b"EXIF");
+        riff.extend_from_slice(&(exif_tiff.len() as u32).to_le_bytes());
+        riff.extend_from_slice(&exif_tiff);
+        if exif_tiff.len() % 2 == 1 { riff.push(0); }
+        let riff_sz = (riff.len() - 8) as u32;
+        riff[4..8].copy_from_slice(&riff_sz.to_le_bytes());
+        let webp_meta_path = dir.join("meta_only.webp");
+        std::fs::write(&webp_meta_path, &riff).expect("write webp meta");
+
+        assert_eq!(
+            detect_image_input_color_space(&webp_meta_path),
+            Some(InputColorSpace::AdobeRgb)
+        );
+        assert_eq!(read_standard_exif_orientation(&webp_meta_path), 6);
+        let d = read_exif_photo_details(&webp_meta_path);
+        assert_eq!(d.make.as_deref(), Some("SONY"));
+        assert_eq!(d.model.as_deref(), Some("ILCE-7M4"));
+        assert_eq!(d.iso, Some(400));
+        assert!((d.f_number.unwrap() - 2.8).abs() < 1e-4);
+        assert!((d.focal_length_mm.unwrap() - 50.0).abs() < 1e-4);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn round181_png_exif_after_idat_and_prophoto_icc() {
+        let dir = std::env::temp_dir().join("pm_r181_png_exif");
+        let _ = std::fs::create_dir_all(&dir);
+        let png_path = dir.join("with_exif.png");
+        let img = image::RgbImage::from_pixel(6, 4, image::Rgb([100, 150, 200]));
+        img.save_with_format(&png_path, ImageFormat::Png).expect("save png");
+
+        // Insert eXIf chunk right before IEND (after IDAT)
+        let mut bytes = std::fs::read(&png_path).unwrap();
+        let iend_pos = bytes.len() - 12;
+        let iend = bytes.split_off(iend_pos);
+        let exif_tiff = build_minimal_tiff_exif(b"II*\0", "NIKON", "Z 8", 6, 1, 500, 18, 10, 100, 85, 1);
+        bytes.extend_from_slice(&(exif_tiff.len() as u32).to_be_bytes());
+        bytes.extend_from_slice(b"eXIf");
+        bytes.extend_from_slice(&exif_tiff);
+        bytes.extend_from_slice(&0_u32.to_be_bytes()); // dummy CRC (reader ignores CRC)
+        bytes.extend_from_slice(&iend);
+        std::fs::write(&png_path, &bytes).unwrap();
+
+        assert_eq!(read_standard_exif_orientation(&png_path), 6);
+        let meta = inspect_image_metadata(&png_path).expect("inspect png");
+        // Orientation=6 swaps 6x4 -> 4x6
+        assert_eq!((meta.width, meta.height), (4, 6));
+        assert_eq!(meta.camera_make.as_deref(), Some("NIKON"));
+        assert_eq!(meta.camera_model.as_deref(), Some("Z 8"));
+        assert_eq!(meta.iso, Some(100));
+
+        // Verify ProPhoto ICC classification
+        let prophoto_icc = build_synthetic_icc(0.7977, 0.2880, 0.1352, 0.7119);
+        assert_eq!(
+            crate::color_meta::classify_icc_profile_input(&prophoto_icc),
+            Some(InputColorSpace::ProPhotoRgb)
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn round181_float32_tiff_preserves_hdr_linear_without_clipping() {
+        let dir = std::env::temp_dir().join("pm_r181_f32_tiff");
+        let _ = std::fs::create_dir_all(&dir);
+        let tiff_path = dir.join("hdr_linear.tif");
+        let mut fimg = image::Rgb32FImage::new(4, 4);
+        for p in fimg.pixels_mut() {
+            *p = image::Rgb([2.5_f32, 0.5_f32, 0.5_f32]);
+        }
+        image::DynamicImage::ImageRgb32F(fimg)
+            .save_with_format(&tiff_path, ImageFormat::Tiff)
+            .expect("save float32 tiff");
+        let dec = decode_image_file(&tiff_path, None).expect("decode float32 tiff");
+        assert_eq!((dec.width, dec.height), (4, 4));
+        // Red channel in Rec.2020 should remain well above 1.0 (HDR preserved, no to_rgb16 clipping)
+        // and green/blue should remain near 0.5 (no double-gamma darkening via srgb_to_linear)
+        let px = dec.linear_rec2020[0];
+        assert!(px[0] > 1.5, "expected HDR R > 1.5, got {}", px[0]);
+        assert!(px[1] > 0.45 && px[1] < 0.75, "expected linear G near 0.5, got {}", px[1]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn round181_multibrand_raw_exif_orf_rw2_raf_cr3() {
+        let dir = std::env::temp_dir().join("pm_r181_raw_exif");
+        let _ = std::fs::create_dir_all(&dir);
+
+        // 1. Olympus ORF (IIRO)
+        let orf_path = dir.join("test.orf");
+        let orf_bytes = build_minimal_tiff_exif(b"IIRO", "OM Digital Solutions", "OM-1", 1, 1, 1000, 40, 10, 200, 12, 1);
+        std::fs::write(&orf_path, &orf_bytes).unwrap();
+        let d_orf = read_exif_photo_details(&orf_path);
+        assert_eq!(d_orf.make.as_deref(), Some("OM Digital Solutions"));
+        assert_eq!(d_orf.model.as_deref(), Some("OM-1"));
+        assert_eq!(d_orf.iso, Some(200));
+
+        // 2. Panasonic RW2 (IIU  with embedded 0x002E JPEG EXIF)
+        let rw2_path = dir.join("test.rw2");
+        let inner_exif = build_minimal_tiff_exif(b"II*\0", "Panasonic", "DC-S5M2", 1, 1, 125, 20, 10, 800, 35, 1);
+        let inner_jpg = build_minimal_jpeg_with_exif(&inner_exif);
+        let mut rw2 = Vec::new();
+        rw2.extend_from_slice(b"IIU\0");
+        rw2.extend_from_slice(&8_u32.to_le_bytes());
+        rw2.extend_from_slice(&1_u16.to_le_bytes()); // 1 IFD entry: 0x002E JpgFromRaw
+        let jpg_off = (8 + 2 + 12 + 4) as u32;
+        rw2.extend_from_slice(&0x002E_u16.to_le_bytes());
+        rw2.extend_from_slice(&7_u16.to_le_bytes());
+        rw2.extend_from_slice(&(inner_jpg.len() as u32).to_le_bytes());
+        rw2.extend_from_slice(&jpg_off.to_le_bytes());
+        rw2.extend_from_slice(&0_u32.to_le_bytes());
+        rw2.extend_from_slice(&inner_jpg);
+        std::fs::write(&rw2_path, &rw2).unwrap();
+        let d_rw2 = read_exif_photo_details(&rw2_path);
+        assert_eq!(d_rw2.make.as_deref(), Some("Panasonic"));
+        assert_eq!(d_rw2.model.as_deref(), Some("DC-S5M2"));
+        assert_eq!(d_rw2.iso, Some(800));
+
+        // 3. Fujifilm RAF (FUJIFILMCCD-RAW + offset at byte 84)
+        let raf_path = dir.join("test.raf");
+        let raf_exif = build_minimal_tiff_exif(b"II*\0", "FUJIFILM", "X-T5", 1, 1, 2000, 14, 10, 125, 23, 1);
+        let raf_jpg = build_minimal_jpeg_with_exif(&raf_exif);
+        let mut raf = vec![0_u8; 128];
+        raf[..15].copy_from_slice(b"FUJIFILMCCD-RAW");
+        raf[84..88].copy_from_slice(&128_u32.to_be_bytes());
+        raf[88..92].copy_from_slice(&(raf_jpg.len() as u32).to_be_bytes());
+        raf.extend_from_slice(&raf_jpg);
+        std::fs::write(&raf_path, &raf).unwrap();
+        let d_raf = read_exif_photo_details(&raf_path);
+        assert_eq!(d_raf.make.as_deref(), Some("FUJIFILM"));
+        assert_eq!(d_raf.model.as_deref(), Some("X-T5"));
+        assert_eq!(d_raf.iso, Some(125));
+        assert!((d_raf.focal_length_mm.unwrap() - 23.0).abs() < 1e-4);
+
+        // 4. Canon CR3 (ftypcrx  -> moov -> Canon UUID -> CMT1 + CMT2)
+        let cr3_path = dir.join("test.cr3");
+        let cmt1 = build_minimal_tiff_exif(b"II*\0", "Canon", "Canon EOS R5", 1, 1, 60, 28, 10, 640, 70, 1);
+        let mut cmt1_box = Vec::new();
+        cmt1_box.extend_from_slice(&((8 + cmt1.len()) as u32).to_be_bytes());
+        cmt1_box.extend_from_slice(b"CMT1");
+        cmt1_box.extend_from_slice(&cmt1);
+        const CANON_UUID: [u8; 16] = [
+            0x85, 0xC0, 0xB6, 0x87, 0x82, 0x0F, 0x11, 0xE0,
+            0x81, 0x11, 0xF4, 0xCE, 0x46, 0x2B, 0x6A, 0x48,
+        ];
+        let mut uuid_box = Vec::new();
+        uuid_box.extend_from_slice(&((8 + 16 + cmt1_box.len()) as u32).to_be_bytes());
+        uuid_box.extend_from_slice(b"uuid");
+        uuid_box.extend_from_slice(&CANON_UUID);
+        uuid_box.extend_from_slice(&cmt1_box);
+        let mut moov_box = Vec::new();
+        moov_box.extend_from_slice(&((8 + uuid_box.len()) as u32).to_be_bytes());
+        moov_box.extend_from_slice(b"moov");
+        moov_box.extend_from_slice(&uuid_box);
+        let mut cr3 = Vec::new();
+        cr3.extend_from_slice(&16_u32.to_be_bytes());
+        cr3.extend_from_slice(b"ftypcrx ");
+        cr3.extend_from_slice(&0_u32.to_be_bytes());
+        cr3.extend_from_slice(&moov_box);
+        std::fs::write(&cr3_path, &cr3).unwrap();
+        let d_cr3 = read_exif_photo_details(&cr3_path);
+        assert_eq!(d_cr3.make.as_deref(), Some("Canon"));
+        assert_eq!(d_cr3.model.as_deref(), Some("Canon EOS R5"));
+        assert_eq!(d_cr3.iso, Some(640));
+        assert!((d_cr3.focal_length_mm.unwrap() - 70.0).abs() < 1e-4);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

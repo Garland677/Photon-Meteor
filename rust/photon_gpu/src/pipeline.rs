@@ -3422,8 +3422,8 @@ impl SpectralGpuEngine {
         }
         if fast_interactive
             && k_base < (SCATTER_MAX_PYR_LEVELS - NUM_OCTAVES)
-            && (w >> (k_base + 2)) >= 12
-            && (h >> (k_base + 2)) >= 12
+            && (w >> (k_base + 3)) >= 16
+            && (h >> (k_base + 3)) >= 16
         {
             k_base += 1;
         }

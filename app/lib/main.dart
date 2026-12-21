@@ -1,3 +1,4 @@
+import 'package:flutter/foundation.dart';
 import 'dart:async';
 import 'dart:io';
 
@@ -6,6 +7,7 @@ import 'package:flutter/services.dart';
 
 import 'l10n/app_localizations.dart';
 import 'pages/home_page.dart';
+import 'widgets/windows_title_bar.dart';
 import 'services/app_settings_store.dart';
 import 'theme/app_theme.dart';
 
@@ -109,9 +111,18 @@ class _PhotonMeteorAppState extends State<PhotonMeteorApp> {
           statusBarBrightness: isDark ? Brightness.dark : Brightness.light,
           systemNavigationBarContrastEnforced: false,
         );
+        final body = child ?? const SizedBox.shrink();
+        final wrapped = (!kIsWeb && Platform.isWindows)
+            ? Column(
+                children: [
+                  const WindowsTitleBar(title: 'Photon Meteor'),
+                  Expanded(child: body),
+                ],
+              )
+            : body;
         return AnnotatedRegion<SystemUiOverlayStyle>(
           value: overlayStyle,
-          child: child ?? const SizedBox.shrink(),
+          child: wrapped,
         );
       },
       home: HomePage(

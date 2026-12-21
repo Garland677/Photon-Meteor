@@ -5733,4 +5733,93 @@ mod tests {
             "Preview RGBA8 must stay fixed in sRGB display gamut regardless of export color space"
         );
     }
+
+    #[test]
+    fn round176_scattering_odd_dimensions_symmetric_across_quality_levels() {
+        let Ok(engine) = SpectralGpuEngine::new() else {
+            return;
+        };
+        let w = 301_u32;
+        let h = 203_u32;
+        // Single bright lamp at (220, 145) on a dark background: with isotropic scattering,
+        // the halo centroid must remain centered on (220, 145) at BOTH quality_level=0 and 2!
+        let lx = 220_usize;
+        let ly = 145_usize;
+        let mut pixels = vec![[0.01_f32, 0.01, 0.01]; (w * h) as usize];
+        for dy in -2_isize..=2 {
+            for dx in -2_isize..=2 {
+                let x = (lx as isize + dx) as usize;
+                let y = (ly as isize + dy) as usize;
+                pixels[y * w as usize + x] = [8.0, 8.0, 8.0];
+            }
+        }
+        let img = photon_core::decode::DecodedImage {
+            width: w,
+            height: h,
+            linear_rec2020: pixels,
+            is_raw: false,
+            camera_make: None,
+            camera_model: None,
+            distortion: None,
+            detected_color_space: None,
+        };
+        let mut doc = photon_core::schema::EditDocument::default();
+        doc.input.auto_exposure_mode = photon_core::schema::InputMeteringMode::Manual;
+        let mut fl = photon_core::schema::FilterLayer::default();
+        fl.scattering = 0.85;
+        fl.scattering_threshold = 0.0;
+        doc.layers.insert(
+            0,
+            photon_core::schema::LayerItem {
+                id: "fl_scatter_sym".to_string(),
+                name: "Scatter".to_string(),
+                visible: true,
+                collapsed: true,
+                kind: photon_core::schema::LayerKind::Filter(fl),
+            },
+        );
+
+        let mut centroids = Vec::new();
+        for q in [0_u32, 2_u32] {
+            let out = if q == 0 {
+                engine.render_preview_cached_fast_stream(&img, 17600, &doc, None, None, None, None)
+            } else {
+                engine.render_preview_cached(&img, 17602, &doc, None, None, None, None)
+            }
+            .expect("render scatter symmetry");
+            let mut sum_w = 0.0_f64;
+            let mut sum_x = 0.0_f64;
+            let mut sum_y = 0.0_f64;
+            for y in (ly - 40)..=(ly + 40) {
+                for x in (lx - 40)..=(lx + 40) {
+                    let i = (y * w as usize + x) * 4;
+                    let lum = (0.2126 * out.rgba8[i] as f64
+                        + 0.7152 * out.rgba8[i + 1] as f64
+                        + 0.0722 * out.rgba8[i + 2] as f64)
+                        - 30.0;
+                    if lum > 5.0 {
+                        sum_w += lum;
+                        sum_x += lum * x as f64;
+                        sum_y += lum * y as f64;
+                    }
+                }
+            }
+            assert!(sum_w > 100.0, "q={q}: expected visible scatter halo");
+            let cx = sum_x / sum_w;
+            let cy = sum_y / sum_w;
+            assert!(
+                (cx - lx as f64).abs() < 3.5 && (cy - ly as f64).abs() < 3.5,
+                "q={q}: scatter halo centroid drifted! got ({cx:.2}, {cy:.2}) vs ({lx}, {ly})"
+            );
+            centroids.push((cx, cy));
+        }
+        assert!(
+            (centroids[0].0 - centroids[1].0).abs() < 1.5
+                && (centroids[0].1 - centroids[1].1).abs() < 1.5,
+            "q=0 and q=2 scatter centroids diverged: q0={:?} vs q2={:?}",
+            centroids[0],
+            centroids[1]
+        );
+    }
+
 }

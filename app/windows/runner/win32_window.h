@@ -94,6 +94,13 @@ class Win32Window {
                                   WPARAM const wparam,
                                   LPARAM const lparam) noexcept;
 
+  // Subclass WndProc for |child_content_| so resize border hit-testing passes
+  // through to the parent Win32Window when the window is frameless & restored.
+  static LRESULT CALLBACK ChildWndProc(HWND const window,
+                                       UINT const message,
+                                       WPARAM const wparam,
+                                       LPARAM const lparam) noexcept;
+
   // Retrieves a class instance pointer for |window|
   static Win32Window* GetThisFromHandle(HWND const window) noexcept;
 
@@ -107,6 +114,9 @@ class Win32Window {
 
   // window handle for hosted content.
   HWND child_content_ = nullptr;
+
+  // Original window procedure of |child_content_| before subclassing.
+  WNDPROC child_orig_wndproc_ = nullptr;
 
   int child_watchdog_ticks_remaining_ = 0;
 };

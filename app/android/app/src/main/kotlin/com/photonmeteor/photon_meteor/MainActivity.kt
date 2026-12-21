@@ -1538,10 +1538,10 @@ class MainActivity : FlutterActivity() {
     private fun scanPmCameraMediaStoreUris(): List<String> {
         val hasPerm = hasMediaReadPermission()
         val supportedExts = setOf(
-            "jpg", "jpeg", "jif", "jfif", "png", "tif", "tiff", "bmp", "webp",
-            "heic", "heif", "hif", "arw", "dng", "pmdng", "cr2", "cr3", "crw", "nef",
+            "jpg", "jpeg", "jpe", "jif", "jfif", "png", "tif", "tiff", "bmp", "webp", "gif",
+            "heic", "heif", "hif", "avif", "arw", "dng", "pmdng", "cr2", "cr3", "crw", "nef",
             "nrw", "raf", "orf", "ori", "rw2", "pef", "srw", "3fr", "fff",
-            "iiq", "rwl", "erf", "mrw", "x3f", "mos", "kdc", "dcr", "sr2", "srf"
+            "iiq", "rwl", "erf", "mrw", "x3f", "mos", "kdc", "dcr", "sr2", "srf", "gpr"
         )
         fun isSupportedMedia(name: String, mime: String?): Boolean {
             val ext = name.substringAfterLast('.', "").lowercase()

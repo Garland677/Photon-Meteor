@@ -267,7 +267,9 @@ fn buffer_add(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
 }
 
-// Energy-conserving 2x box downsample for fast large-radius scattering pyramid.
+// Energy-conserving area-weighted downsample for scattering pyramid.
+// Maps dst [0, dw] x [0, dh] strictly onto src [0, sw] x [0, sh] so odd dimensions
+// never introduce cumulative centroid drift against spec_upsample_bilinear.
 // params = [src_w, src_h, dst_w, dst_h], beam_spec = src, aux_spec = dst.
 @compute @workgroup_size(8, 8, 1)
 fn spec_downsample_2x(@builtin(global_invocation_id) gid: vec3<u32>) {
@@ -277,25 +279,52 @@ fn spec_downsample_2x(@builtin(global_invocation_id) gid: vec3<u32>) {
     let dh = u32(u.params.w);
     if (gid.x >= dw || gid.y >= dh) { return; }
 
-    let sx0 = min(gid.x * 2u, sw - 1u);
-    let sy0 = min(gid.y * 2u, sh - 1u);
-    let sx1 = min(sx0 + 1u, sw - 1u);
-    let sy1 = min(sy0 + 1u, sh - 1u);
+    let scale_x = f32(sw) / f32(dw);
+    let scale_y = f32(sh) / f32(dh);
+    let x_start = f32(gid.x) * scale_x;
+    let x_end = f32(gid.x + 1u) * scale_x;
+    let y_start = f32(gid.y) * scale_y;
+    let y_end = f32(gid.y + 1u) * scale_y;
 
-    let b00 = (sy0 * sw + sx0) * 16u;
-    let b10 = (sy0 * sw + sx1) * 16u;
-    let b01 = (sy1 * sw + sx0) * 16u;
-    let b11 = (sy1 * sw + sx1) * 16u;
+    let ix0 = u32(floor(x_start));
+    let iy0 = u32(floor(y_start));
+    let inv_area = 1.0 / max(scale_x * scale_y, 1e-6);
+
+    var wx: array<f32, 3>;
+    var px: array<u32, 3>;
+    for (var k = 0u; k < 3u; k = k + 1u) {
+        let p = ix0 + k;
+        px[k] = min(p, sw - 1u);
+        let lo = max(x_start, f32(p));
+        let hi = min(x_end, f32(p + 1u));
+        wx[k] = max(0.0, hi - lo);
+    }
+
+    var wy: array<f32, 3>;
+    var py: array<u32, 3>;
+    for (var k = 0u; k < 3u; k = k + 1u) {
+        let p = iy0 + k;
+        py[k] = min(p, sh - 1u);
+        let lo = max(y_start, f32(p));
+        let hi = min(y_end, f32(p + 1u));
+        wy[k] = max(0.0, hi - lo);
+    }
+
     let dst = (gid.y * dw + gid.x) * 16u;
-
     for (var p = 0u; p < 16u; p = p + 1u) {
-        let v = 0.25 * (
-            unpack2x16float(beam_spec[b00 + p]) +
-            unpack2x16float(beam_spec[b10 + p]) +
-            unpack2x16float(beam_spec[b01 + p]) +
-            unpack2x16float(beam_spec[b11 + p])
-        );
-        aux_spec[dst + p] = pack2x16float(clamp(v, vec2<f32>(0.0), vec2<f32>(65000.0)));
+        var acc = vec2<f32>(0.0, 0.0);
+        for (var ky = 0u; ky < 3u; ky = ky + 1u) {
+            let wy_k = wy[ky];
+            if (wy_k <= 0.0) { continue; }
+            let row = py[ky] * sw;
+            for (var kx = 0u; kx < 3u; kx = kx + 1u) {
+                let w_xy = wx[kx] * wy_k;
+                if (w_xy <= 0.0) { continue; }
+                let src_idx = (row + px[kx]) * 16u + p;
+                acc = acc + unpack2x16float(beam_spec[src_idx]) * w_xy;
+            }
+        }
+        aux_spec[dst + p] = pack2x16float(clamp(acc * inv_area, vec2<f32>(0.0), vec2<f32>(65000.0)));
     }
 }
 

@@ -845,6 +845,24 @@ abstract class AppLocalizations {
   /// **'Whale'**
   String get presetWhaleName;
 
+  /// No description provided for @presetVividName.
+  ///
+  /// In en, this message translates to:
+  /// **'Vivid'**
+  String get presetVividName;
+
+  /// No description provided for @presetSevereWinterName.
+  ///
+  /// In en, this message translates to:
+  /// **'Severe Winter'**
+  String get presetSevereWinterName;
+
+  /// No description provided for @presetAbsintheName.
+  ///
+  /// In en, this message translates to:
+  /// **'Absinthe'**
+  String get presetAbsintheName;
+
   /// No description provided for @filmModalTitle.
   ///
   /// In en, this message translates to:

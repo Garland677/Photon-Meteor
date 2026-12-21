@@ -172,20 +172,20 @@ class SpectralInitConfig {
         keypoints: [
           SpectralKeypoint(
             id: 'kp_blue',
-            wavelengthNm: 442.0,
-            tolerance: 1.20,
+            wavelengthNm: 448.0,
+            tolerance: 0.65,
             kind: SpectralPointKind.sense,
           ),
           SpectralKeypoint(
             id: 'kp_green',
-            wavelengthNm: 536.0,
-            tolerance: 1.20,
+            wavelengthNm: 550.0,
+            tolerance: 0.45,
             kind: SpectralPointKind.sense,
           ),
           SpectralKeypoint(
             id: 'kp_red',
-            wavelengthNm: 620.0,
-            tolerance: 1.20,
+            wavelengthNm: 606.0,
+            tolerance: 0.55,
             kind: SpectralPointKind.sense,
           ),
         ],

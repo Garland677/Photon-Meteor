@@ -565,6 +565,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
   static const _supportedImportExtensions = [
     'jpg',
     'jpeg',
+    'jpe',
     'jif',
     'jfif',
     'png',
@@ -572,9 +573,11 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     'tiff',
     'bmp',
     'webp',
+    'gif',
     'heic',
     'heif',
     'hif',
+    'avif',
     'arw',
     'dng',
     'pmdng',
@@ -601,6 +604,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     'dcr',
     'sr2',
     'srf',
+    'gpr',
   ];
 
   Future<void> _importPhotos({bool forceFilePicker = false}) async {
@@ -796,7 +800,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
   }
 
   Future<void> _importReference() async {
-    final path = await StorageService.instance.ensureEmbeddedReferencePath();
+    final path = await StorageService.instance.ensureEmbeddedReferencePmdngPath();
     final updated = await _importPathsWithProgress(
       [path],
       binningPreference: _defaultBinning,
@@ -2731,7 +2735,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
             maxCrossAxisExtent: maxCrossAxisExtent,
             mainAxisSpacing: spacing,
             crossAxisSpacing: spacing,
-            childAspectRatio: 1.0,
+            childAspectRatio: 0.88,
           ),
           itemCount: _items.length,
           itemBuilder: (context, idx) {
@@ -2748,8 +2752,12 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
             );
 
             final staticContent = RepaintBoundary(
-              child: Stack(
-                fit: StackFit.expand,
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  Expanded(
+                    child: Stack(
+                      fit: StackFit.expand,
                 children: [
                   if (thumbPath != null && thumbPath.isNotEmpty)
                     Padding(
@@ -2822,6 +2830,25 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                         ),
                       ),
                     ),
+                ],
+              ),
+            ),
+                  Padding(
+                    padding: const EdgeInsets.fromLTRB(6, 2, 6, 4),
+                    child: Text(
+                      item.displayName,
+                      key: ValueKey<String>('home_photo_filename_${item.id}'),
+                      maxLines: 1,
+                      softWrap: false,
+                      overflow: TextOverflow.ellipsis,
+                      textAlign: TextAlign.center,
+                      style: TextStyle(
+                        fontSize: 10.5,
+                        height: 1.15,
+                        color: theme.colorScheme.onSurface.withValues(alpha: 0.72),
+                      ),
+                    ),
+                  ),
                 ],
               ),
             );

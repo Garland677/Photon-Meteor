@@ -15,7 +15,3 @@ credit the author clearly:
   - Author: Garland (github.com/Garland677)
   - Project: Photon Meteor (光子流星)
   - Repository: https://github.com/Garland677/Photon-Meteor
-
-Acknowledgments:
-The spectral upsampling (RGB-to-Spectrum) pipeline in Photon Meteor is inspired by
-SpektraFilm. We gratefully acknowledge SpektraFilm's pioneering spectral reconstruction ideas.

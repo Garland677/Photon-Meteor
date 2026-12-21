@@ -1939,6 +1939,31 @@ class PhotonCameraController(
                 }
             }
 
+            // Round 176 (v1.3.2): When camera lenses have NOT been calibrated yet, keep a minimal
+            // single main back camera (1x) and do NOT expose legacy physical/virtual zoom presets
+            // or uncalibrated front cameras that can trigger OEM HAL bugs. Full multi-lens support
+            // activates once the user completes lens calibration (which uses listAllCameraCandidates).
+            if (!ignoreCustomOverrides && customLensOverrides.isNullOrEmpty()) {
+                if (parsed.isEmpty()) return emptyList()
+                val mainCandidates = parsed
+                    .filter { it.focal35mm in 20.0..32.0 }
+                    .sortedWith(compareByDescending<LensCandidate> { it.score }.thenBy { abs(it.focal35mm - 24.0) })
+                val mainRef = mainCandidates.firstOrNull()
+                    ?: parsed.minByOrNull { abs(it.focal35mm - 24.0) }!!
+                val fallbackChain = if (mainCandidates.isNotEmpty()) mainCandidates else listOf(mainRef)
+                return listOf(
+                    LensInfo(
+                        id = mainRef.id,
+                        label = "1x",
+                        zoomRatio = 1.0,
+                        supportsRaw = mainRef.supportsRaw,
+                        focal35mm = mainRef.focal35mm,
+                        candidates = fallbackChain,
+                        facing = "back",
+                    )
+                )
+            }
+
             // Pass 2 (API 28+): Inspect physicalCameraIds under each logical multi-camera.
             // Route them safely via openCameraId = logicalParent.id + CONTROL_ZOOM_RATIO / SCALER_CROP_REGION
             // so telephoto / ultrawide lenses hidden behind logical cameras work without crashing HALs.

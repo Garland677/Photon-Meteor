@@ -1,4 +1,5 @@
 import 'dart:io';
+import 'photon_bridge.dart';
 
 import 'package:flutter/services.dart';
 import 'package:path_provider/path_provider.dart';
@@ -219,7 +220,10 @@ class StorageService {
 
   static bool _isHeicExtension(String path) {
     final lower = path.toLowerCase();
-    return lower.endsWith('.heic') || lower.endsWith('.heif') || lower.endsWith('.hif');
+    return lower.endsWith('.heic') ||
+        lower.endsWith('.heif') ||
+        lower.endsWith('.hif') ||
+        lower.endsWith('.avif');
   }
 
   static bool _isHeicMagic(String localPath) {
@@ -238,7 +242,9 @@ class StorageService {
               brand == 'hevc' ||
               brand == 'hevx' ||
               brand == 'mif1' ||
-              brand == 'msf1';
+              brand == 'msf1' ||
+              brand == 'avif' ||
+              brand == 'avis';
         }
       } finally {
         raf.closeSync();
@@ -661,6 +667,43 @@ class StorageService {
       try {
         await verFile.writeAsString('$kEmbeddedReferenceVersion', flush: true);
       } catch (_) {}
+    }
+    return outFile.path;
+  }
+
+  /// Generates (or reuses cached) 32-bit IEEE float Rec.2020 `.pmdng` reference chart
+  /// on demand so importing the built-in reference photo matches real `.pmdng` grading feel
+  /// without bundling a large binary inside the app package.
+  Future<String> ensureEmbeddedReferencePmdngPath() async {
+    final dataDir = await appDataDir();
+    final refDir = Directory(
+      '${dataDir.path}${Platform.pathSeparator}reference',
+    );
+    if (!await refDir.exists()) {
+      await refDir.create(recursive: true);
+    }
+    final outFile = File('${refDir.path}${Platform.pathSeparator}standard_ref_32bit.pmdng');
+    final verFile = File('${refDir.path}${Platform.pathSeparator}standard_ref_32bit.version');
+    const int kPmdngRefVersion = 5;
+    int? storedVer;
+    try {
+      if (await verFile.exists()) {
+        storedVer = int.tryParse((await verFile.readAsString()).trim());
+      }
+    } catch (_) {}
+    final needGen = !await outFile.exists() ||
+        (await outFile.length()) < 1024 * 1024 ||
+        storedVer != kPmdngRefVersion;
+    if (needGen) {
+      final ok = PhotonBridge.instance.generateReferencePmdng(outFile.path);
+      if (ok && await outFile.exists()) {
+        try {
+          await verFile.writeAsString('$kPmdngRefVersion', flush: true);
+        } catch (_) {}
+        return outFile.path;
+      }
+      // Fallback to PNG reference if native FFI is unavailable (e.g. headless widget tests)
+      return ensureEmbeddedReferencePath();
     }
     return outFile.path;
   }

@@ -400,6 +400,10 @@ struct OpenPhotoResponse {
     camera_make: Option<String>,
     camera_model: Option<String>,
     detected_color_space: Option<OutputColorSpace>,
+    exposure_time_s: Option<f64>,
+    f_number: Option<f64>,
+    iso: Option<u32>,
+    focal_length_mm: Option<f64>,
 }
 
 /// Decodes and caches a preview image into the active GPU session.
@@ -436,13 +440,23 @@ pub unsafe extern "C" fn photon_open_photo_json(
                 is_raw: decoded.is_raw,
                 has_distortion: decoded.distortion.is_some(),
                 distortion_source: decoded.distortion.as_ref().map(|d| d.source.clone()),
-                camera_make: decoded.camera_make.clone(),
-                camera_model: decoded.camera_model.clone(),
+                camera_make: decoded
+                    .camera_make
+                    .clone()
+                    .or_else(|| orig_meta.as_ref().ok().and_then(|m| m.camera_make.clone())),
+                camera_model: decoded
+                    .camera_model
+                    .clone()
+                    .or_else(|| orig_meta.as_ref().ok().and_then(|m| m.camera_model.clone())),
                 detected_color_space: orig_meta
                     .as_ref()
                     .ok()
                     .and_then(|m| m.detected_color_space)
                     .or(decoded.detected_color_space),
+                exposure_time_s: orig_meta.as_ref().ok().and_then(|m| m.exposure_time_s),
+                f_number: orig_meta.as_ref().ok().and_then(|m| m.f_number),
+                iso: orig_meta.as_ref().ok().and_then(|m| m.iso),
+                focal_length_mm: orig_meta.as_ref().ok().and_then(|m| m.focal_length_mm),
             };
             if let Ok(mut guard) = session().lock() {
                 let _ = ensure_engine(&mut guard);
@@ -2601,6 +2615,27 @@ pub unsafe extern "C" fn photon_re_export_to_pmdng_json(
             })
             .to_string(),
         ),
+    }
+}
+
+
+/// Generates the built-in 32-bit IEEE float Rec.2020 `.pmdng` reference chart at `output_path_utf8`.
+///
+/// # Safety
+/// `output_path_utf8` must be a valid null-terminated UTF-8 C string.
+#[no_mangle]
+pub unsafe extern "C" fn photon_generate_reference_pmdng(
+    output_path_utf8: *const c_char,
+) -> *mut c_char {
+    let Some(out_str) = (unsafe { from_c_str(output_path_utf8) }) else {
+        return into_raw_c_string(r#"{"ok":false,"error":"invalid utf8 path"}"#.to_string());
+    };
+    match photon_core::reference_chart::generate_reference_chart_pmdng(Path::new(&out_str)) {
+        Ok((w, h)) => into_raw_c_string(format!(r#"{{"ok":true,"width":{w},"height":{h}}}"#)),
+        Err(e) => {
+            let msg = serde_json::to_string(&e.to_string()).unwrap_or_else(|_| "\"error\"".to_string());
+            into_raw_c_string(format!(r#"{{"ok":false,"error":{msg}}}"#))
+        }
     }
 }
 

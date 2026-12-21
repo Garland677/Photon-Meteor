@@ -13,6 +13,7 @@ pub mod history;
 pub mod jpeg_enc;
 pub mod jpeg_hdr_merge;
 pub mod raw_engineer;
+pub mod reference_chart;
 pub mod schema;
 pub mod slider_viz;
 pub mod spectral;

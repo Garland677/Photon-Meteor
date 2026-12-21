@@ -459,6 +459,9 @@ class _EditorPageState extends State<EditorPage>
 
   Future<void> _openAndRender() async {
     try {
+      if (widget.photoPath.toLowerCase().endsWith('standard_ref_32bit.pmdng')) {
+        await StorageService.instance.ensureEmbeddedReferencePmdngPath();
+      }
       final readable = await StorageService.instance.resolveReadablePath(widget.photoPath);
       _resolvedPhotoPath = readable;
       final info = await PhotonWorker.instance.openPhoto(
@@ -1733,6 +1736,41 @@ class _EditorPageState extends State<EditorPage>
                               ],
                             ),
                           ),
+                        if (_isFullscreenPreview)
+                          Positioned(
+                            left: 14,
+                            right: 14,
+                            top: isPortrait ? null : 14,
+                            bottom: isPortrait ? 14 : null,
+                            child: IgnorePointer(
+                              child: Align(
+                                alignment: Alignment.centerRight,
+                                child: Column(
+                                  key: const ValueKey<String>('editor_fullscreen_photo_info'),
+                                  mainAxisSize: MainAxisSize.min,
+                                  crossAxisAlignment: CrossAxisAlignment.end,
+                                  children: [
+                                    for (final line in _buildFullscreenPhotoInfoLines())
+                                      Text(
+                                        line,
+                                        maxLines: 1,
+                                        softWrap: false,
+                                        overflow: TextOverflow.ellipsis,
+                                        textAlign: TextAlign.right,
+                                        style: TextStyle(
+                                          fontSize: 11.5,
+                                          height: 1.35,
+                                          fontWeight: FontWeight.w500,
+                                          letterSpacing: 0.15,
+                                          color: undoFg.withValues(alpha: 0.9),
+                                          shadows: undoShadows,
+                                        ),
+                                      ),
+                                  ],
+                                ),
+                              ),
+                            ),
+                          ),
                       ],
                     ),
                   );
@@ -2074,6 +2112,65 @@ class _EditorPageState extends State<EditorPage>
       ),
     ),
     );
+  }
+
+  String _formatShutterSpeed(double sec) {
+    if (sec >= 0.995) {
+      final s = sec >= 10.0 ? sec.toStringAsFixed(0) : sec.toStringAsFixed(1);
+      return '${s.endsWith('.0') ? s.substring(0, s.length - 2) : s}s';
+    }
+    final denom = (1.0 / sec).round().clamp(1, 1000000);
+    return '1/${denom}s';
+  }
+
+  List<String> _buildFullscreenPhotoInfoLines() {
+    final lines = <String>[];
+    final name = widget.photoTitle.trim();
+    if (name.isNotEmpty) {
+      lines.add(name);
+    }
+    final info = _photoInfo;
+    if (info != null) {
+      final make = info.cameraMake?.trim() ?? '';
+      final model = info.cameraModel?.trim() ?? '';
+      if (model.isNotEmpty) {
+        if (make.isNotEmpty && !model.toLowerCase().startsWith(make.toLowerCase())) {
+          lines.add('$make $model');
+        } else {
+          lines.add(model);
+        }
+      } else if (make.isNotEmpty) {
+        lines.add(make);
+      }
+
+      final exposureParts = <String>[];
+      if (info.exposureTimeSec != null && info.exposureTimeSec! > 0) {
+        exposureParts.add(_formatShutterSpeed(info.exposureTimeSec!));
+      }
+      if (info.iso != null && info.iso! > 0) {
+        exposureParts.add('ISO ${info.iso}');
+      }
+      if (info.fNumber != null && info.fNumber! > 0) {
+        final f = info.fNumber!;
+        final fStr = (f * 10).round() % 10 == 0 ? f.toStringAsFixed(0) : f.toStringAsFixed(1);
+        exposureParts.add('f/$fStr');
+      }
+      if (info.focalLengthMm != null && info.focalLengthMm! > 0) {
+        final fl = info.focalLengthMm!;
+        final flStr = (fl * 10).round() % 10 == 0 ? fl.toStringAsFixed(0) : fl.toStringAsFixed(1);
+        exposureParts.add('${flStr}mm');
+      }
+      if (exposureParts.isNotEmpty) {
+        lines.add(exposureParts.join(' · '));
+      }
+
+      final w = info.origWidth > 0 ? info.origWidth : info.width;
+      final h = info.origHeight > 0 ? info.origHeight : info.height;
+      if (w > 0 && h > 0) {
+        lines.add('$w×$h');
+      }
+    }
+    return lines;
   }
 
   Widget _buildPreviewPane(

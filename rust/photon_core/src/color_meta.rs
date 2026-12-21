@@ -6,8 +6,35 @@ use flate2::read::ZlibDecoder;
 
 use crate::schema::OutputColorSpace;
 
-/// Detects embedded color space metadata from JPEG/JIF, PNG, or TIFF/DNG files.
+/// Input RGB color space detected from an image's embedded metadata (ICC / cICP / EXIF).
+/// Kept distinct from `OutputColorSpace` so export serialization stays backward-compatible.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InputColorSpace {
+    SRgb,
+    DisplayP3,
+    Rec2020,
+    AdobeRgb,
+    ProPhotoRgb,
+}
+
+impl InputColorSpace {
+    pub fn to_output_fallback(self) -> OutputColorSpace {
+        match self {
+            InputColorSpace::SRgb => OutputColorSpace::SRgb,
+            InputColorSpace::DisplayP3 | InputColorSpace::AdobeRgb => OutputColorSpace::DisplayP3,
+            InputColorSpace::Rec2020 | InputColorSpace::ProPhotoRgb => OutputColorSpace::Rec2020,
+        }
+    }
+}
+
+/// Detects embedded color space metadata from JPEG/JIF, PNG, WebP, or TIFF/DNG files.
 pub fn detect_image_color_space(path: &Path) -> Option<OutputColorSpace> {
+    detect_image_input_color_space(path).map(InputColorSpace::to_output_fallback)
+}
+
+/// Detects embedded input color space metadata (including AdobeRGB & ProPhoto RGB)
+/// from JPEG/JIF, PNG, WebP, or TIFF/DNG files.
+pub fn detect_image_input_color_space(path: &Path) -> Option<InputColorSpace> {
     let mut f = File::open(path).ok()?;
     let meta_len = std::fs::metadata(path).ok()?.len() as usize;
     let read_len = meta_len.min(2 * 1024 * 1024);
@@ -21,6 +48,9 @@ pub fn detect_image_color_space(path: &Path) -> Option<OutputColorSpace> {
     if buf.len() >= 4 && buf[0] == 0xFF && buf[1] == 0xD8 {
         return detect_jpeg_color_space(&buf);
     }
+    if buf.len() >= 12 && &buf[0..4] == b"RIFF" && &buf[8..12] == b"WEBP" {
+        return detect_webp_color_space(&buf);
+    }
     if buf.len() >= 8 && (buf.starts_with(b"II*\0") || buf.starts_with(b"MM\0*")) {
         if let Some(cs) = detect_tiff_color_space(&buf) {
             return Some(cs);
@@ -33,9 +63,44 @@ pub fn detect_image_color_space(path: &Path) -> Option<OutputColorSpace> {
     None
 }
 
-fn detect_png_color_space(data: &[u8]) -> Option<OutputColorSpace> {
+fn detect_webp_color_space(data: &[u8]) -> Option<InputColorSpace> {
+    if data.len() < 12 || &data[0..4] != b"RIFF" || &data[8..12] != b"WEBP" {
+        return None;
+    }
+    let mut pos = 12_usize;
+    let mut exif_cs: Option<InputColorSpace> = None;
+    while pos + 8 <= data.len() {
+        let fourcc = &data[pos..pos + 4];
+        let size = u32::from_le_bytes([data[pos + 4], data[pos + 5], data[pos + 6], data[pos + 7]]) as usize;
+        let payload_start = pos + 8;
+        let payload_end = payload_start.checked_add(size)?;
+        if payload_end > data.len() {
+            break;
+        }
+        let payload = &data[payload_start..payload_end];
+        if fourcc == b"ICCP" {
+            if let Some(cs) = classify_icc_profile_input(payload) {
+                return Some(cs);
+            }
+        } else if fourcc == b"EXIF" && exif_cs.is_none() {
+            let tiff_slice = if payload.len() >= 6 && &payload[0..6] == b"Exif\0\0" {
+                &payload[6..]
+            } else {
+                payload
+            };
+            if let Some(cs) = parse_exif_color_space_tag(tiff_slice) {
+                exif_cs = Some(cs);
+            }
+        }
+        let padded = size + (size & 1);
+        pos = payload_start.checked_add(padded)?;
+    }
+    exif_cs
+}
+
+fn detect_png_color_space(data: &[u8]) -> Option<InputColorSpace> {
     let mut pos = 8_usize;
-    let mut icc_cs: Option<OutputColorSpace> = None;
+    let mut icc_cs: Option<InputColorSpace> = None;
     let mut srgb_present = false;
     while pos + 12 <= data.len() {
         let len = u32::from_be_bytes([data[pos], data[pos + 1], data[pos + 2], data[pos + 3]]) as usize;
@@ -50,9 +115,9 @@ fn detect_png_color_space(data: &[u8]) -> Option<OutputColorSpace> {
             b"cICP" if payload.len() >= 4 => {
                 // ITU-T H.273 ColourPrimaries: 1 = BT.709/sRGB, 12 = Display P3, 9 = BT.2020
                 return match payload[0] {
-                    1 => Some(OutputColorSpace::SRgb),
-                    12 => Some(OutputColorSpace::DisplayP3),
-                    9 => Some(OutputColorSpace::Rec2020),
+                    1 => Some(InputColorSpace::SRgb),
+                    12 => Some(InputColorSpace::DisplayP3),
+                    9 => Some(InputColorSpace::Rec2020),
                     _ => icc_cs,
                 };
             }
@@ -62,7 +127,7 @@ fn detect_png_color_space(data: &[u8]) -> Option<OutputColorSpace> {
                         let mut dec = ZlibDecoder::new(&payload[nul + 2..]);
                         let mut icc = Vec::new();
                         if dec.read_to_end(&mut icc).is_ok() {
-                            if let Some(cs) = classify_icc_profile(&icc) {
+                            if let Some(cs) = classify_icc_profile_input(&icc) {
                                 icc_cs = Some(cs);
                             }
                         }
@@ -77,14 +142,14 @@ fn detect_png_color_space(data: &[u8]) -> Option<OutputColorSpace> {
         }
         pos = payload_end + 4;
     }
-    icc_cs.or(if srgb_present { Some(OutputColorSpace::SRgb) } else { None })
+    icc_cs.or(if srgb_present { Some(InputColorSpace::SRgb) } else { None })
 }
 
-fn detect_jpeg_color_space(data: &[u8]) -> Option<OutputColorSpace> {
+fn detect_jpeg_color_space(data: &[u8]) -> Option<InputColorSpace> {
     let mut pos = 2_usize;
     let mut icc_chunks: Vec<(u8, Vec<u8>)> = Vec::new();
     let mut icc_total = 0_u8;
-    let mut exif_cs: Option<OutputColorSpace> = None;
+    let mut exif_cs: Option<InputColorSpace> = None;
 
     while pos + 4 <= data.len() {
         if data[pos] != 0xFF {
@@ -123,14 +188,14 @@ fn detect_jpeg_color_space(data: &[u8]) -> Option<OutputColorSpace> {
             full_icc.extend_from_slice(&part);
         }
         let _ = icc_total;
-        if let Some(cs) = classify_icc_profile(&full_icc) {
+        if let Some(cs) = classify_icc_profile_input(&full_icc) {
             return Some(cs);
         }
     }
     exif_cs
 }
 
-fn detect_tiff_color_space(data: &[u8]) -> Option<OutputColorSpace> {
+fn detect_tiff_color_space(data: &[u8]) -> Option<InputColorSpace> {
     let little = match &data[0..2] {
         b"II" => true,
         b"MM" => false,
@@ -166,7 +231,7 @@ fn detect_tiff_color_space(data: &[u8]) -> Option<OutputColorSpace> {
         let len = u32_rd(e + 4)? as usize;
         let off = u32_rd(e + 8)? as usize;
         if matches!(tag, 0x8773 | 0xC68F | 0xC691) && len >= 128 && off + len <= data.len() {
-            if let Some(cs) = classify_icc_profile(&data[off..off + len]) {
+            if let Some(cs) = classify_icc_profile_input(&data[off..off + len]) {
                 return Some(cs);
             }
         }
@@ -183,7 +248,7 @@ fn detect_tiff_color_space_from_file(
     f: &mut File,
     hdr: &[u8],
     file_len: usize,
-) -> Option<OutputColorSpace> {
+) -> Option<InputColorSpace> {
     let little = match &hdr[0..2] {
         b"II" => true,
         b"MM" => false,
@@ -218,7 +283,7 @@ fn detect_tiff_color_space_from_file(
             f.seek(SeekFrom::Start(off as u64)).ok()?;
             let mut icc = vec![0u8; len];
             f.read_exact(&mut icc).ok()?;
-            if let Some(cs) = classify_icc_profile(&icc) {
+            if let Some(cs) = classify_icc_profile_input(&icc) {
                 return Some(cs);
             }
         }
@@ -226,7 +291,7 @@ fn detect_tiff_color_space_from_file(
     None
 }
 
-fn parse_exif_color_space_tag(tiff: &[u8]) -> Option<OutputColorSpace> {
+fn parse_exif_color_space_tag(tiff: &[u8]) -> Option<InputColorSpace> {
     if tiff.len() < 8 {
         return None;
     }
@@ -266,7 +331,7 @@ fn parse_exif_color_space_tag(tiff: &[u8]) -> Option<OutputColorSpace> {
     None
 }
 
-fn scan_exif_ifd_for_color_space(tiff: &[u8], off: usize, little: bool) -> Option<OutputColorSpace> {
+fn scan_exif_ifd_for_color_space(tiff: &[u8], off: usize, little: bool) -> Option<InputColorSpace> {
     let u16_rd = |o: usize| -> Option<u16> {
         let s = tiff.get(o..o + 2)?;
         Some(if little {
@@ -284,16 +349,21 @@ fn scan_exif_ifd_for_color_space(tiff: &[u8], off: usize, little: bool) -> Optio
         if u16_rd(e)? == 0xA001 {
             let val = u16_rd(e + 8)?;
             if val == 1 {
-                return Some(OutputColorSpace::SRgb);
+                return Some(InputColorSpace::SRgb);
             }
         }
     }
     None
 }
 
-/// Classifies an ICC v2/v4 profile into `OutputColorSpace` using D50 primary chromaticities (`rXYZ`/`gXYZ`/`bXYZ`)
-/// and description tag fallback.
+/// Classifies an ICC v2/v4 profile into `OutputColorSpace` (backward-compatible helper).
 pub fn classify_icc_profile(icc: &[u8]) -> Option<OutputColorSpace> {
+    classify_icc_profile_input(icc).map(InputColorSpace::to_output_fallback)
+}
+
+/// Classifies an ICC v2/v4 profile into `InputColorSpace` (including AdobeRGB 1998 & ProPhoto RGB)
+/// using D50 primary chromaticities (`rXYZ`/`gXYZ`) and description tag fallback.
+pub fn classify_icc_profile_input(icc: &[u8]) -> Option<InputColorSpace> {
     if icc.len() < 132 || &icc[36..40] != b"acsp" {
         return None;
     }
@@ -335,33 +405,49 @@ pub fn classify_icc_profile(icc: &[u8]) -> Option<OutputColorSpace> {
     }
 
     if let (Some(r), Some(g)) = (r_xyz, g_xyz) {
-        // D50-adapted primaries:
-        // sRGB:       rX=0.4361, rY=0.2225, gX=0.3851, gY=0.7169
-        // Display P3: rX=0.5151, rY=0.2412, gX=0.2920, gY=0.6922
-        // Rec.2020:   rX=0.6735, rY=0.2790, gX=0.1657, gY=0.6753
-        let d_srgb = (r[0] - 0.4361).powi(2) + (g[0] - 0.3851).powi(2);
-        let d_p3 = (r[0] - 0.5151).powi(2) + (g[0] - 0.2920).powi(2);
-        let d_2020 = (r[0] - 0.6735).powi(2) + (g[0] - 0.1657).powi(2);
-        let min_d = d_srgb.min(d_p3).min(d_2020);
-        if min_d < 0.012 {
-            if (min_d - d_2020).abs() < 1e-7 {
-                return Some(OutputColorSpace::Rec2020);
+        // D50-adapted primaries (rX, rY, gX, gY):
+        // sRGB:         rX=0.4361, rY=0.2225, gX=0.3851, gY=0.7169
+        // Display P3:   rX=0.5151, rY=0.2412, gX=0.2920, gY=0.6922
+        // AdobeRGB:     rX=0.6097, rY=0.3111, gX=0.2053, gY=0.6257
+        // Rec.2020:     rX=0.6735, rY=0.2790, gX=0.1657, gY=0.6753
+        // ProPhoto RGB: rX=0.7977, rY=0.2880, gX=0.1352, gY=0.7119
+        let dist4 = |rx: f32, ry: f32, gx: f32, gy: f32| -> f32 {
+            (r[0] - rx).powi(2)
+                + (r[1] - ry).powi(2)
+                + (g[0] - gx).powi(2)
+                + (g[1] - gy).powi(2)
+        };
+        let candidates = [
+            (InputColorSpace::SRgb, dist4(0.4361, 0.2225, 0.3851, 0.7169)),
+            (InputColorSpace::DisplayP3, dist4(0.5151, 0.2412, 0.2920, 0.6922)),
+            (InputColorSpace::AdobeRgb, dist4(0.6097, 0.3111, 0.2053, 0.6257)),
+            (InputColorSpace::Rec2020, dist4(0.6735, 0.2790, 0.1657, 0.6753)),
+            (InputColorSpace::ProPhotoRgb, dist4(0.7977, 0.2880, 0.1352, 0.7119)),
+        ];
+        if let Some(&(best_cs, best_d)) = candidates
+            .iter()
+            .min_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal))
+        {
+            if best_d < 0.004 {
+                return Some(best_cs);
             }
-            if (min_d - d_p3).abs() < 1e-7 {
-                return Some(OutputColorSpace::DisplayP3);
-            }
-            return Some(OutputColorSpace::SRgb);
         }
     }
 
+    if desc_text.contains("prophoto") || desc_text.contains("romm") {
+        return Some(InputColorSpace::ProPhotoRgb);
+    }
+    if desc_text.contains("adobe rgb") || desc_text.contains("adobergb") {
+        return Some(InputColorSpace::AdobeRgb);
+    }
     if desc_text.contains("2020") {
-        return Some(OutputColorSpace::Rec2020);
+        return Some(InputColorSpace::Rec2020);
     }
     if desc_text.contains("display p3") || desc_text.contains("dci-p3") || desc_text.contains("p3") {
-        return Some(OutputColorSpace::DisplayP3);
+        return Some(InputColorSpace::DisplayP3);
     }
     if desc_text.contains("srgb") {
-        return Some(OutputColorSpace::SRgb);
+        return Some(InputColorSpace::SRgb);
     }
     None
 }

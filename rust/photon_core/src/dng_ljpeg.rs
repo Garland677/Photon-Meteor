@@ -949,16 +949,21 @@ pub fn try_inspect_dng_metadata(
     let camera_model =
         find_tag(&ifd0, 0x0110).and_then(|t| read_tag_ascii_from_file(&mut file, t));
 
+    let exif = crate::decode::read_exif_photo_details(path);
     Some(ImageMetadata {
         path: path.display().to_string(),
         width: w,
         height: h,
         is_raw: true,
-        camera_make,
-        camera_model,
+        camera_make: camera_make.or(exif.make),
+        camera_model: camera_model.or(exif.model),
         has_distortion: distortion.is_some(),
         distortion_source: distortion.map(|d| d.source),
         detected_color_space,
+        exposure_time_s: exif.exposure_time_s,
+        f_number: exif.f_number,
+        iso: exif.iso,
+        focal_length_mm: exif.focal_length_mm,
     })
 }
 

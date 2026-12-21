@@ -706,6 +706,166 @@ pub fn write_bayer_float32_rec2020_dng(
 
 /// Writes a compliant Adobe DNG 1.4 single-channel 32-bit IEEE float Bayer CFA `.pmdng`
 /// with optional camera EXIF metadata (Make, Model, DateTime, ExposureTime, FNumber, ISO, FocalLength).
+
+/// Converts linear Rec.2020 HDR pixels into a downscaled 8-bit sRGB preview image
+/// (soft highlight rolloff so HDR peaks > 1.0 compress gracefully for OS/gallery viewers).
+pub fn build_rgb8_preview_from_linear_rec2020(
+    src: &[[f32; 3]],
+    src_w: u32,
+    src_h: u32,
+    max_edge: u32,
+) -> (u32, u32, Vec<u8>) {
+    let max_e = max_edge.max(64);
+    let (pw, ph) = if src_w.max(src_h) <= max_e {
+        (src_w.max(1), src_h.max(1))
+    } else if src_w >= src_h {
+        let h = ((src_h as f64 * max_e as f64) / src_w as f64).round().max(1.0) as u32;
+        (max_e, h)
+    } else {
+        let w = ((src_w as f64 * max_e as f64) / src_h as f64).round().max(1.0) as u32;
+        (w, max_e)
+    };
+
+    let srgb_oetf = |x: f32| -> u8 {
+        let c = x.clamp(0.0, 1.0);
+        let enc = if c <= 0.0031308 {
+            12.92 * c
+        } else {
+            1.055 * c.powf(1.0 / 2.4) - 0.055
+        };
+        (enc * 255.0 + 0.5).clamp(0.0, 255.0) as u8
+    };
+    let soft_roll = |v: f32| -> f32 {
+        let x = v.max(0.0);
+        if x <= 0.65 {
+            x
+        } else {
+            let ex = x - 0.65;
+            0.65 + 0.35 * (ex / (0.35 + ex))
+        }
+    };
+
+    let mut out = vec![0_u8; (pw as usize) * (ph as usize) * 3];
+    let sw = src_w as usize;
+    let sh = src_h as usize;
+    for py in 0..ph as usize {
+        let y0 = (py * sh) / ph as usize;
+        let y1 = (((py + 1) * sh) / ph as usize).max(y0 + 1).min(sh);
+        for px in 0..pw as usize {
+            let x0 = (px * sw) / pw as usize;
+            let x1 = (((px + 1) * sw) / pw as usize).max(x0 + 1).min(sw);
+            let mut sum = [0.0_f32; 3];
+            let mut cnt = 0.0_f32;
+            // Sample at most a 4x4 grid inside the box for fast O(pw*ph) thumbnailing
+            let sy_step = ((y1 - y0) / 4).max(1);
+            let sx_step = ((x1 - x0) / 4).max(1);
+            let mut y = y0;
+            while y < y1 {
+                let row = y * sw;
+                let mut x = x0;
+                while x < x1 {
+                    let p = src[row + x];
+                    if p[0].is_finite() && p[1].is_finite() && p[2].is_finite() {
+                        sum[0] += p[0].max(0.0);
+                        sum[1] += p[1].max(0.0);
+                        sum[2] += p[2].max(0.0);
+                        cnt += 1.0;
+                    }
+                    x += sx_step;
+                }
+                y += sy_step;
+            }
+            let inv = if cnt > 0.0 { 1.0 / cnt } else { 0.0 };
+            let r20 = sum[0] * inv;
+            let g20 = sum[1] * inv;
+            let b20 = sum[2] * inv;
+            // Linear Rec.2020 (D65) -> Linear sRGB (D65)
+            let rs = soft_roll(1.6604910 * r20 - 0.5876411 * g20 - 0.0728499 * b20);
+            let gs = soft_roll(-0.1245505 * r20 + 1.1328999 * g20 - 0.0083494 * b20);
+            let bs = soft_roll(-0.0181508 * r20 - 0.1005789 * g20 + 1.1187297 * b20);
+            let dst = (py * pw as usize + px) * 3;
+            out[dst] = srgb_oetf(rs);
+            out[dst + 1] = srgb_oetf(gs);
+            out[dst + 2] = srgb_oetf(bs);
+        }
+    }
+    (pw, ph, out)
+}
+
+/// Builds a downscaled 8-bit sRGB preview directly from a linear 32-bit float Bayer CFA plane.
+pub fn build_rgb8_preview_from_bayer_f32(
+    bayer: &[f32],
+    src_w: usize,
+    src_h: usize,
+    cfa_pattern: [u8; 4],
+    wb_gains: [f32; 3],
+    max_edge: u32,
+) -> (u32, u32, Vec<u8>) {
+    let bw = (src_w / 2).max(1);
+    let bh = (src_h / 2).max(1);
+    let max_e = max_edge.max(64) as usize;
+    let (pw, ph) = if bw.max(bh) <= max_e {
+        (bw, bh)
+    } else if bw >= bh {
+        (max_e, ((bh as f64 * max_e as f64) / bw as f64).round().max(1.0) as usize)
+    } else {
+        (((bw as f64 * max_e as f64) / bh as f64).round().max(1.0) as usize, max_e)
+    };
+
+    let srgb_oetf = |x: f32| -> u8 {
+        let c = x.clamp(0.0, 1.0);
+        let enc = if c <= 0.0031308 {
+            12.92 * c
+        } else {
+            1.055 * c.powf(1.0 / 2.4) - 0.055
+        };
+        (enc * 255.0 + 0.5).clamp(0.0, 255.0) as u8
+    };
+    let soft_roll = |v: f32| -> f32 {
+        let x = v.max(0.0);
+        if x <= 0.65 {
+            x
+        } else {
+            let ex = x - 0.65;
+            0.65 + 0.35 * (ex / (0.35 + ex))
+        }
+    };
+
+    let mut out = vec![0_u8; pw * ph * 3];
+    for py in 0..ph {
+        let cy = ((py * bh) / ph).min(bh - 1) * 2;
+        let cy1 = (cy + 1).min(src_h - 1);
+        for px in 0..pw {
+            let cx = ((px * bw) / pw).min(bw - 1) * 2;
+            let cx1 = (cx + 1).min(src_w - 1);
+            let samples = [
+                bayer[cy * src_w + cx],
+                bayer[cy * src_w + cx1],
+                bayer[cy1 * src_w + cx],
+                bayer[cy1 * src_w + cx1],
+            ];
+            let mut rgb = [0.0_f32; 3];
+            let mut cnt = [0.0_f32; 3];
+            for i in 0..4 {
+                let ch = (cfa_pattern[i] as usize).min(2);
+                let v = if samples[i].is_finite() { samples[i].max(0.0) } else { 0.0 };
+                rgb[ch] += v;
+                cnt[ch] += 1.0;
+            }
+            for c in 0..3 {
+                if cnt[c] > 0.0 {
+                    rgb[c] = (rgb[c] / cnt[c]) * wb_gains[c];
+                }
+            }
+            let dst = (py * pw + px) * 3;
+            out[dst] = srgb_oetf(soft_roll(rgb[0]));
+            out[dst + 1] = srgb_oetf(soft_roll(rgb[1]));
+            out[dst + 2] = srgb_oetf(soft_roll(rgb[2]));
+        }
+    }
+    (pw as u32, ph as u32, out)
+}
+
 pub fn write_bayer_float32_rec2020_dng_with_meta(
     output_path: &Path,
     width: u32,
@@ -752,6 +912,13 @@ pub fn write_bayer_float32_rec2020_dng_with_meta(
         Extra { typ: u16, count: u32, data: Vec<u8> },
     }
 
+    // Generate an 8-bit sRGB preview for IFD0 (NewSubfileType = 1) so Windows Explorer,
+    // Android Gallery, and file managers display a crisp thumbnail for 32-bit float .pmdng files,
+    // while the full-resolution 32-bit IEEE float RGGB CFA resides in SubIFD (tag 0x014A).
+    let (prev_w, prev_h, prev_rgb8) =
+        build_rgb8_preview_from_linear_rec2020(linear_rec2020, out_w, out_h, 512);
+    let prev_byte_count = prev_rgb8.len() as u32;
+
     let mut tags: Vec<(u16, TagVal)> = Vec::with_capacity(32);
     let push_ascii = |tags: &mut Vec<(u16, TagVal)>, tag: u16, s: &str| {
         let mut b = s.as_bytes().to_vec();
@@ -767,17 +934,11 @@ pub fn write_bayer_float32_rec2020_dng_with_meta(
     };
 
     let pixel_bytes_u64 = (out_w as u64) * (out_h as u64) * 4;
-    if pixel_bytes_u64 > u32::MAX as u64 - 4096 {
+    if pixel_bytes_u64 > u32::MAX as u64 - 4096 - (prev_byte_count as u64) {
         return Err(CoreError::Io("bayer float32 pmdng exceeds 4GB Classic TIFF limit".into()));
     }
     let pixel_byte_count = pixel_bytes_u64 as u32;
 
-    tags.push((0x00FE, TagVal::InlineU32(0))); // NewSubfileType = Full resolution
-    tags.push((0x0100, TagVal::InlineU32(out_w)));
-    tags.push((0x0101, TagVal::InlineU32(out_h)));
-    tags.push((0x0102, TagVal::InlineU16(32))); // BitsPerSample = 32 (single-channel CFA)
-    tags.push((0x0103, TagVal::InlineU16(1))); // Compression = Uncompressed
-    tags.push((0x0106, TagVal::InlineU16(32803))); // PhotometricInterpretation = CFA
     let make_str = exif_meta
         .and_then(|m| m.make.as_deref())
         .filter(|v| !v.trim().is_empty())
@@ -796,27 +957,34 @@ pub fn write_bayer_float32_rec2020_dng_with_meta(
         "Photon Meteor Double Exposure".to_string()
     };
 
+    // IFD0: 8-bit RGB preview + DNG color/matrix/version + Orientation + ExifIFD + SubIFDs
+    tags.push((0x00FE, TagVal::InlineU32(1))); // NewSubfileType = Reduced-resolution preview
+    tags.push((0x0100, TagVal::InlineU32(prev_w)));
+    tags.push((0x0101, TagVal::InlineU32(prev_h)));
+    {
+        let mut bps = Vec::with_capacity(6);
+        for _ in 0..3 {
+            bps.extend_from_slice(&8_u16.to_le_bytes());
+        }
+        tags.push((0x0102, TagVal::Extra { typ: 3, count: 3, data: bps })); // BitsPerSample = [8,8,8]
+    }
+    tags.push((0x0103, TagVal::InlineU16(1))); // Compression = Uncompressed
+    tags.push((0x0106, TagVal::InlineU16(2))); // PhotometricInterpretation = RGB
     push_ascii(&mut tags, 0x010F, make_str);
     push_ascii(&mut tags, 0x0110, model_str);
-    let strip_offset_tag_idx = tags.len();
+    let prev_strip_offset_tag_idx = tags.len();
     tags.push((0x0111, TagVal::InlineU32(0))); // StripOffsets (patched below)
     tags.push((0x0112, TagVal::InlineU16(1))); // Orientation = Normal
-    tags.push((0x0115, TagVal::InlineU16(1))); // SamplesPerPixel = 1
-    tags.push((0x0116, TagVal::InlineU32(out_h))); // RowsPerStrip = out_h
-    tags.push((0x0117, TagVal::InlineU32(pixel_byte_count))); // StripByteCounts
+    tags.push((0x0115, TagVal::InlineU16(3))); // SamplesPerPixel = 3
+    tags.push((0x0116, TagVal::InlineU32(prev_h))); // RowsPerStrip = prev_h
+    tags.push((0x0117, TagVal::InlineU32(prev_byte_count))); // StripByteCounts
     tags.push((0x011C, TagVal::InlineU16(1))); // PlanarConfiguration = Chunky
     push_ascii(&mut tags, 0x0131, software_str);
     if let Some(dt) = exif_meta.and_then(|m| m.date_time.as_deref()).filter(|v| !v.trim().is_empty()) {
         push_ascii(&mut tags, 0x0132, dt);
     }
-    tags.push((0x0153, TagVal::InlineU16(3))); // SampleFormat = IEEE Floating Point
-    {
-        let mut dim = Vec::with_capacity(4);
-        dim.extend_from_slice(&2_u16.to_le_bytes());
-        dim.extend_from_slice(&2_u16.to_le_bytes());
-        tags.push((0x828D, TagVal::Extra { typ: 3, count: 2, data: dim })); // CFARepeatPatternDim = [2, 2]
-    }
-    tags.push((0x828E, TagVal::InlineBytes4([0, 1, 1, 2]))); // CFAPattern = RGGB
+    let sub_ifd_tag_idx = tags.len();
+    tags.push((0x014A, TagVal::InlineU32(0))); // SubIFDs pointer to full-res float32 CFA (patched below)
 
     // Optional Exif Sub-IFD (tag 0x8769) carrying camera exposure/optics metadata
     let mut exif_tags: Vec<(u16, TagVal)> = Vec::new();
@@ -864,39 +1032,6 @@ pub fn write_bayer_float32_rec2020_dng_with_meta(
     tags.push((0xC612, TagVal::InlineBytes4([1, 4, 0, 0]))); // DNGVersion 1.4.0.0
     tags.push((0xC613, TagVal::InlineBytes4([1, 4, 0, 0]))); // DNGBackwardVersion 1.4.0.0
     push_ascii(&mut tags, 0xC614, &unique_model_str);
-    tags.push((0xC616, TagVal::Extra { typ: 1, count: 3, data: vec![0, 1, 2] })); // CFAPlaneColor = RGB
-    tags.push((0xC617, TagVal::InlineU16(1))); // CFALayout = Rectangular
-    {
-        let mut bl = Vec::with_capacity(8);
-        bl.extend_from_slice(&0_u32.to_le_bytes());
-        bl.extend_from_slice(&1_u32.to_le_bytes());
-        tags.push((0xC61A, TagVal::Extra { typ: 5, count: 1, data: bl })); // BlackLevel = 0
-    }
-    tags.push((0xC61D, TagVal::InlineU32(1))); // WhiteLevel = 1
-    {
-        let mut ds = Vec::with_capacity(16);
-        for _ in 0..2 {
-            ds.extend_from_slice(&1_u32.to_le_bytes());
-            ds.extend_from_slice(&1_u32.to_le_bytes());
-        }
-        tags.push((0xC61E, TagVal::Extra { typ: 5, count: 2, data: ds })); // DefaultScale = [1, 1]
-    }
-    {
-        let mut dco = Vec::with_capacity(16);
-        for _ in 0..2 {
-            dco.extend_from_slice(&0_u32.to_le_bytes());
-            dco.extend_from_slice(&1_u32.to_le_bytes());
-        }
-        tags.push((0xC61F, TagVal::Extra { typ: 5, count: 2, data: dco })); // DefaultCropOrigin = [0, 0]
-    }
-    {
-        let mut dcs = Vec::with_capacity(16);
-        dcs.extend_from_slice(&out_w.to_le_bytes());
-        dcs.extend_from_slice(&1_u32.to_le_bytes());
-        dcs.extend_from_slice(&out_h.to_le_bytes());
-        dcs.extend_from_slice(&1_u32.to_le_bytes());
-        tags.push((0xC620, TagVal::Extra { typ: 5, count: 2, data: dcs })); // DefaultCropSize = [out_w, out_h]
-    }
     {
         let mut cm = Vec::with_capacity(72);
         for &v in &COLOR_MATRIX_1 {
@@ -922,16 +1057,109 @@ pub fn write_bayer_float32_rec2020_dng_with_meta(
         tags.push((0xC62A, TagVal::Extra { typ: 10, count: 1, data: be })); // BaselineExposure
     }
     tags.push((0xC65A, TagVal::InlineU16(21))); // CalibrationIlluminant1 = D65
+    debug_assert!(tags.windows(2).all(|w| w[0].0 < w[1].0));
+
+    // SubIFD: Full-resolution 32-bit IEEE float RGGB Bayer CFA
+    let mut sub_tags: Vec<(u16, TagVal)> = Vec::with_capacity(24);
+    sub_tags.push((0x00FE, TagVal::InlineU32(0))); // NewSubfileType = Full resolution
+    sub_tags.push((0x0100, TagVal::InlineU32(out_w)));
+    sub_tags.push((0x0101, TagVal::InlineU32(out_h)));
+    sub_tags.push((0x0102, TagVal::InlineU16(32))); // BitsPerSample = 32
+    sub_tags.push((0x0103, TagVal::InlineU16(1))); // Compression = Uncompressed
+    sub_tags.push((0x0106, TagVal::InlineU16(32803))); // PhotometricInterpretation = CFA
+    let raw_strip_offset_tag_idx = sub_tags.len();
+    sub_tags.push((0x0111, TagVal::InlineU32(0))); // StripOffsets (patched below)
+    sub_tags.push((0x0115, TagVal::InlineU16(1))); // SamplesPerPixel = 1
+    sub_tags.push((0x0116, TagVal::InlineU32(out_h))); // RowsPerStrip = out_h
+    sub_tags.push((0x0117, TagVal::InlineU32(pixel_byte_count))); // StripByteCounts
+    sub_tags.push((0x011C, TagVal::InlineU16(1))); // PlanarConfiguration = Chunky
+    sub_tags.push((0x0153, TagVal::InlineU16(3))); // SampleFormat = IEEE Floating Point
+    {
+        let mut dim = Vec::with_capacity(4);
+        dim.extend_from_slice(&2_u16.to_le_bytes());
+        dim.extend_from_slice(&2_u16.to_le_bytes());
+        sub_tags.push((0x828D, TagVal::Extra { typ: 3, count: 2, data: dim })); // CFARepeatPatternDim = [2, 2]
+    }
+    sub_tags.push((0x828E, TagVal::InlineBytes4([0, 1, 1, 2]))); // CFAPattern = RGGB
+    sub_tags.push((0xC616, TagVal::Extra { typ: 1, count: 3, data: vec![0, 1, 2] })); // CFAPlaneColor = RGB
+    sub_tags.push((0xC617, TagVal::InlineU16(1))); // CFALayout = Rectangular
+    {
+        let mut bl = Vec::with_capacity(8);
+        bl.extend_from_slice(&0_u32.to_le_bytes());
+        bl.extend_from_slice(&1_u32.to_le_bytes());
+        sub_tags.push((0xC61A, TagVal::Extra { typ: 5, count: 1, data: bl })); // BlackLevel = 0
+    }
+    sub_tags.push((0xC61D, TagVal::InlineU32(1))); // WhiteLevel = 1
+    {
+        let mut ds = Vec::with_capacity(16);
+        for _ in 0..2 {
+            ds.extend_from_slice(&1_u32.to_le_bytes());
+            ds.extend_from_slice(&1_u32.to_le_bytes());
+        }
+        sub_tags.push((0xC61E, TagVal::Extra { typ: 5, count: 2, data: ds })); // DefaultScale = [1, 1]
+    }
+    {
+        let mut dco = Vec::with_capacity(16);
+        for _ in 0..2 {
+            dco.extend_from_slice(&0_u32.to_le_bytes());
+            dco.extend_from_slice(&1_u32.to_le_bytes());
+        }
+        sub_tags.push((0xC61F, TagVal::Extra { typ: 5, count: 2, data: dco })); // DefaultCropOrigin = [0, 0]
+    }
+    {
+        let mut dcs = Vec::with_capacity(16);
+        dcs.extend_from_slice(&out_w.to_le_bytes());
+        dcs.extend_from_slice(&1_u32.to_le_bytes());
+        dcs.extend_from_slice(&out_h.to_le_bytes());
+        dcs.extend_from_slice(&1_u32.to_le_bytes());
+        sub_tags.push((0xC620, TagVal::Extra { typ: 5, count: 2, data: dcs })); // DefaultCropSize = [out_w, out_h]
+    }
     {
         let mut aa = Vec::with_capacity(16);
         aa.extend_from_slice(&0_u32.to_le_bytes());
         aa.extend_from_slice(&0_u32.to_le_bytes());
         aa.extend_from_slice(&out_h.to_le_bytes());
         aa.extend_from_slice(&out_w.to_le_bytes());
-        tags.push((0xC68D, TagVal::Extra { typ: 4, count: 4, data: aa })); // ActiveArea = [0, 0, out_h, out_w]
+        sub_tags.push((0xC68D, TagVal::Extra { typ: 4, count: 4, data: aa })); // ActiveArea = [0, 0, out_h, out_w]
     }
+    debug_assert!(sub_tags.windows(2).all(|w| w[0].0 < w[1].0));
 
-    debug_assert!(tags.windows(2).all(|w| w[0].0 < w[1].0));
+    let write_ifd_entries = |buf: &mut Vec<u8>, items: &[(u16, TagVal)], offs: &[u32]| {
+        buf.extend_from_slice(&(items.len() as u16).to_le_bytes());
+        for (i, (tag_id, val)) in items.iter().enumerate() {
+            buf.extend_from_slice(&tag_id.to_le_bytes());
+            match val {
+                TagVal::InlineU16(v) => {
+                    buf.extend_from_slice(&3_u16.to_le_bytes());
+                    buf.extend_from_slice(&1_u32.to_le_bytes());
+                    buf.extend_from_slice(&v.to_le_bytes());
+                    buf.extend_from_slice(&0_u16.to_le_bytes());
+                }
+                TagVal::InlineU32(v) => {
+                    buf.extend_from_slice(&4_u16.to_le_bytes());
+                    buf.extend_from_slice(&1_u32.to_le_bytes());
+                    buf.extend_from_slice(&v.to_le_bytes());
+                }
+                TagVal::InlineBytes4(b) => {
+                    buf.extend_from_slice(&1_u16.to_le_bytes());
+                    buf.extend_from_slice(&4_u32.to_le_bytes());
+                    buf.extend_from_slice(b);
+                }
+                TagVal::Extra { typ, count, data } => {
+                    buf.extend_from_slice(&typ.to_le_bytes());
+                    buf.extend_from_slice(&count.to_le_bytes());
+                    if data.len() <= 4 {
+                        let mut inline = [0_u8; 4];
+                        inline[..data.len()].copy_from_slice(data);
+                        buf.extend_from_slice(&inline);
+                    } else {
+                        buf.extend_from_slice(&offs[i].to_le_bytes());
+                    }
+                }
+            }
+        }
+        buf.extend_from_slice(&0_u32.to_le_bytes());
+    };
 
     let ifd_offset: u32 = 8;
     let ifd_size: u32 = 2 + (tags.len() as u32) * 12 + 4;
@@ -950,6 +1178,7 @@ pub fn write_bayer_float32_rec2020_dng_with_meta(
             }
         }
     }
+
     // Serialize optional Exif Sub-IFD right after IFD0 extra data
     if let Some(eidx) = exif_ifd_tag_idx {
         while (extra_base + extra_buf.len() as u32) % 4 != 0 {
@@ -973,48 +1202,45 @@ pub fn write_bayer_float32_rec2020_dng_with_meta(
                 }
             }
         }
-        extra_buf.extend_from_slice(&(exif_tags.len() as u16).to_le_bytes());
-        for (i, (tag_id, val)) in exif_tags.iter().enumerate() {
-            extra_buf.extend_from_slice(&tag_id.to_le_bytes());
-            match val {
-                TagVal::InlineU16(v) => {
-                    extra_buf.extend_from_slice(&3_u16.to_le_bytes());
-                    extra_buf.extend_from_slice(&1_u32.to_le_bytes());
-                    extra_buf.extend_from_slice(&v.to_le_bytes());
-                    extra_buf.extend_from_slice(&0_u16.to_le_bytes());
-                }
-                TagVal::InlineU32(v) => {
-                    extra_buf.extend_from_slice(&4_u16.to_le_bytes());
-                    extra_buf.extend_from_slice(&1_u32.to_le_bytes());
-                    extra_buf.extend_from_slice(&v.to_le_bytes());
-                }
-                TagVal::InlineBytes4(b) => {
-                    extra_buf.extend_from_slice(&1_u16.to_le_bytes());
-                    extra_buf.extend_from_slice(&4_u32.to_le_bytes());
-                    extra_buf.extend_from_slice(b);
-                }
-                TagVal::Extra { typ, count, data } => {
-                    extra_buf.extend_from_slice(&typ.to_le_bytes());
-                    extra_buf.extend_from_slice(&count.to_le_bytes());
-                    if data.len() <= 4 {
-                        let mut inline = [0_u8; 4];
-                        inline[..data.len()].copy_from_slice(data);
-                        extra_buf.extend_from_slice(&inline);
-                    } else {
-                        extra_buf.extend_from_slice(&exif_entry_offsets[i].to_le_bytes());
-                    }
-                }
-            }
-        }
-        extra_buf.extend_from_slice(&0_u32.to_le_bytes());
+        write_ifd_entries(&mut extra_buf, &exif_tags, &exif_entry_offsets);
         extra_buf.extend_from_slice(&exif_extra_buf);
     }
 
-    while (extra_base + extra_buf.len() as u32) % 16 != 0 {
+    // Reserve space for SubIFD + SubIFD extra data, then compute preview & raw strip offsets
+    while (extra_base + extra_buf.len() as u32) % 4 != 0 {
         extra_buf.push(0);
     }
-    let pixel_offset = extra_base + extra_buf.len() as u32;
-    tags[strip_offset_tag_idx].1 = TagVal::InlineU32(pixel_offset);
+    let sub_ifd_offset = extra_base + extra_buf.len() as u32;
+    tags[sub_ifd_tag_idx].1 = TagVal::InlineU32(sub_ifd_offset);
+
+    let sub_ifd_size: u32 = 2 + (sub_tags.len() as u32) * 12 + 4;
+    let sub_extra_base = sub_ifd_offset + sub_ifd_size;
+    let mut sub_extra_buf: Vec<u8> = Vec::new();
+    let mut sub_entry_offsets: Vec<u32> = vec![0; sub_tags.len()];
+    for (i, (_, val)) in sub_tags.iter().enumerate() {
+        if let TagVal::Extra { data, .. } = val {
+            if data.len() > 4 {
+                while (sub_extra_base + sub_extra_buf.len() as u32) % 4 != 0 {
+                    sub_extra_buf.push(0);
+                }
+                sub_entry_offsets[i] = sub_extra_base + sub_extra_buf.len() as u32;
+                sub_extra_buf.extend_from_slice(data);
+            }
+        }
+    }
+    while (sub_extra_base + sub_extra_buf.len() as u32) % 4 != 0 {
+        sub_extra_buf.push(0);
+    }
+    let prev_strip_offset = sub_extra_base + sub_extra_buf.len() as u32;
+    tags[prev_strip_offset_tag_idx].1 = TagVal::InlineU32(prev_strip_offset);
+
+    let mut raw_strip_offset = prev_strip_offset + prev_byte_count;
+    let pad_before_raw = ((16 - (raw_strip_offset % 16)) % 16) as usize;
+    raw_strip_offset += pad_before_raw as u32;
+    sub_tags[raw_strip_offset_tag_idx].1 = TagVal::InlineU32(raw_strip_offset);
+
+    write_ifd_entries(&mut extra_buf, &sub_tags, &sub_entry_offsets);
+    extra_buf.extend_from_slice(&sub_extra_buf);
 
     if let Some(parent) = output_path.parent() {
         if !parent.as_os_str().is_empty() {
@@ -1026,47 +1252,19 @@ pub fn write_bayer_float32_rec2020_dng_with_meta(
         .map_err(|e| CoreError::Io(format!("create {} failed: {e}", output_path.display())))?;
     let mut writer = BufWriter::with_capacity(1024 * 1024, file);
 
-    // TIFF Header
-    writer.write_all(b"II").map_err(|e| CoreError::Io(e.to_string()))?;
-    writer.write_all(&42_u16.to_le_bytes()).map_err(|e| CoreError::Io(e.to_string()))?;
-    writer.write_all(&ifd_offset.to_le_bytes()).map_err(|e| CoreError::Io(e.to_string()))?;
+    // TIFF Header + IFD0 + extra_buf (ExifIFD + SubIFD)
+    let mut header_and_ifd0: Vec<u8> = Vec::with_capacity((ifd_offset + ifd_size) as usize);
+    header_and_ifd0.extend_from_slice(b"II");
+    header_and_ifd0.extend_from_slice(&42_u16.to_le_bytes());
+    header_and_ifd0.extend_from_slice(&ifd_offset.to_le_bytes());
+    write_ifd_entries(&mut header_and_ifd0, &tags, &entry_offsets);
 
-    // IFD0
-    writer.write_all(&(tags.len() as u16).to_le_bytes()).map_err(|e| CoreError::Io(e.to_string()))?;
-    for (idx, (tag_id, val)) in tags.iter().enumerate() {
-        writer.write_all(&tag_id.to_le_bytes()).map_err(|e| CoreError::Io(e.to_string()))?;
-        match val {
-            TagVal::InlineU16(v) => {
-                writer.write_all(&3_u16.to_le_bytes()).map_err(|e| CoreError::Io(e.to_string()))?;
-                writer.write_all(&1_u32.to_le_bytes()).map_err(|e| CoreError::Io(e.to_string()))?;
-                writer.write_all(&v.to_le_bytes()).map_err(|e| CoreError::Io(e.to_string()))?;
-                writer.write_all(&0_u16.to_le_bytes()).map_err(|e| CoreError::Io(e.to_string()))?;
-            }
-            TagVal::InlineU32(v) => {
-                writer.write_all(&4_u16.to_le_bytes()).map_err(|e| CoreError::Io(e.to_string()))?;
-                writer.write_all(&1_u32.to_le_bytes()).map_err(|e| CoreError::Io(e.to_string()))?;
-                writer.write_all(&v.to_le_bytes()).map_err(|e| CoreError::Io(e.to_string()))?;
-            }
-            TagVal::InlineBytes4(b) => {
-                writer.write_all(&1_u16.to_le_bytes()).map_err(|e| CoreError::Io(e.to_string()))?;
-                writer.write_all(&4_u32.to_le_bytes()).map_err(|e| CoreError::Io(e.to_string()))?;
-                writer.write_all(b).map_err(|e| CoreError::Io(e.to_string()))?;
-            }
-            TagVal::Extra { typ, count, data } => {
-                writer.write_all(&typ.to_le_bytes()).map_err(|e| CoreError::Io(e.to_string()))?;
-                writer.write_all(&count.to_le_bytes()).map_err(|e| CoreError::Io(e.to_string()))?;
-                if data.len() <= 4 {
-                    let mut inline = [0_u8; 4];
-                    inline[..data.len()].copy_from_slice(data);
-                    writer.write_all(&inline).map_err(|e| CoreError::Io(e.to_string()))?;
-                } else {
-                    writer.write_all(&entry_offsets[idx].to_le_bytes()).map_err(|e| CoreError::Io(e.to_string()))?;
-                }
-            }
-        }
-    }
-    writer.write_all(&0_u32.to_le_bytes()).map_err(|e| CoreError::Io(e.to_string()))?;
+    writer.write_all(&header_and_ifd0).map_err(|e| CoreError::Io(e.to_string()))?;
     writer.write_all(&extra_buf).map_err(|e| CoreError::Io(e.to_string()))?;
+    writer.write_all(&prev_rgb8).map_err(|e| CoreError::Io(e.to_string()))?;
+    if pad_before_raw > 0 {
+        writer.write_all(&vec![0_u8; pad_before_raw]).map_err(|e| CoreError::Io(e.to_string()))?;
+    }
 
     // Stream RGGB Bayer mosaic rows as single-channel f32 LE normalized by 2^baseline_ev.
     let src_stride = width as usize;
@@ -1374,6 +1572,425 @@ pub fn write_linear_float32_rec2020_dng(
     Ok((baseline_ev, peak))
 }
 
+/// Writes a compliant Adobe DNG 1.4 32-bit IEEE float 3-channel LinearRaw `.pmdng` with an
+/// embedded IFD0 8-bit sRGB preview thumbnail and optional EXIF metadata, storing the full-res
+/// 3-channel Linear Rec.2020 float32 image in SubIFD (zero Bayer subsampling/zippering).
+pub fn write_linear_float32_rec2020_dng_with_meta(
+    output_path: &Path,
+    width: u32,
+    height: u32,
+    linear_rec2020: &[[f32; 3]],
+    exif_meta: Option<&PmdngExifMeta>,
+) -> Result<(u32, u32, f32, f32), CoreError> {
+    if width == 0 || height == 0 || linear_rec2020.len() != (width as usize) * (height as usize) {
+        return Err(CoreError::Io("invalid image dimensions for float32 linear pmdng".into()));
+    }
+
+    let peak = linear_rec2020
+        .par_iter()
+        .map(|p| {
+            let r = if p[0].is_finite() { p[0].max(0.0) } else { 0.0 };
+            let g = if p[1].is_finite() { p[1].max(0.0) } else { 0.0 };
+            let b = if p[2].is_finite() { p[2].max(0.0) } else { 0.0 };
+            r.max(g.max(b))
+        })
+        .reduce(|| 0.0_f32, f32::max);
+
+    let baseline_ev = if peak > 1.0 {
+        (peak.log2() * 4.0).ceil() * 0.25
+    } else {
+        0.0
+    };
+    let norm_div = baseline_ev.exp2();
+    let inv_norm = 1.0 / norm_div;
+
+    const COLOR_MATRIX_1: [f64; 9] = [
+        1.647338, -0.393567, -0.235996,
+        -0.665645, 1.491071, 0.148966,
+        0.044564, -0.078916, 0.903647,
+    ];
+
+    let pixel_byte_count: u32 = (width as u64)
+        .checked_mul(height as u64)
+        .and_then(|n| n.checked_mul(12))
+        .and_then(|n| u32::try_from(n).ok())
+        .ok_or_else(|| CoreError::Io("linear pmdng image too large for 32-bit TIFF".into()))?;
+
+    let (prev_w, prev_h, prev_rgb8) =
+        build_rgb8_preview_from_linear_rec2020(linear_rec2020, width, height, 512);
+    let prev_byte_count: u32 = prev_rgb8.len() as u32;
+
+    enum TagVal {
+        InlineU16(u16),
+        InlineU32(u32),
+        InlineBytes4([u8; 4]),
+        Extra { typ: u16, count: u32, data: Vec<u8> },
+    }
+
+    let push_ascii = |tags: &mut Vec<(u16, TagVal)>, id: u16, s: &str| {
+        let mut b = s.as_bytes().to_vec();
+        b.push(0);
+        tags.push((id, TagVal::Extra { typ: 2, count: b.len() as u32, data: b }));
+    };
+
+    let make_str = exif_meta
+        .and_then(|m| m.make.as_deref())
+        .filter(|v| !v.trim().is_empty())
+        .unwrap_or(PM_DOUBLE_EXPOSURE_MAKE);
+    let model_str = exif_meta
+        .and_then(|m| m.model.as_deref())
+        .filter(|v| !v.trim().is_empty())
+        .unwrap_or(PM_DOUBLE_EXPOSURE_MODEL);
+    let software_str = exif_meta
+        .and_then(|m| m.software.as_deref())
+        .filter(|v| !v.trim().is_empty())
+        .unwrap_or("Photon Meteor");
+    let unique_model_str = if model_str.starts_with(make_str) {
+        model_str.to_string()
+    } else {
+        format!("{make_str} {model_str}")
+    };
+
+    // IFD0: 8-bit sRGB preview + camera/DNG metadata + SubIFD pointer
+    let mut tags: Vec<(u16, TagVal)> = Vec::with_capacity(28);
+    tags.push((0x00FE, TagVal::InlineU32(1))); // NewSubfileType = Reduced-resolution preview
+    tags.push((0x0100, TagVal::InlineU32(prev_w)));
+    tags.push((0x0101, TagVal::InlineU32(prev_h)));
+    {
+        let mut bps = Vec::with_capacity(6);
+        for _ in 0..3 {
+            bps.extend_from_slice(&8_u16.to_le_bytes());
+        }
+        tags.push((0x0102, TagVal::Extra { typ: 3, count: 3, data: bps }));
+    }
+    tags.push((0x0103, TagVal::InlineU16(1))); // Compression = Uncompressed
+    tags.push((0x0106, TagVal::InlineU16(2))); // PhotometricInterpretation = RGB
+    push_ascii(&mut tags, 0x010F, make_str);
+    push_ascii(&mut tags, 0x0110, model_str);
+    let prev_strip_offset_tag_idx = tags.len();
+    tags.push((0x0111, TagVal::InlineU32(0))); // StripOffsets (patched below)
+    tags.push((0x0112, TagVal::InlineU16(1))); // Orientation = Normal
+    tags.push((0x0115, TagVal::InlineU16(3))); // SamplesPerPixel = 3
+    tags.push((0x0116, TagVal::InlineU32(prev_h)));
+    tags.push((0x0117, TagVal::InlineU32(prev_byte_count)));
+    tags.push((0x011C, TagVal::InlineU16(1))); // PlanarConfiguration = Chunky
+    push_ascii(&mut tags, 0x0131, software_str);
+    if let Some(dt) = exif_meta.and_then(|m| m.date_time.as_deref()).filter(|v| !v.trim().is_empty()) {
+        push_ascii(&mut tags, 0x0132, dt);
+    }
+    let sub_ifd_tag_idx = tags.len();
+    tags.push((0x014A, TagVal::InlineU32(0))); // SubIFDs pointer (patched below)
+
+    let mut exif_tags: Vec<(u16, TagVal)> = Vec::new();
+    if let Some(m) = exif_meta {
+        if let Some(et) = m.exposure_time_s.filter(|v| v.is_finite() && *v > 0.0) {
+            let (num, den): (u32, u32) = if et >= 1.0 {
+                ((et * 1000.0).round().clamp(1.0, u32::MAX as f64) as u32, 1000)
+            } else {
+                (1_000_000, ((1_000_000.0 / et).round().clamp(1.0, u32::MAX as f64)) as u32)
+            };
+            let mut b = Vec::with_capacity(8);
+            b.extend_from_slice(&num.to_le_bytes());
+            b.extend_from_slice(&den.to_le_bytes());
+            exif_tags.push((0x829A, TagVal::Extra { typ: 5, count: 1, data: b }));
+        }
+        if let Some(fn_val) = m.f_number.filter(|v| v.is_finite() && *v > 0.0) {
+            let mut b = Vec::with_capacity(8);
+            b.extend_from_slice(&((fn_val * 100.0).round().clamp(1.0, u32::MAX as f64) as u32).to_le_bytes());
+            b.extend_from_slice(&100_u32.to_le_bytes());
+            exif_tags.push((0x829D, TagVal::Extra { typ: 5, count: 1, data: b }));
+        }
+        if let Some(iso) = m.iso.filter(|&v| v > 0) {
+            exif_tags.push((0x8827, TagVal::InlineU16(iso.min(u16::MAX as u32) as u16)));
+        }
+        if let Some(dt) = m.date_time.as_deref().filter(|v| !v.trim().is_empty()) {
+            let mut b = dt.as_bytes().to_vec();
+            b.push(0);
+            exif_tags.push((0x9003, TagVal::Extra { typ: 2, count: b.len() as u32, data: b }));
+        }
+        if let Some(fl) = m.focal_length_mm.filter(|v| v.is_finite() && *v > 0.0) {
+            let mut b = Vec::with_capacity(8);
+            b.extend_from_slice(&((fl * 100.0).round().clamp(1.0, u32::MAX as f64) as u32).to_le_bytes());
+            b.extend_from_slice(&100_u32.to_le_bytes());
+            exif_tags.push((0x920A, TagVal::Extra { typ: 5, count: 1, data: b }));
+        }
+    }
+    let exif_ifd_tag_idx = if !exif_tags.is_empty() {
+        let idx = tags.len();
+        tags.push((0x8769, TagVal::InlineU32(0)));
+        Some(idx)
+    } else {
+        None
+    };
+
+    tags.push((0xC612, TagVal::InlineBytes4([1, 4, 0, 0])));
+    tags.push((0xC613, TagVal::InlineBytes4([1, 4, 0, 0])));
+    push_ascii(&mut tags, 0xC614, &unique_model_str);
+    {
+        let mut cm = Vec::with_capacity(72);
+        for &v in &COLOR_MATRIX_1 {
+            let num = (v * 10000.0).round() as i32;
+            cm.extend_from_slice(&num.to_le_bytes());
+            cm.extend_from_slice(&10000_i32.to_le_bytes());
+        }
+        tags.push((0xC621, TagVal::Extra { typ: 10, count: 9, data: cm }));
+    }
+    {
+        let mut asn = Vec::with_capacity(24);
+        for _ in 0..3 {
+            asn.extend_from_slice(&10000_u32.to_le_bytes());
+            asn.extend_from_slice(&10000_u32.to_le_bytes());
+        }
+        tags.push((0xC628, TagVal::Extra { typ: 5, count: 3, data: asn }));
+    }
+    {
+        let mut be = Vec::with_capacity(8);
+        let num = (baseline_ev as f64 * 10000.0).round() as i32;
+        be.extend_from_slice(&num.to_le_bytes());
+        be.extend_from_slice(&10000_i32.to_le_bytes());
+        tags.push((0xC62A, TagVal::Extra { typ: 10, count: 1, data: be }));
+    }
+    tags.push((0xC65A, TagVal::InlineU16(21))); // D65
+    debug_assert!(tags.windows(2).all(|w| w[0].0 < w[1].0));
+
+    // SubIFD: Full-resolution 32-bit IEEE float 3-channel LinearRaw
+    let mut sub_tags: Vec<(u16, TagVal)> = Vec::with_capacity(20);
+    sub_tags.push((0x00FE, TagVal::InlineU32(0))); // Full resolution
+    sub_tags.push((0x0100, TagVal::InlineU32(width)));
+    sub_tags.push((0x0101, TagVal::InlineU32(height)));
+    {
+        let mut bps = Vec::with_capacity(6);
+        for _ in 0..3 {
+            bps.extend_from_slice(&32_u16.to_le_bytes());
+        }
+        sub_tags.push((0x0102, TagVal::Extra { typ: 3, count: 3, data: bps }));
+    }
+    sub_tags.push((0x0103, TagVal::InlineU16(1))); // Uncompressed
+    sub_tags.push((0x0106, TagVal::InlineU16(34892))); // PhotometricInterpretation = LinearRaw
+    let raw_strip_offset_tag_idx = sub_tags.len();
+    sub_tags.push((0x0111, TagVal::InlineU32(0))); // StripOffsets (patched below)
+    sub_tags.push((0x0115, TagVal::InlineU16(3))); // SamplesPerPixel = 3
+    sub_tags.push((0x0116, TagVal::InlineU32(height)));
+    sub_tags.push((0x0117, TagVal::InlineU32(pixel_byte_count)));
+    sub_tags.push((0x011C, TagVal::InlineU16(1))); // Chunky
+    {
+        let mut sf = Vec::with_capacity(6);
+        for _ in 0..3 {
+            sf.extend_from_slice(&3_u16.to_le_bytes());
+        }
+        sub_tags.push((0x0153, TagVal::Extra { typ: 3, count: 3, data: sf })); // IEEE float
+    }
+    {
+        let mut bl = Vec::with_capacity(24);
+        for _ in 0..3 {
+            bl.extend_from_slice(&0_u32.to_le_bytes());
+            bl.extend_from_slice(&1_u32.to_le_bytes());
+        }
+        sub_tags.push((0xC61A, TagVal::Extra { typ: 5, count: 3, data: bl }));
+    }
+    {
+        let mut wl = Vec::with_capacity(12);
+        for _ in 0..3 {
+            wl.extend_from_slice(&1_u32.to_le_bytes());
+        }
+        sub_tags.push((0xC61D, TagVal::Extra { typ: 4, count: 3, data: wl }));
+    }
+    {
+        let mut ds = Vec::with_capacity(16);
+        for _ in 0..2 {
+            ds.extend_from_slice(&1_u32.to_le_bytes());
+            ds.extend_from_slice(&1_u32.to_le_bytes());
+        }
+        sub_tags.push((0xC61E, TagVal::Extra { typ: 5, count: 2, data: ds }));
+    }
+    {
+        let mut dco = Vec::with_capacity(16);
+        for _ in 0..2 {
+            dco.extend_from_slice(&0_u32.to_le_bytes());
+            dco.extend_from_slice(&1_u32.to_le_bytes());
+        }
+        sub_tags.push((0xC61F, TagVal::Extra { typ: 5, count: 2, data: dco }));
+    }
+    {
+        let mut dcs = Vec::with_capacity(16);
+        dcs.extend_from_slice(&width.to_le_bytes());
+        dcs.extend_from_slice(&1_u32.to_le_bytes());
+        dcs.extend_from_slice(&height.to_le_bytes());
+        dcs.extend_from_slice(&1_u32.to_le_bytes());
+        sub_tags.push((0xC620, TagVal::Extra { typ: 5, count: 2, data: dcs }));
+    }
+    {
+        let mut aa = Vec::with_capacity(16);
+        aa.extend_from_slice(&0_u32.to_le_bytes());
+        aa.extend_from_slice(&0_u32.to_le_bytes());
+        aa.extend_from_slice(&height.to_le_bytes());
+        aa.extend_from_slice(&width.to_le_bytes());
+        sub_tags.push((0xC68D, TagVal::Extra { typ: 4, count: 4, data: aa }));
+    }
+    debug_assert!(sub_tags.windows(2).all(|w| w[0].0 < w[1].0));
+
+    let write_ifd_entries = |buf: &mut Vec<u8>, items: &[(u16, TagVal)], offs: &[u32]| {
+        buf.extend_from_slice(&(items.len() as u16).to_le_bytes());
+        for (i, (tag_id, val)) in items.iter().enumerate() {
+            buf.extend_from_slice(&tag_id.to_le_bytes());
+            match val {
+                TagVal::InlineU16(v) => {
+                    buf.extend_from_slice(&3_u16.to_le_bytes());
+                    buf.extend_from_slice(&1_u32.to_le_bytes());
+                    buf.extend_from_slice(&v.to_le_bytes());
+                    buf.extend_from_slice(&0_u16.to_le_bytes());
+                }
+                TagVal::InlineU32(v) => {
+                    buf.extend_from_slice(&4_u16.to_le_bytes());
+                    buf.extend_from_slice(&1_u32.to_le_bytes());
+                    buf.extend_from_slice(&v.to_le_bytes());
+                }
+                TagVal::InlineBytes4(b) => {
+                    buf.extend_from_slice(&1_u16.to_le_bytes());
+                    buf.extend_from_slice(&4_u32.to_le_bytes());
+                    buf.extend_from_slice(b);
+                }
+                TagVal::Extra { typ, count, data } => {
+                    buf.extend_from_slice(&typ.to_le_bytes());
+                    buf.extend_from_slice(&count.to_le_bytes());
+                    if data.len() <= 4 {
+                        let mut inline = [0_u8; 4];
+                        inline[..data.len()].copy_from_slice(data);
+                        buf.extend_from_slice(&inline);
+                    } else {
+                        buf.extend_from_slice(&offs[i].to_le_bytes());
+                    }
+                }
+            }
+        }
+        buf.extend_from_slice(&0_u32.to_le_bytes());
+    };
+
+    let ifd_offset: u32 = 8;
+    let ifd_size: u32 = 2 + (tags.len() as u32) * 12 + 4;
+    let mut extra_buf: Vec<u8> = Vec::new();
+    let extra_base = ifd_offset + ifd_size;
+
+    let mut entry_offsets: Vec<u32> = vec![0; tags.len()];
+    for (idx, (_, val)) in tags.iter().enumerate() {
+        if let TagVal::Extra { data, .. } = val {
+            if data.len() > 4 {
+                while (extra_base + extra_buf.len() as u32) % 4 != 0 {
+                    extra_buf.push(0);
+                }
+                entry_offsets[idx] = extra_base + extra_buf.len() as u32;
+                extra_buf.extend_from_slice(data);
+            }
+        }
+    }
+
+    if let Some(eidx) = exif_ifd_tag_idx {
+        while (extra_base + extra_buf.len() as u32) % 4 != 0 {
+            extra_buf.push(0);
+        }
+        let exif_ifd_offset = extra_base + extra_buf.len() as u32;
+        tags[eidx].1 = TagVal::InlineU32(exif_ifd_offset);
+
+        let exif_ifd_size: u32 = 2 + (exif_tags.len() as u32) * 12 + 4;
+        let exif_extra_base = exif_ifd_offset + exif_ifd_size;
+        let mut exif_extra_buf: Vec<u8> = Vec::new();
+        let mut exif_entry_offsets: Vec<u32> = vec![0; exif_tags.len()];
+        for (i, (_, val)) in exif_tags.iter().enumerate() {
+            if let TagVal::Extra { data, .. } = val {
+                if data.len() > 4 {
+                    while (exif_extra_base + exif_extra_buf.len() as u32) % 4 != 0 {
+                        exif_extra_buf.push(0);
+                    }
+                    exif_entry_offsets[i] = exif_extra_base + exif_extra_buf.len() as u32;
+                    exif_extra_buf.extend_from_slice(data);
+                }
+            }
+        }
+        write_ifd_entries(&mut extra_buf, &exif_tags, &exif_entry_offsets);
+        extra_buf.extend_from_slice(&exif_extra_buf);
+    }
+
+    while (extra_base + extra_buf.len() as u32) % 4 != 0 {
+        extra_buf.push(0);
+    }
+    let sub_ifd_offset = extra_base + extra_buf.len() as u32;
+    tags[sub_ifd_tag_idx].1 = TagVal::InlineU32(sub_ifd_offset);
+
+    let sub_ifd_size: u32 = 2 + (sub_tags.len() as u32) * 12 + 4;
+    let sub_extra_base = sub_ifd_offset + sub_ifd_size;
+    let mut sub_extra_buf: Vec<u8> = Vec::new();
+    let mut sub_entry_offsets: Vec<u32> = vec![0; sub_tags.len()];
+    for (i, (_, val)) in sub_tags.iter().enumerate() {
+        if let TagVal::Extra { data, .. } = val {
+            if data.len() > 4 {
+                while (sub_extra_base + sub_extra_buf.len() as u32) % 4 != 0 {
+                    sub_extra_buf.push(0);
+                }
+                sub_entry_offsets[i] = sub_extra_base + sub_extra_buf.len() as u32;
+                sub_extra_buf.extend_from_slice(data);
+            }
+        }
+    }
+    while (sub_extra_base + sub_extra_buf.len() as u32) % 4 != 0 {
+        sub_extra_buf.push(0);
+    }
+    let prev_strip_offset = sub_extra_base + sub_extra_buf.len() as u32;
+    tags[prev_strip_offset_tag_idx].1 = TagVal::InlineU32(prev_strip_offset);
+
+    let mut raw_strip_offset = prev_strip_offset + prev_byte_count;
+    let pad_before_raw = ((16 - (raw_strip_offset % 16)) % 16) as usize;
+    raw_strip_offset += pad_before_raw as u32;
+    sub_tags[raw_strip_offset_tag_idx].1 = TagVal::InlineU32(raw_strip_offset);
+
+    write_ifd_entries(&mut extra_buf, &sub_tags, &sub_entry_offsets);
+    extra_buf.extend_from_slice(&sub_extra_buf);
+
+    if let Some(parent) = output_path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| CoreError::Io(format!("create output dir failed: {e}")))?;
+        }
+    }
+    let file = File::create(output_path)
+        .map_err(|e| CoreError::Io(format!("create {} failed: {e}", output_path.display())))?;
+    let mut writer = BufWriter::with_capacity(1024 * 1024, file);
+
+    let mut header_and_ifd0: Vec<u8> = Vec::with_capacity((ifd_offset + ifd_size) as usize);
+    header_and_ifd0.extend_from_slice(b"II");
+    header_and_ifd0.extend_from_slice(&42_u16.to_le_bytes());
+    header_and_ifd0.extend_from_slice(&ifd_offset.to_le_bytes());
+    write_ifd_entries(&mut header_and_ifd0, &tags, &entry_offsets);
+
+    writer.write_all(&header_and_ifd0).map_err(|e| CoreError::Io(e.to_string()))?;
+    writer.write_all(&extra_buf).map_err(|e| CoreError::Io(e.to_string()))?;
+    writer.write_all(&prev_rgb8).map_err(|e| CoreError::Io(e.to_string()))?;
+    if pad_before_raw > 0 {
+        writer.write_all(&vec![0_u8; pad_before_raw]).map_err(|e| CoreError::Io(e.to_string()))?;
+    }
+
+    let row_bytes_len = (width as usize) * 12;
+    let mut row_bytes = vec![0_u8; row_bytes_len];
+    for row in linear_rec2020.chunks_exact(width as usize) {
+        for (i, p) in row.iter().enumerate() {
+            let r = if p[0].is_finite() { (p[0].max(0.0) * inv_norm).clamp(0.0, 1.0) } else { 0.0 };
+            let g = if p[1].is_finite() { (p[1].max(0.0) * inv_norm).clamp(0.0, 1.0) } else { 0.0 };
+            let b = if p[2].is_finite() { (p[2].max(0.0) * inv_norm).clamp(0.0, 1.0) } else { 0.0 };
+            let off = i * 12;
+            row_bytes[off..off + 4].copy_from_slice(&r.to_le_bytes());
+            row_bytes[off + 4..off + 8].copy_from_slice(&g.to_le_bytes());
+            row_bytes[off + 8..off + 12].copy_from_slice(&b.to_le_bytes());
+        }
+        writer.write_all(&row_bytes).map_err(|e| CoreError::Io(e.to_string()))?;
+    }
+
+    let frame_count = exif_meta.and_then(|m| m.merged_frame_count).unwrap_or(1);
+    writer.write_all(b"PMHDRv3\0").map_err(|e| CoreError::Io(e.to_string()))?;
+    writer.write_all(&baseline_ev.to_le_bytes()).map_err(|e| CoreError::Io(e.to_string()))?;
+    writer.write_all(&frame_count.to_le_bytes()).map_err(|e| CoreError::Io(e.to_string()))?;
+    writer.flush().map_err(|e| CoreError::Io(e.to_string()))?;
+    Ok((width, height, baseline_ev, peak))
+}
+
 /// Fast lossless decoder for Photon Meteor 32-bit IEEE float 3-channel LinearRaw Rec.2020 `.pmdng`.
 /// Restores `BaselineExposure` directly without any highlight clipping so >1.0 HDR energy survives
 /// editing and repeated double-exposure merges.
@@ -1412,6 +2029,7 @@ pub(crate) fn try_decode_pm_linear_float32_dng(
     let mut make_entry: Option<(u32, [u8; 4])> = None;
     let mut model_entry: Option<(u32, [u8; 4])> = None;
     let mut baseline_ev_entry: Option<(u32, [u8; 4])> = None;
+    let mut sub_ifd_off: Option<u64> = None;
 
     for chunk in entries_raw.chunks_exact(12) {
         let tag = u16::from_le_bytes([chunk[0], chunk[1]]);
@@ -1432,9 +2050,56 @@ pub(crate) fn try_decode_pm_linear_float32_dng(
             0x0115 => samples_per_pixel = val_u16,
             0x0117 if cnt == 1 => strip_byte_count = val_u32 as u64,
             0x011C => planar_config = val_u16,
+            0x014A if cnt == 1 && val_u32 > 0 => sub_ifd_off = Some(val_u32 as u64),
             0x0153 => sf_entry = Some((typ, cnt, val_bytes)),
             0xC62A if typ == 10 && cnt == 1 => baseline_ev_entry = Some((cnt, val_bytes)),
             _ => {}
+        }
+    }
+
+    // If IFD0 holds an 8-bit preview thumbnail, follow SubIFD for the full-res 3-ch LinearRaw image.
+    if photometric != 34892 {
+        if let Some(sub_off) = sub_ifd_off {
+            file.seek(SeekFrom::Start(sub_off)).ok()?;
+            let mut sub_cnt_buf = [0_u8; 2];
+            file.read_exact(&mut sub_cnt_buf).ok()?;
+            let sub_count = u16::from_le_bytes(sub_cnt_buf) as usize;
+            if sub_count == 0 || sub_count > 256 {
+                return None;
+            }
+            let mut sub_raw = vec![0_u8; sub_count * 12];
+            file.read_exact(&mut sub_raw).ok()?;
+            width = 0;
+            height = 0;
+            compression = 0;
+            photometric = 0;
+            samples_per_pixel = 0;
+            planar_config = 1;
+            strip_offset = 0;
+            strip_byte_count = 0;
+            bps_entry = None;
+            sf_entry = None;
+            for chunk in sub_raw.chunks_exact(12) {
+                let tag = u16::from_le_bytes([chunk[0], chunk[1]]);
+                let typ = u16::from_le_bytes([chunk[2], chunk[3]]);
+                let cnt = u32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]);
+                let val_bytes = [chunk[8], chunk[9], chunk[10], chunk[11]];
+                let val_u16 = u16::from_le_bytes([chunk[8], chunk[9]]);
+                let val_u32 = u32::from_le_bytes(val_bytes);
+                match tag {
+                    0x0100 => width = if typ == 3 { val_u16 as u32 } else { val_u32 },
+                    0x0101 => height = if typ == 3 { val_u16 as u32 } else { val_u32 },
+                    0x0102 => bps_entry = Some((typ, cnt, val_bytes)),
+                    0x0103 => compression = val_u16,
+                    0x0106 => photometric = val_u16,
+                    0x0111 if cnt == 1 => strip_offset = val_u32 as u64,
+                    0x0115 => samples_per_pixel = val_u16,
+                    0x0117 if cnt == 1 => strip_byte_count = val_u32 as u64,
+                    0x011C => planar_config = val_u16,
+                    0x0153 => sf_entry = Some((typ, cnt, val_bytes)),
+                    _ => {}
+                }
+            }
         }
     }
 
@@ -1538,42 +2203,68 @@ pub(crate) fn try_decode_pm_linear_float32_dng(
             let scale = limit as f32 / eff_long as f32;
             let nw = (eff_w as f32 * scale).round().max(1.0) as u32;
             let nh = (eff_h as f32 * scale).round().max(1.0) as u32;
-            let mut row_buf = vec![0_u8; row_stride as usize];
+            // Bilinear row-pair downsampling in linear Rec.2020: keeps RAM tiny (2 row buffers)
+            // while preserving smooth anti-aliased diagonal edges at all preview sizes.
+            let mut row_buf0 = vec![0_u8; row_stride as usize];
+            let mut row_buf1 = vec![0_u8; row_stride as usize];
+            let mut cached_y0: Option<u32> = None;
+            let mut cached_y1: Option<u32> = None;
+            let read_px = |buf: &[u8], sx: usize| -> [f32; 3] {
+                let off = sx * 12;
+                let r = f32::from_le_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]]);
+                let g = f32::from_le_bytes([buf[off + 4], buf[off + 5], buf[off + 6], buf[off + 7]]);
+                let b = f32::from_le_bytes([buf[off + 8], buf[off + 9], buf[off + 10], buf[off + 11]]);
+                [
+                    if r.is_finite() { r.max(0.0) } else { 0.0 },
+                    if g.is_finite() { g.max(0.0) } else { 0.0 },
+                    if b.is_finite() { b.max(0.0) } else { 0.0 },
+                ]
+            };
             let mut out = vec![[0.0_f32; 3]; (nw as usize) * (nh as usize)];
             for oy in 0..nh {
-                let sy = (((oy as f32 + 0.5) * height as f32 / nh as f32) as u32)
-                    .min(height - 1);
-                file.seek(SeekFrom::Start(strip_offset + sy as u64 * row_stride))
-                    .ok()?;
-                file.read_exact(&mut row_buf).ok()?;
+                let fy = ((oy as f32 + 0.5) * height as f32 / nh as f32 - 0.5)
+                    .clamp(0.0, (height - 1) as f32);
+                let sy0 = fy.floor() as u32;
+                let sy1 = (sy0 + 1).min(height - 1);
+                let wy = fy - sy0 as f32;
+                if cached_y0 != Some(sy0) {
+                    if cached_y1 == Some(sy0) {
+                        std::mem::swap(&mut row_buf0, &mut row_buf1);
+                        std::mem::swap(&mut cached_y0, &mut cached_y1);
+                    } else {
+                        file.seek(SeekFrom::Start(strip_offset + sy0 as u64 * row_stride))
+                            .ok()?;
+                        file.read_exact(&mut row_buf0).ok()?;
+                        cached_y0 = Some(sy0);
+                    }
+                }
+                if sy1 != sy0 && cached_y1 != Some(sy1) {
+                    file.seek(SeekFrom::Start(strip_offset + sy1 as u64 * row_stride))
+                        .ok()?;
+                    file.read_exact(&mut row_buf1).ok()?;
+                    cached_y1 = Some(sy1);
+                }
+                let r1_slice: &[u8] = if sy1 == sy0 { &row_buf0 } else { &row_buf1 };
                 let dst_row =
                     &mut out[(oy as usize) * (nw as usize)..(oy as usize + 1) * (nw as usize)];
                 for ox in 0..nw {
-                    let sx = (((ox as f32 + 0.5) * width as f32 / nw as f32) as u32)
-                        .min(width - 1) as usize;
-                    let off = sx * 12;
-                    let r = f32::from_le_bytes([
-                        row_buf[off],
-                        row_buf[off + 1],
-                        row_buf[off + 2],
-                        row_buf[off + 3],
-                    ]);
-                    let g = f32::from_le_bytes([
-                        row_buf[off + 4],
-                        row_buf[off + 5],
-                        row_buf[off + 6],
-                        row_buf[off + 7],
-                    ]);
-                    let b = f32::from_le_bytes([
-                        row_buf[off + 8],
-                        row_buf[off + 9],
-                        row_buf[off + 10],
-                        row_buf[off + 11],
-                    ]);
+                    let fx = ((ox as f32 + 0.5) * width as f32 / nw as f32 - 0.5)
+                        .clamp(0.0, (width - 1) as f32);
+                    let sx0 = fx.floor() as usize;
+                    let sx1 = (sx0 + 1).min((width - 1) as usize);
+                    let wx = fx - sx0 as f32;
+                    let p00 = read_px(&row_buf0, sx0);
+                    let p10 = read_px(&row_buf0, sx1);
+                    let p01 = read_px(r1_slice, sx0);
+                    let p11 = read_px(r1_slice, sx1);
+                    let w00 = (1.0 - wx) * (1.0 - wy);
+                    let w10 = wx * (1.0 - wy);
+                    let w01 = (1.0 - wx) * wy;
+                    let w11 = wx * wy;
                     dst_row[ox as usize] = [
-                        (if r.is_finite() { r.max(0.0) } else { 0.0 }) * gain,
-                        (if g.is_finite() { g.max(0.0) } else { 0.0 }) * gain,
-                        (if b.is_finite() { b.max(0.0) } else { 0.0 }) * gain,
+                        (p00[0] * w00 + p10[0] * w10 + p01[0] * w01 + p11[0] * w11) * gain,
+                        (p00[1] * w00 + p10[1] * w10 + p01[1] * w01 + p11[1] * w11) * gain,
+                        (p00[2] * w00 + p10[2] * w10 + p01[2] * w01 + p11[2] * w11) * gain,
                     ];
                 }
             }

@@ -59,8 +59,8 @@ bool DecodeHeicToPngWic(const std::string& src_utf8,
   if (FAILED(hr)) {
     if (err_out) {
       *err_out =
-          "Windows WIC could not decode HEIC/HEIF file. Please ensure "
-          "Microsoft HEIF Image Extensions are installed.";
+          "Windows WIC could not decode HEIC/HEIF/AVIF file. Please ensure "
+          "Microsoft HEIF Image Extensions (or AV1 Video Extension for AVIF) are installed.";
     }
     cleanup();
     return false;
@@ -107,13 +107,40 @@ bool DecodeHeicToPngWic(const std::string& src_utf8,
     PropVariantClear(&prop);
   }
 
+  // Preserve >8-bpc precision (e.g. 10-bit HIF / HEIC / AVIF) as 16-bit PNG when supported
+  WICPixelFormatGUID target_fmt = GUID_WICPixelFormat24bppBGR;
+  WICPixelFormatGUID src_fmt = {};
+  if (SUCCEEDED(oriented_src->GetPixelFormat(&src_fmt))) {
+    ComPtr<IWICComponentInfo> comp_info;
+    ComPtr<IWICPixelFormatInfo> fmt_info;
+    UINT bpp = 0, ch = 0;
+    if (SUCCEEDED(factory->CreateComponentInfo(src_fmt, &comp_info)) &&
+        SUCCEEDED(comp_info.As(&fmt_info)) &&
+        SUCCEEDED(fmt_info->GetBitsPerPixel(&bpp)) &&
+        SUCCEEDED(fmt_info->GetChannelCount(&ch)) &&
+        ch > 0 && (bpp / ch) > 8) {
+      target_fmt = GUID_WICPixelFormat48bppRGB;
+    }
+  }
+
   ComPtr<IWICFormatConverter> converter;
   hr = factory->CreateFormatConverter(&converter);
-  if (FAILED(hr) ||
-      FAILED(converter->Initialize(oriented_src.Get(), GUID_WICPixelFormat24bppBGR,
-                                   WICBitmapDitherTypeNone, nullptr, 0.0,
-                                   WICBitmapPaletteTypeCustom))) {
-    if (err_out) *err_out = "Failed to convert HEIC pixel format";
+  if (FAILED(hr)) {
+    if (err_out) *err_out = "Failed to create WIC format converter";
+    cleanup();
+    return false;
+  }
+  hr = converter->Initialize(oriented_src.Get(), target_fmt,
+                             WICBitmapDitherTypeNone, nullptr, 0.0,
+                             WICBitmapPaletteTypeCustom);
+  if (FAILED(hr) && target_fmt == GUID_WICPixelFormat48bppRGB) {
+    target_fmt = GUID_WICPixelFormat24bppBGR;
+    hr = converter->Initialize(oriented_src.Get(), target_fmt,
+                               WICBitmapDitherTypeNone, nullptr, 0.0,
+                               WICBitmapPaletteTypeCustom);
+  }
+  if (FAILED(hr)) {
+    if (err_out) *err_out = "Failed to convert HEIC/AVIF pixel format";
     cleanup();
     return false;
   }
@@ -145,8 +172,32 @@ bool DecodeHeicToPngWic(const std::string& src_utf8,
   UINT w = 0, h = 0;
   converter->GetSize(&w, &h);
   out_frame->SetSize(w, h);
-  WICPixelFormatGUID fmt = GUID_WICPixelFormat24bppBGR;
+  WICPixelFormatGUID fmt = target_fmt;
   out_frame->SetPixelFormat(&fmt);
+
+  // Best-effort copy of embedded ICC color context (e.g. Display P3 / Rec.2020) into the PNG
+  UINT cc_count = 0;
+  if (SUCCEEDED(frame->GetColorContexts(0, nullptr, &cc_count)) && cc_count > 0) {
+    UINT capped = cc_count > 4 ? 4 : cc_count;
+    std::vector<ComPtr<IWICColorContext>> cc_holders;
+    std::vector<IWICColorContext*> cc_ptrs;
+    cc_holders.reserve(capped);
+    cc_ptrs.reserve(capped);
+    for (UINT i = 0; i < capped; ++i) {
+      ComPtr<IWICColorContext> ctx;
+      if (SUCCEEDED(factory->CreateColorContext(&ctx))) {
+        cc_ptrs.push_back(ctx.Get());
+        cc_holders.push_back(std::move(ctx));
+      }
+    }
+    UINT actual = 0;
+    if (!cc_ptrs.empty() &&
+        SUCCEEDED(frame->GetColorContexts(static_cast<UINT>(cc_ptrs.size()),
+                                          cc_ptrs.data(), &actual)) &&
+        actual > 0) {
+      out_frame->SetColorContexts(actual, cc_ptrs.data());
+    }
+  }
 
   hr = out_frame->WriteSource(converter.Get(), nullptr);
   if (FAILED(hr) || FAILED(out_frame->Commit()) || FAILED(encoder->Commit())) {
@@ -217,6 +268,51 @@ bool FlutterWindow::OnCreate() {
           } else {
             result->Error("HEIC_DECODE_ERROR", err);
           }
+          return;
+        }
+        result->NotImplemented();
+      });
+
+
+  // Native Windows custom immersive titlebar control channel
+  static auto window_channel =
+      std::make_unique<flutter::MethodChannel<flutter::EncodableValue>>(
+          flutter_controller_->engine()->messenger(),
+          "com.photonmeteor/window",
+          &flutter::StandardMethodCodec::GetInstance());
+  HWND host_hwnd = GetHandle();
+  window_channel->SetMethodCallHandler(
+      [host_hwnd](const flutter::MethodCall<flutter::EncodableValue>& call,
+                  std::unique_ptr<flutter::MethodResult<flutter::EncodableValue>> result) {
+        if (!host_hwnd || !IsWindow(host_hwnd)) {
+          result->Error("NO_WINDOW", "Host HWND unavailable");
+          return;
+        }
+        const std::string& method = call.method_name();
+        if (method == "startDrag") {
+          ReleaseCapture();
+          PostMessage(host_hwnd, WM_NCLBUTTONDOWN, HTCAPTION, 0);
+          result->Success(flutter::EncodableValue(true));
+          return;
+        }
+        if (method == "minimize") {
+          ShowWindow(host_hwnd, SW_MINIMIZE);
+          result->Success(flutter::EncodableValue(true));
+          return;
+        }
+        if (method == "toggleMaximize") {
+          const bool was_max = IsZoomed(host_hwnd) != FALSE;
+          ShowWindow(host_hwnd, was_max ? SW_RESTORE : SW_MAXIMIZE);
+          result->Success(flutter::EncodableValue(!was_max));
+          return;
+        }
+        if (method == "isMaximized") {
+          result->Success(flutter::EncodableValue(IsZoomed(host_hwnd) != FALSE));
+          return;
+        }
+        if (method == "close") {
+          PostMessage(host_hwnd, WM_CLOSE, 0, 0);
+          result->Success(flutter::EncodableValue(true));
           return;
         }
         result->NotImplemented();

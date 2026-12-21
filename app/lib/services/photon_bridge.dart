@@ -180,6 +180,10 @@ class OpenedPhotoInfo {
     this.cameraMake,
     this.cameraModel,
     this.detectedColorSpace,
+    this.exposureTimeSec,
+    this.fNumber,
+    this.iso,
+    this.focalLengthMm,
     this.error,
   });
 
@@ -194,6 +198,10 @@ class OpenedPhotoInfo {
   final String? cameraMake;
   final String? cameraModel;
   final OutputColorSpace? detectedColorSpace;
+  final double? exposureTimeSec;
+  final double? fNumber;
+  final int? iso;
+  final double? focalLengthMm;
   final String? error;
 
   factory OpenedPhotoInfo.fromJson(Map<String, dynamic> json) {
@@ -210,6 +218,10 @@ class OpenedPhotoInfo {
       cameraMake: json['camera_make'] as String?,
       cameraModel: json['camera_model'] as String?,
       detectedColorSpace: csRaw != null ? OutputColorSpace.fromWire(csRaw) : null,
+      exposureTimeSec: (json['exposure_time_s'] as num?)?.toDouble(),
+      fNumber: (json['f_number'] as num?)?.toDouble(),
+      iso: (json['iso'] as num?)?.toInt(),
+      focalLengthMm: (json['focal_length_mm'] as num?)?.toDouble(),
       error: json['error'] as String?,
     );
   }
@@ -325,6 +337,7 @@ class PhotonBridge {
   _PhotonStringNoArgDart? _defaultDocFn;
   _PhotonStringOneArgDart? _validatePresetFn;
   _PhotonStringOneArgDart? _inspectImageFn;
+  _PhotonStringOneArgDart? _generateReferencePmdngFn;
   _PhotonOpenPhotoDart? _openPhotoFn;
   _PhotonRenderPreviewDart? _renderPreviewFn;
   _PhotonRenderViewportDart? _renderViewportFn;
@@ -405,6 +418,11 @@ class PhotonBridge {
       try {
         _inspectImageFn = _lib!
             .lookup<NativeFunction<_PhotonStringOneArgNative>>('photon_inspect_image_json')
+            .asFunction();
+      } catch (_) {}
+      try {
+        _generateReferencePmdngFn = _lib!
+            .lookup<NativeFunction<_PhotonStringOneArgNative>>('photon_generate_reference_pmdng')
             .asFunction();
       } catch (_) {}
       _openPhotoFn = _lib!
@@ -1421,6 +1439,25 @@ class PhotonBridge {
       calloc.free(outPtr);
     }
   }
+
+  /// Generates the 32-bit IEEE float Rec.2020 `.pmdng` reference chart at [outputPath].
+  bool generateReferencePmdng(String outputPath) {
+    _ensureLoaded();
+    final fn = _generateReferencePmdngFn;
+    if (fn == null || _freeStringFn == null) return false;
+    final ptr = outputPath.toNativeUtf8();
+    try {
+      final outPtr = fn(ptr);
+      final raw = _takeCString(outPtr);
+      final map = jsonDecode(raw) as Map<String, dynamic>;
+      return map['ok'] == true;
+    } catch (_) {
+      return false;
+    } finally {
+      calloc.free(ptr);
+    }
+  }
+
 }
 
 /// Persistent single-thread GPU worker Isolate.
@@ -1511,6 +1548,10 @@ class PhotonWorker {
       distortionSource: raw['distortion_source'] as String?,
       cameraMake: raw['camera_make'] as String?,
       cameraModel: raw['camera_model'] as String?,
+      exposureTimeSec: (raw['exposure_time_s'] as num?)?.toDouble(),
+      fNumber: (raw['f_number'] as num?)?.toDouble(),
+      iso: (raw['iso'] as num?)?.toInt(),
+      focalLengthMm: (raw['focal_length_mm'] as num?)?.toDouble(),
       detectedColorSpace: csRaw != null ? OutputColorSpace.fromWire(csRaw) : null,
       error: raw['error'] as String?,
     );
@@ -1937,6 +1978,10 @@ void _photonWorkerEntry(SendPort mainPort) {
             'distortion_source': info.distortionSource,
             'camera_make': info.cameraMake,
             'camera_model': info.cameraModel,
+            'exposure_time_s': info.exposureTimeSec,
+            'f_number': info.fNumber,
+            'iso': info.iso,
+            'focal_length_mm': info.focalLengthMm,
             'detected_color_space': info.detectedColorSpace?.wire,
             'error': info.error,
           };
@@ -2594,4 +2639,5 @@ class RenderScheduler {
     }
     return lastImage;
   }
+
 }

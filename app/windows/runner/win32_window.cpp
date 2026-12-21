@@ -218,6 +218,56 @@ Win32Window::MessageHandler(HWND hwnd,
                             WPARAM const wparam,
                             LPARAM const lparam) noexcept {
   switch (message) {
+    case WM_NCCALCSIZE: {
+      if (wparam == TRUE) {
+        auto* params = reinterpret_cast<NCCALCSIZE_PARAMS*>(lparam);
+        if (IsZoomed(hwnd) != FALSE) {
+          HMONITOR monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+          MONITORINFO mi = {};
+          mi.cbSize = sizeof(mi);
+          if (GetMonitorInfo(monitor, &mi) != FALSE) {
+            params->rgrc[0] = mi.rcWork;
+          }
+        }
+        return 0;
+      }
+      return 0;
+    }
+
+    case WM_GETMINMAXINFO: {
+      auto* mmi = reinterpret_cast<MINMAXINFO*>(lparam);
+      const UINT dpi = FlutterDesktopGetDpiForHWND(hwnd);
+      const double scale = dpi / 96.0;
+      mmi->ptMinTrackSize.x = static_cast<LONG>(640.0 * scale);
+      mmi->ptMinTrackSize.y = static_cast<LONG>(480.0 * scale);
+      return 0;
+    }
+
+    case WM_NCHITTEST: {
+      if (IsZoomed(hwnd) != FALSE) {
+        return HTCLIENT;
+      }
+      RECT wr = {};
+      GetWindowRect(hwnd, &wr);
+      const LONG x = static_cast<LONG>(static_cast<short>(LOWORD(lparam)));
+      const LONG y = static_cast<LONG>(static_cast<short>(HIWORD(lparam)));
+      const UINT dpi = FlutterDesktopGetDpiForHWND(hwnd);
+      const LONG border = std::max<LONG>(6, static_cast<LONG>(7.0 * (dpi / 96.0)));
+      const bool left = x < wr.left + border;
+      const bool right = x >= wr.right - border;
+      const bool top = y < wr.top + border;
+      const bool bottom = y >= wr.bottom - border;
+      if (top && left) return HTTOPLEFT;
+      if (top && right) return HTTOPRIGHT;
+      if (bottom && left) return HTBOTTOMLEFT;
+      if (bottom && right) return HTBOTTOMRIGHT;
+      if (top) return HTTOP;
+      if (bottom) return HTBOTTOM;
+      if (left) return HTLEFT;
+      if (right) return HTRIGHT;
+      return HTCLIENT;
+    }
+
     case WM_DESTROY:
       KillTimer(hwnd, kChildVisibilityWatchdogTimerId);
       child_watchdog_ticks_remaining_ = 0;
@@ -318,9 +368,58 @@ Win32Window* Win32Window::GetThisFromHandle(HWND const window) noexcept {
       GetWindowLongPtr(window, GWLP_USERDATA));
 }
 
+// static
+LRESULT CALLBACK Win32Window::ChildWndProc(HWND const window,
+                                           UINT const message,
+                                           WPARAM const wparam,
+                                           LPARAM const lparam) noexcept {
+  auto* self = reinterpret_cast<Win32Window*>(
+      GetPropW(window, L"PhotonMeteorWin32Parent"));
+  WNDPROC orig = self ? self->child_orig_wndproc_ : nullptr;
+  if (message == WM_NCHITTEST && self != nullptr &&
+      self->window_handle_ != nullptr &&
+      IsZoomed(self->window_handle_) == FALSE) {
+    RECT wr = {};
+    if (GetWindowRect(self->window_handle_, &wr) != FALSE) {
+      const LONG x = static_cast<LONG>(static_cast<short>(LOWORD(lparam)));
+      const LONG y = static_cast<LONG>(static_cast<short>(HIWORD(lparam)));
+      const UINT dpi = FlutterDesktopGetDpiForHWND(self->window_handle_);
+      const LONG border = std::max<LONG>(6, static_cast<LONG>(7.0 * (dpi / 96.0)));
+      if (x < wr.left + border || x >= wr.right - border ||
+          y < wr.top + border || y >= wr.bottom - border) {
+        return HTTRANSPARENT;
+      }
+    }
+  }
+  if (message == WM_NCDESTROY && self != nullptr) {
+    RemovePropW(window, L"PhotonMeteorWin32Parent");
+    if (orig != nullptr) {
+      SetWindowLongPtr(window, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(orig));
+    }
+    self->child_orig_wndproc_ = nullptr;
+  }
+  if (orig != nullptr) {
+    return CallWindowProc(orig, window, message, wparam, lparam);
+  }
+  return DefWindowProc(window, message, wparam, lparam);
+}
+
 void Win32Window::SetChildContent(HWND content) {
+  if (child_content_ != nullptr && child_orig_wndproc_ != nullptr) {
+    RemovePropW(child_content_, L"PhotonMeteorWin32Parent");
+    SetWindowLongPtr(child_content_, GWLP_WNDPROC,
+                     reinterpret_cast<LONG_PTR>(child_orig_wndproc_));
+    child_orig_wndproc_ = nullptr;
+  }
   child_content_ = content;
   SetParent(content, window_handle_);
+  if (child_content_ != nullptr) {
+    SetPropW(child_content_, L"PhotonMeteorWin32Parent",
+             reinterpret_cast<HANDLE>(this));
+    child_orig_wndproc_ = reinterpret_cast<WNDPROC>(SetWindowLongPtr(
+        child_content_, GWLP_WNDPROC,
+        reinterpret_cast<LONG_PTR>(Win32Window::ChildWndProc)));
+  }
   ShowWindow(child_content_, SW_SHOWNA);
   SyncChildContent(true);
 

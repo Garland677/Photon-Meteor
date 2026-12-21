@@ -331,6 +331,7 @@ class LibraryStore {
     '.dcr',
     '.sr2',
     '.srf',
+    '.gpr',
   };
 
   static bool looksLikeRaw(String path) {

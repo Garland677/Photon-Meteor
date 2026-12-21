@@ -386,6 +386,15 @@ class AppLocalizationsZh extends AppLocalizations {
   String get presetWhaleName => '鲸';
 
   @override
+  String get presetVividName => '鲜活';
+
+  @override
+  String get presetSevereWinterName => '严冬';
+
+  @override
+  String get presetAbsintheName => '苦艾酒';
+
+  @override
   String get filmModalTitle => '封装光片';
 
   @override

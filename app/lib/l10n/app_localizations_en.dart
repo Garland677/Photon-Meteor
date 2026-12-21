@@ -388,6 +388,15 @@ class AppLocalizationsEn extends AppLocalizations {
   String get presetWhaleName => 'Whale';
 
   @override
+  String get presetVividName => 'Vivid';
+
+  @override
+  String get presetSevereWinterName => 'Severe Winter';
+
+  @override
+  String get presetAbsintheName => 'Absinthe';
+
+  @override
   String get filmModalTitle => 'Packaged Lightplates';
 
   @override
