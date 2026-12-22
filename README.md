@@ -15,6 +15,8 @@
 ---
 <img width="3428" height="2742" alt="ResizedImage_2026-12-12_01-04-14_0187" src="https://github.com/user-attachments/assets/ffc13c8e-5a99-4005-959c-e2be4f299f9d" />
 <img width="3840" height="2112" alt="2026-12-07_00-20-41" src="https://github.com/user-attachments/assets/723b9f36-af3e-4667-81fa-bbc685bb4765" />
+<img width="225" height="228" alt="2026-12-22_23-41-08" src="https://github.com/user-attachments/assets/7d4f6b5d-102e-49ad-acc2-3b6a98122c4d" />
+Support me
 
 ## 1. Design Philosophy, Lightplate Pipeline & Acknowledgments
 
