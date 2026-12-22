@@ -378,8 +378,10 @@ class LibraryStore {
       );
       bool? detectedRaw;
       try {
-        final readable = await StorageService.instance.resolveReadablePath(src);
-        final meta = await PhotonWorker.instance.inspectImage(readable);
+        final meta = await StorageService.instance.withReadablePath(
+          src,
+          (readable) => PhotonWorker.instance.inspectImage(readable),
+        );
         if (meta['is_raw'] is bool) {
           detectedRaw = meta['is_raw'] as bool;
         }
@@ -562,6 +564,7 @@ class LibraryStore {
             await f.delete();
           }
         }
+        await StorageService.instance.deleteCachedFilesForSource(it.sourcePath);
       } else {
         next.add(it);
       }
@@ -648,23 +651,28 @@ class LibraryStore {
     bool deleteOldImmediately = true,
   }) async {
     try {
-      String readable = '';
-      if (readableSourceOverride != null &&
+      final hasOverride = readableSourceOverride != null &&
           readableSourceOverride.isNotEmpty &&
-          await File(readableSourceOverride).exists()) {
-        readable = readableSourceOverride;
-      } else {
-        readable = await StorageService.instance.resolveReadablePath(item.sourcePath);
-      }
+          await File(readableSourceOverride).exists();
+      final readable = hasOverride
+          ? readableSourceOverride
+          : await StorageService.instance.acquireReadablePath(item.sourcePath);
       if (readable.isEmpty) return item;
       final outPng = await allocateThumbnailPath(item.id);
       final docJson = item.document.toJsonString();
-      final res = await PhotonWorker.instance.renderThumbnailPng(
-        srcPath: readable,
-        docJson: docJson,
-        maxEdge: 380,
-        outPngPath: outPng,
-      );
+      final Map<String, dynamic> res;
+      try {
+        res = await PhotonWorker.instance.renderThumbnailPng(
+          srcPath: readable,
+          docJson: docJson,
+          maxEdge: 380,
+          outPngPath: outPng,
+        );
+      } finally {
+        if (!hasOverride) {
+          await StorageService.instance.releaseReadablePath(readable);
+        }
+      }
       final outFile = File(outPng);
       if (res['ok'] == true && await outFile.exists() && await outFile.length() > 0) {
         if (deleteOldImmediately && item.thumbnailPath != null && item.thumbnailPath != outPng) {

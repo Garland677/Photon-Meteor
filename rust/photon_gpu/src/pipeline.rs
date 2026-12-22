@@ -1621,21 +1621,36 @@ impl SpectralGpuEngine {
         // Keep peak spectral VRAM safe across low/mid/flagship GPUs.
         // Under the fused chromogenic fast path, 64 B/px beam_spec & aux_spec are not allocated,
         // so tile memory footprint drops ~70% and we can safely use 1536 tiles when binding limit permits.
-        let safe_spec_bytes = if use_fused_fast {
-            device_max_bind.min(if throttled { 180 * 1024 * 1024 } else { 240 * 1024 * 1024 })
-        } else if max_scatter > 1e-4 {
-            device_max_bind.min(if throttled { 116 * 1024 * 1024 } else { 148 * 1024 * 1024 })
-        } else {
-            device_max_bind.min(if throttled { 148 * 1024 * 1024 } else { 220 * 1024 * 1024 })
+        #[cfg(target_os = "android")]
+        let (safe_spec_bytes, target_tile) = {
+            // Mobile UMA shares GPU memory with system RAM: cap tile budgets tightly so
+            // full-res exports never trigger Android LMKD background app kills, and balance
+            // tile size against dynamic_halo (640 for normal halos, 768 for large halos)
+            // so individual GPU bursts stay short without exploding halo overlap cost.
+            let budget = if use_fused_fast {
+                device_max_bind.min(96 * 1024 * 1024)
+            } else if max_scatter > 1e-4 {
+                device_max_bind.min(72 * 1024 * 1024)
+            } else {
+                device_max_bind.min(96 * 1024 * 1024)
+            };
+            let tile = if dynamic_halo <= 96 { 640_u32 } else { 768_u32 };
+            (budget, tile)
+        };
+        #[cfg(not(target_os = "android"))]
+        let (safe_spec_bytes, target_tile) = {
+            let budget = if use_fused_fast {
+                device_max_bind.min(if throttled { 180 * 1024 * 1024 } else { 240 * 1024 * 1024 })
+            } else if max_scatter > 1e-4 {
+                device_max_bind.min(if throttled { 116 * 1024 * 1024 } else { 148 * 1024 * 1024 })
+            } else {
+                device_max_bind.min(if throttled { 148 * 1024 * 1024 } else { 220 * 1024 * 1024 })
+            };
+            (budget, if throttled { 1280_u32 } else { 1536_u32 })
         };
         let bytes_per_px_budget = if use_fused_fast { 20 } else { 64 };
         let max_padded_side = (((safe_spec_bytes / bytes_per_px_budget) as f64).sqrt().floor() as u32).max(320);
         let max_tile_by_limit = max_padded_side.saturating_sub(dynamic_halo * 2).max(256);
-        let target_tile = if throttled {
-            1280_u32
-        } else {
-            1536_u32
-        };
         let tile_size = target_tile.min(max_tile_by_limit);
 
         let total_px = (img.width as usize) * (img.height as usize);
@@ -1646,7 +1661,8 @@ impl SpectralGpuEngine {
             .count();
         let input_meter_gain = compute_input_meter_gain(img, doc);
 
-        if !throttled
+        if !cfg!(target_os = "android")
+            && !throttled
             && total_px <= SINGLE_PASS_MAX_PIXELS
             && visible_chromo_count <= 6
             && (total_px * 64) <= safe_spec_bytes
@@ -1725,6 +1741,32 @@ impl SpectralGpuEngine {
             need_rgba16,
             need_hdr_linear,
             need_gain_map_grid,
+            None,
+        )
+    }
+
+    /// Memory-optimized export finalizer that accepts a precomputed `target_luma_override`
+    /// so the caller can drop the full-resolution `DecodedImage` pixel buffer BEFORE
+    /// allocating `rgba8`/`rgba16` output buffers.
+    #[allow(clippy::too_many_arguments)]
+    pub fn finalize_ideal_sensor_for_export_with_target_luma(
+        &self,
+        img_meta: &DecodedImage,
+        doc: &EditDocument,
+        emitted_full: &[[f32; 4]],
+        need_rgba16: bool,
+        need_hdr_linear: bool,
+        need_gain_map_grid: bool,
+        target_luma_override: Option<f32>,
+    ) -> Result<RenderOutput, GpuError> {
+        self.finalize_ideal_sensor_inner(
+            img_meta,
+            doc,
+            emitted_full,
+            need_rgba16,
+            need_hdr_linear,
+            need_gain_map_grid,
+            target_luma_override,
         )
     }
 
@@ -3057,6 +3099,11 @@ impl SpectralGpuEngine {
         let max_vec2_bytes = (max_px * 8).max(16);
         let max_scalar_bytes = (max_px * 4).max(16);
 
+        let slot1_vec4_bytes = if cfg!(target_os = "android") {
+            16_u64
+        } else {
+            max_vec4_bytes as u64
+        };
         let ws_src_bufs = [
             self.device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("ws_src_rgb_0"),
@@ -3066,7 +3113,7 @@ impl SpectralGpuEngine {
             }),
             self.device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("ws_src_rgb_1"),
-                size: max_vec4_bytes as u64,
+                size: slot1_vec4_bytes,
                 usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
                 mapped_at_creation: false,
             }),
@@ -3103,7 +3150,7 @@ impl SpectralGpuEngine {
             }),
             self.device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("ws_emitted_readback_1"),
-                size: max_vec4_bytes as u64,
+                size: slot1_vec4_bytes,
                 usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
                 mapped_at_creation: false,
             }),
@@ -3233,7 +3280,9 @@ impl SpectralGpuEngine {
                     region_rect: tile_sub,
                     available_halo_px: tile_halo as f32,
                 }),
-                photon_core::is_background_throttled() || photon_core::is_ui_yield_mode(),
+                cfg!(target_os = "android")
+                    || photon_core::is_background_throttled()
+                    || photon_core::is_ui_yield_mode(),
             );
             let copy_bytes = (px_count * 16) as u64;
             enc.copy_buffer_to_buffer(&ws_emitted_buf, 0, &ws_readbacks[slot], 0, copy_bytes);
@@ -3279,38 +3328,57 @@ impl SpectralGpuEngine {
             Ok(())
         };
 
-        // Prime tile 0, then overlap CPU packing + staging of tile k with GPU execution of tile k-1.
-        pack_tile(&tiles[0], &mut src_vec4);
-        let mut gpu_slot = photon_core::acquire_export_gpu_slot();
-        self.queue
-            .write_buffer(&ws_src_bufs[0], 0, bytemuck::cast_slice(&src_vec4));
-        let mut pending = Some((0_usize, tiles[0], submit_tile(0, &tiles[0])));
-
-        for k in 1..tiles.len() {
-            let next_slot = k & 1;
-            let next_tile = tiles[k];
-            // CPU packs and stages tile k while GPU computes tile k-1!
-            pack_tile(&next_tile, &mut src_vec4);
+        if cfg!(target_os = "android") {
+            // Round 183 (v1.3.3): On Android mobile GPUs, avoid zero-gap ping-pong saturation.
+            // Drain each tile completely, release the GPU slot, and yield an 8ms VSync breather
+            // so Android SurfaceFlinger/SystemUI stays responsive even during heavy exports.
+            for (k, tile) in tiles.iter().enumerate() {
+                pack_tile(tile, &mut src_vec4);
+                {
+                    let _gpu_slot = photon_core::acquire_export_gpu_slot();
+                    self.queue
+                        .write_buffer(&ws_src_bufs[0], 0, bytemuck::cast_slice(&src_vec4));
+                    let rx = submit_tile(0, tile);
+                    drain_tile(0, tile, rx, &mut full_emitted)?;
+                }
+                if k + 1 < tiles.len() {
+                    std::thread::sleep(std::time::Duration::from_millis(8));
+                }
+            }
+        } else {
+            // Prime tile 0, then overlap CPU packing + staging of tile k with GPU execution of tile k-1.
+            pack_tile(&tiles[0], &mut src_vec4);
+            let mut gpu_slot = photon_core::acquire_export_gpu_slot();
             self.queue
-                .write_buffer(&ws_src_bufs[next_slot], 0, bytemuck::cast_slice(&src_vec4));
+                .write_buffer(&ws_src_bufs[0], 0, bytemuck::cast_slice(&src_vec4));
+            let mut pending = Some((0_usize, tiles[0], submit_tile(0, &tiles[0])));
 
-            if let Some((prev_slot, prev_tile, prev_rx)) = pending.take() {
-                drain_tile(prev_slot, &prev_tile, prev_rx, &mut full_emitted)?;
+            for k in 1..tiles.len() {
+                let next_slot = k & 1;
+                let next_tile = tiles[k];
+                // CPU packs and stages tile k while GPU computes tile k-1!
+                pack_tile(&next_tile, &mut src_vec4);
+                self.queue
+                    .write_buffer(&ws_src_bufs[next_slot], 0, bytemuck::cast_slice(&src_vec4));
+
+                if let Some((prev_slot, prev_tile, prev_rx)) = pending.take() {
+                    drain_tile(prev_slot, &prev_tile, prev_rx, &mut full_emitted)?;
+                }
+                drop(gpu_slot);
+                if photon_core::has_subpreview_waiter() {
+                    std::thread::sleep(std::time::Duration::from_millis(2));
+                } else if photon_core::is_ui_yield_mode() {
+                    std::thread::yield_now();
+                }
+                gpu_slot = photon_core::acquire_export_gpu_slot();
+                pending = Some((next_slot, next_tile, submit_tile(next_slot, &next_tile)));
+            }
+
+            if let Some((last_slot, last_tile, last_rx)) = pending.take() {
+                drain_tile(last_slot, &last_tile, last_rx, &mut full_emitted)?;
             }
             drop(gpu_slot);
-            if photon_core::has_subpreview_waiter() {
-                std::thread::sleep(std::time::Duration::from_millis(2));
-            } else if photon_core::is_ui_yield_mode() {
-                std::thread::yield_now();
-            }
-            gpu_slot = photon_core::acquire_export_gpu_slot();
-            pending = Some((next_slot, next_tile, submit_tile(next_slot, &next_tile)));
         }
-
-        if let Some((last_slot, last_tile, last_rx)) = pending.take() {
-            drain_tile(last_slot, &last_tile, last_rx, &mut full_emitted)?;
-        }
-        drop(gpu_slot);
         Ok(full_emitted)
     }
 
@@ -4966,7 +5034,17 @@ impl SpectralGpuEngine {
                 });
             let finished = std::mem::replace(enc, next_enc).finish();
             self.queue.submit(Some(finished));
-            std::thread::yield_now();
+            #[cfg(target_os = "android")]
+            {
+                // Drain this sub-chunk on the mobile GPU and give Android SurfaceFlinger
+                // a brief 5ms scheduling window instead of piling back-to-back submits.
+                self.device.poll(wgpu::Maintain::Wait);
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            #[cfg(not(target_os = "android"))]
+            {
+                std::thread::yield_now();
+            }
         };
         let px_count = (w as usize) * (h as usize);
         let spec_byte_size = px_count * 16 * 4;
@@ -5514,6 +5592,7 @@ impl SpectralGpuEngine {
                                     region_arg,
                                     None,
                                 );
+                                flush_chunk(enc, "spectral_chunk_scatter_down");
                             }
 
                             let refl = fl.reflection.clamp(0.0, 1.0);
@@ -5674,6 +5753,7 @@ impl SpectralGpuEngine {
                                     None,
                                     None,
                                 );
+                                flush_chunk(enc, "spectral_chunk_scatter_up");
                             }
 
                             let refl = fl.reflection.clamp(0.0, 1.0);
@@ -7096,9 +7176,11 @@ impl SpectralGpuEngine {
             request_high_bit,
             request_high_bit,
             false,
+            None,
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn finalize_ideal_sensor_inner(
         &self,
         img: &DecodedImage,
@@ -7107,6 +7189,7 @@ impl SpectralGpuEngine {
         need_rgba16: bool,
         need_hdr_linear: bool,
         need_gain_map_grid: bool,
+        target_luma_override: Option<f32>,
     ) -> Result<RenderOutput, GpuError> {
         let sw = img.width;
         let sh = img.height;
@@ -7120,7 +7203,7 @@ impl SpectralGpuEngine {
         let auto_gain = match doc.print.auto_exposure_mode {
             AutoExposureMode::FollowRestore => 1.0,
             AutoExposureMode::SceneAverage => {
-                let target_y = compute_original_meter_luma(img);
+                let target_y = target_luma_override.unwrap_or_else(|| compute_original_meter_luma(img));
                 let mean_y = compute_winsorized_power_mean_luma_rec2020(emitted_full);
                 if mean_y > 1e-9 && mean_y.is_finite() {
                     (target_y / mean_y).clamp(1e-6, 1e6)
@@ -7137,7 +7220,8 @@ impl SpectralGpuEngine {
         // for 12MP-50MP, UltraHDR GainMapGrid, portrait rotation, distortion, or background camera
         // auto-export, run tiled/striped GPU sensor with GPU GainMap reduction (avoids CPU 16-tap
         // bottleneck and avoids allocating 192-800 MB full-res HDR buffers).
-        if !photon_core::is_background_throttled()
+        if !cfg!(target_os = "android")
+            && !photon_core::is_background_throttled()
             && !need_gain_map_grid
             && max_buf_bytes <= 96 * 1024 * 1024
             && max_buf_bytes <= max_bind
@@ -7212,7 +7296,9 @@ impl SpectralGpuEngine {
             64 * 1024 * 1024
         });
         let safe_src_px = (safe_src_bytes / 16).max(65_536);
-        let max_out_tile_px = safe_src_px.min(if throttled || ui_yield {
+        let max_out_tile_px = safe_src_px.min(if cfg!(target_os = "android") {
+            450_000
+        } else if throttled || ui_yield {
             750_000
         } else {
             3_200_000
@@ -7860,6 +7946,11 @@ impl SpectralGpuEngine {
                 }
             }
 
+            #[cfg(target_os = "android")]
+            {
+                std::thread::sleep(std::time::Duration::from_millis(6));
+            }
+            #[cfg(not(target_os = "android"))]
             if photon_core::has_subpreview_waiter() {
                 std::thread::sleep(std::time::Duration::from_millis(2));
             }
@@ -8214,11 +8305,20 @@ where
     if len == 0 {
         return 0.0;
     }
-    let hist = (0..len)
+    // Round 183 (v1.3.3): For >2MP full-res exports, sample deterministically (~1M pixels)
+    // to slash memory-bus pressure and CPU time while keeping exposure drift < 0.001 EV.
+    let stride = if len > 2_000_000 {
+        (len / 1_000_000).max(1)
+    } else {
+        1
+    };
+    let sample_count = len.div_ceil(stride);
+    let hist = (0..sample_count)
         .into_par_iter()
         .fold(
             || [0u32; 256],
-            |mut acc, i| {
+            |mut acc, s| {
+                let i = s * stride;
                 let y = luma_at(i).max(0.0);
                 let ev = if y <= 5.9604645e-8 {
                     -24.0
@@ -8240,7 +8340,7 @@ where
             },
         );
 
-    let target = (len as f32 * 0.98).max(1.0);
+    let target = (sample_count as f32 * 0.98).max(1.0);
     let mut cum = 0.0_f32;
     let mut cap_y = 1.0_f32;
     for (b, &cnt) in hist.iter().enumerate() {
@@ -8256,9 +8356,10 @@ where
     }
     let cap_y = cap_y.max(1e-9);
 
-    let sum_p: f64 = (0..len)
+    let sum_p: f64 = (0..sample_count)
         .into_par_iter()
-        .map(|i| {
+        .map(|s| {
+            let i = s * stride;
             let y_c = luma_at(i).max(0.0).min(cap_y);
             if y_c > 0.0 {
                 (y_c.powf(0.6)) as f64
@@ -8267,7 +8368,7 @@ where
             }
         })
         .sum();
-    let mean_p = (sum_p / len as f64) as f32;
+    let mean_p = (sum_p / sample_count as f64) as f32;
     if mean_p > 0.0 && mean_p.is_finite() {
         mean_p.powf(1.0 / 0.6)
     } else {
@@ -9220,4 +9321,67 @@ fn readback_vec_prefix<T: Pod>(
     drop(data);
     buffer.unmap();
     Ok(result)
+}
+
+#[cfg(test)]
+mod round183_export_perf_tests {
+    use super::*;
+
+    #[test]
+    fn large_image_strided_metering_matches_full_pixel_within_two_milli_ev() {
+        // Synthetic 3.2MP smooth + high-contrast scene (>2MP threshold triggers stride=3).
+        let len = 3_200_000_usize;
+        let luma_at = |i: usize| -> f32 {
+            let x = (i % 2000) as f32 / 2000.0;
+            let y = (i / 2000) as f32 / 1600.0;
+            let base = 0.04 + 0.65 * (0.5 + 0.5 * (x * 6.28318).sin()) * (0.3 + 0.7 * y);
+            // Sprinkle 1.5% specular highlights to exercise P98 winsorization
+            if (i % 67) == 0 {
+                base * 8.0
+            } else {
+                base
+            }
+        };
+
+        let strided = compute_winsorized_power_mean_luma_from_iter(len, luma_at);
+
+        // Compute exact full-pixel reference
+        let mut hist = [0u32; 256];
+        for i in 0..len {
+            let y = luma_at(i).max(0.0);
+            let ev = if y <= 5.9604645e-8 {
+                -24.0
+            } else {
+                y.log2().clamp(-24.0, 23.9999)
+            };
+            let bin = (((ev + 24.0) * (256.0 / 48.0)).floor() as usize).min(255);
+            hist[bin] = hist[bin].saturating_add(1);
+        }
+        let target = (len as f32 * 0.98).max(1.0);
+        let mut cum = 0.0_f32;
+        let mut cap_y = 1.0_f32;
+        for (b, &cnt) in hist.iter().enumerate() {
+            let c = cnt as f32;
+            if cum + c >= target || b == 255 {
+                let frac = ((target - cum) / c.max(1.0)).clamp(0.0, 1.0);
+                cap_y = (-24.0 + (b as f32 + frac) * (48.0 / 256.0)).exp2();
+                break;
+            }
+            cum += c;
+        }
+        let mut sum_p = 0.0_f64;
+        for i in 0..len {
+            let yc = luma_at(i).max(0.0).min(cap_y);
+            if yc > 0.0 {
+                sum_p += (yc.powf(0.6)) as f64;
+            }
+        }
+        let exact = ((sum_p / len as f64) as f32).powf(1.0 / 0.6);
+
+        let ev_diff = (strided / exact).log2().abs();
+        assert!(
+            ev_diff < 0.002,
+            "strided={strided} exact={exact} ev_diff={ev_diff}"
+        );
+    }
 }

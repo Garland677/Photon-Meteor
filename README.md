@@ -3,7 +3,7 @@
   <h1>Photon Meteor (光子流星)</h1>
   <p><strong>Forward Physical-Spectral Photo Grading Pipeline &amp; RAW Camera for Android &amp; Windows</strong></p>
   <p>
-    <img alt="Version" src="https://img.shields.io/badge/version-1.3.2-blue.svg" />
+    <img alt="Version" src="https://img.shields.io/badge/version-1.3.3-blue.svg" />
     <img alt="License" src="https://img.shields.io/badge/License-CC%20BY--NC--SA%204.0-lightgrey.svg" />
     <img alt="Platforms" src="https://img.shields.io/badge/Platforms-Android%20(arm64)%20%7C%20Windows%20(x64)-success.svg" />
   </p>
@@ -46,7 +46,7 @@ flowchart TD
     F --> G["Background Export Queue (JPG / PNG / 8 & 16-bit TIFF / Ultra HDR GainMap JPG)"]
 ```
 
-### Built-in Lightplate Presets (v1.3.2)
+### Built-in Lightplate Presets (v1.3.3)
 Photon Meteor ships with 16 built-in lightplates ready for grading and live Camera2 preview:
 - **Natural (`自然`)**: Neutral, color-accurate spectral baseline.
 - **Cold Water (`冷水`)**: The present moment rinsed once in clear water—slightly cool to the touch; things seem cleaner, yet nothing seems to have changed at all. You rinse it a second time: what was old remains old, and what was new remains new.
@@ -171,7 +171,7 @@ Models the **Virtual Ideal Sensor** geometry, exposure trim, color encoding, and
   > **Device Compatibility Note**: The camera pipeline has been tested primarily on select Samsung, Xiaomi, and vivo devices; behavior on all Android models (especially some non-Qualcomm SoCs) cannot be guaranteed due to OEM Camera2 HAL differences. Please attach the calibrated Debug diagnostic report when reporting camera issues.
 
 ### Non-Destructive Library, File Workflow & In-App Updater
-- **Non-Destructive Library & Unified Storage**: Imports `RAW/DNG/.pmdng`, `HEIC/HEIF`, `JPG/PNG/TIFF`, and Android system share intents without copying originals. On Windows, project files and exported images are stored cleanly together inside your configured export directory. Home thumbnails display filenames underneath, and photos placed in `PMCamera/` are auto-imported on Home launch/resume: **green indicator dot** = RAW/`.pmdng` file, **red indicator dot** = `PMCamera` source *(deleting a red-dot item deletes the `PMCamera` file; for other photos, deleting only removes edit records and preserves originals)*.
+- **Non-Destructive Library & Unified Storage**: Imports `RAW/DNG/.pmdng`, `HEIC/HEIF`, `JPG/PNG/TIFF`, and Android system share intents without copying originals. On Windows, project files and exported images are stored cleanly together inside your configured export directory. Home thumbnails display filenames underneath (automatically rebuilt if external cache is cleared), and photos placed in `PMCamera/` are auto-imported on Home launch/resume: **green indicator dot** = RAW/`.pmdng` file, **red indicator dot** = `PMCamera` source *(deleting a red-dot item deletes the `PMCamera` file; for other photos, deleting only removes edit records and preserves originals)*.
 - **Android Launcher Shortcut & Bilingual App Name**: Includes a **Camera** app icon shortcut on Android and automatically switches the launcher app name between `光子流星` and `Photon Meteor` based on system language.
 - **In-App GitHub Version Selector & Updater**: Checks GitHub Releases (with multi-mirror fallback), lets you inspect release notes, jump to the GitHub repository page, and install any release version directly inside Settings—launching APK installation on Android or silent background self-update & restart on Windows.
 
@@ -206,9 +206,9 @@ copy app\android\key.properties.example app\android\key.properties
 .\scripts\package_release.ps1 -Target android -AllowDebugReleaseSigning
 ```
 
-Packaged outputs are placed in `dist/v1.3.2/`:
-- `Photon-Meteor-v1.3.2-android-arm64.apk`
-- `Photon-Meteor-v1.3.2-windows-x64.zip` (extract and run `photon_meteor.exe`)
+Packaged outputs are placed in `dist/v1.3.3/`:
+- `Photon-Meteor-v1.3.3-android-arm64.apk`
+- `Photon-Meteor-v1.3.3-windows-x64.zip` (extract and run `photon_meteor.exe`)
 - `SHA256SUMS.txt`
 
 ---

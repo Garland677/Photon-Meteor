@@ -195,6 +195,16 @@ class _DoubleExposureMergePageState extends State<DoubleExposureMergePage> {
     if (widget.enableNativeBridge) {
       unawaited(PhotonWorker.instance.doubleExposureClose());
     }
+    final pLeased = _primaryReadablePath;
+    final sLeased = _secondaryReadablePath;
+    _primaryReadablePath = null;
+    _secondaryReadablePath = null;
+    if (pLeased != null) {
+      unawaited(StorageService.instance.releaseReadablePath(pLeased));
+    }
+    if (sLeased != null) {
+      unawaited(StorageService.instance.releaseReadablePath(sLeased));
+    }
     super.dispose();
   }
 
@@ -218,13 +228,17 @@ class _DoubleExposureMergePageState extends State<DoubleExposureMergePage> {
 
   Future<void> _initSession() async {
     try {
-      final pPath = await StorageService.instance.resolveReadablePath(
+      final pPath = await StorageService.instance.acquireReadablePath(
         widget.primaryItem.sourcePath,
       );
-      final sPath = await StorageService.instance.resolveReadablePath(
+      final sPath = await StorageService.instance.acquireReadablePath(
         widget.secondaryItem.sourcePath,
       );
-      if (!mounted) return;
+      if (!mounted) {
+        await StorageService.instance.releaseReadablePath(pPath);
+        await StorageService.instance.releaseReadablePath(sPath);
+        return;
+      }
       _primaryReadablePath = pPath;
       _secondaryReadablePath = sPath;
 

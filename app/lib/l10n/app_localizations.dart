@@ -1870,6 +1870,12 @@ abstract class AppLocalizations {
   /// In en, this message translates to:
   /// **' a star'**
   String get githubStarSuffix;
+
+  /// No description provided for @thumbnailsClearedRebuilding.
+  ///
+  /// In en, this message translates to:
+  /// **'Thumbnails were deleted externally, rebuilding...'**
+  String get thumbnailsClearedRebuilding;
 }
 
 class _AppLocalizationsDelegate

@@ -3,7 +3,7 @@
   <h1>光子流星 (Photon Meteor)</h1>
   <p><strong>面向 Android 与 Windows 的仿物理光谱成像照片调色软件与专业 RAW 相机</strong></p>
   <p>
-    <img alt="Version" src="https://img.shields.io/badge/version-1.3.2-blue.svg" />
+    <img alt="Version" src="https://img.shields.io/badge/version-1.3.3-blue.svg" />
     <img alt="License" src="https://img.shields.io/badge/License-CC%20BY--NC--SA%204.0-lightgrey.svg" />
     <img alt="Platforms" src="https://img.shields.io/badge/Platforms-Android%20(arm64)%20%7C%20Windows%20(x64)-success.svg" />
   </p>
@@ -46,7 +46,7 @@ flowchart TD
     F --> G["后台排队导出 (JPG / PNG / 8 & 16-bit TIFF / Ultra HDR GainMap JPG)"]
 ```
 
-### 内置光片预设（v1.3.2）
+### 内置光片预设（v1.3.3）
 光子流星内置 16 款光片，开箱即用于调色与相机实时取景：
 - **自然（Natural）**：忠实还原、平直均衡的中性光谱基线。
 - **冷水（Cold Water）**：把当下用清水洗了一遍，感觉有些凉，东西仿佛变得更干净了，但又仿佛什么也没变。你再洗了一次，旧的东西还是旧的，新的东西还是新的。
@@ -171,7 +171,7 @@ flowchart TD
   > **机型适配说明**：相机功能目前仅在个别三星、小米与 vivo 机型实测，无法保证适配所有 Android 机型（特别是非高通平台机型）。若需反馈相机问题，请附带校准后的 Debug 诊断数据。
 
 ### 非破坏性相册、统一目录生态与应用内更新
-- **多格式导入与统一目录储存**：支持 `RAW/DNG/.pmdng`、`HEIC/HEIF`、`JPG/PNG/TIFF` 导入与 Android 系统分享直达；Windows 端工程文件与导出图片现已统一存放于软件设置的导出目录。主页缩略图下方显示文件名；将照片放入导出目录的 `PMCamera/` 文件夹后，下次打开或回到主页时自动扫描导入：缩略图左下角 **绿灯** 表示 RAW/`.pmdng` 原片、**红灯** 表示源自 `PMCamera/`（注意：在主页删除红灯文件会同步永久删除原图；其他导入照片原图若丢失会拒绝打开，但编辑参数仍保留供复制粘贴）。导出目录默认区分 `Lightplates/` 与 `PMCamera/` 两个子目录。
+- **多格式导入与统一目录储存**：支持 `RAW/DNG/.pmdng`、`HEIC/HEIF`、`JPG/PNG/TIFF` 导入与 Android 系统分享直达；Windows 端工程文件与导出图片现已统一存放于软件设置的导出目录。主页缩略图下方显示文件名（缓存被外部清理后自动重建缩略图）；将照片放入导出目录的 `PMCamera/` 文件夹后，下次打开或回到主页时自动扫描导入：缩略图左下角 **绿灯** 表示 RAW/`.pmdng` 原片、**红灯** 表示源自 `PMCamera/`（注意：在主页删除红灯文件会同步永久删除原图；其他导入照片原图若丢失会拒绝打开，但编辑参数仍保留供复制粘贴）。导出目录默认区分 `Lightplates/` 与 `PMCamera/` 两个子目录。
 - **Android 桌面快捷方式与双语应用名**：支持长按桌面图标直接进入「相机」快捷方式；Android 桌面显示的应用名称随系统语言自动切换为「光子流星」或 `Photon Meteor`。
 - **应用内 GitHub 版本检查与更新**：可在设置中自动检查 GitHub Releases 版本（内置多镜像线路回退），支持直达 GitHub 仓库主页、自由选择历史或最新版本并显示下载进度、取消与更新说明；Android 端直接安装更新 APK，Windows 端通过后台无黑窗替换脚本自动更新并重启。
 
@@ -206,9 +206,9 @@ copy app\android\key.properties.example app\android\key.properties
 .\scripts\package_release.ps1 -Target android -AllowDebugReleaseSigning
 ```
 
-打包完成后，成品统一位于 `dist/v1.3.2/`：
-- `Photon-Meteor-v1.3.2-android-arm64.apk`
-- `Photon-Meteor-v1.3.2-windows-x64.zip`（解压后双击 `photon_meteor.exe` 即可运行）
+打包完成后，成品统一位于 `dist/v1.3.3/`：
+- `Photon-Meteor-v1.3.3-android-arm64.apk`
+- `Photon-Meteor-v1.3.3-windows-x64.zip`（解压后双击 `photon_meteor.exe` 即可运行）
 - `SHA256SUMS.txt`
 
 ---

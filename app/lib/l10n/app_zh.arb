@@ -405,5 +405,6 @@
   "rawEngineerProjectSaved": "底片工程已保存",
   "githubStarPrefix": "如果你喜欢光子流星~请给我的 ",
   "githubStarLinkText": "Github 页面",
-  "githubStarSuffix": "点一个星星"
+  "githubStarSuffix": "点一个星星",
+  "thumbnailsClearedRebuilding": "缩略图已被外部删除，正在重建"
 }

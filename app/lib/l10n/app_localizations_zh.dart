@@ -927,4 +927,7 @@ class AppLocalizationsZh extends AppLocalizations {
 
   @override
   String get githubStarSuffix => '点一个星星';
+
+  @override
+  String get thumbnailsClearedRebuilding => '缩略图已被外部删除，正在重建';
 }

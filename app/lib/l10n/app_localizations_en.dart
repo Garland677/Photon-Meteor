@@ -946,4 +946,8 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get githubStarSuffix => ' a star';
+
+  @override
+  String get thumbnailsClearedRebuilding =>
+      'Thumbnails were deleted externally, rebuilding...';
 }

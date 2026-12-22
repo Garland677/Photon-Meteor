@@ -48,7 +48,7 @@ fn file_fingerprint(path: &Path) -> Option<FileFingerprint> {
 struct CachedFullDecoded {
     fp: FileFingerprint,
     bin_factor: u32,
-    decoded: DecodedImage,
+    decoded: Arc<DecodedImage>,
 }
 
 enum EmittedBacking {
@@ -203,9 +203,7 @@ fn save_emitted_cache_entry(
     emitted: &[[f32; 4]],
 ) -> CachedEmittedFrame {
     let packed = pack_emitted_f16(emitted);
-    #[cfg(target_os = "android")]
-    let use_disk = emitted.len() > 16_000_000;
-    #[cfg(not(target_os = "android"))]
+    // Never persist giant multi-hundred-MB emitted `.f16` files into temp storage.
     let use_disk = false;
 
     if use_disk {
@@ -1350,19 +1348,27 @@ unsafe fn photon_export_photo_json_inner(
     let fp = file_fingerprint(src_path);
     let bin_factor = doc.input.pixel_binning.factor();
 
-    // Ephemeral camera capture cache files are deleted immediately after export and run
-    // alongside live Camera2 + preview memory pressure: never retain duplicate full-res caches.
+    // Round 182: On Android (and for ephemeral camera captures or throttled exports),
+    // never retain duplicate full-res decoded/emitted caches in RAM or on disk, and purge
+    // stale full-res session buffers before allocating export frames to prevent LMKD kills.
+    #[cfg(target_os = "android")]
+    let skip_export_caches = true;
+    #[cfg(not(target_os = "android"))]
     let skip_export_caches =
         is_ephemeral_camera_path(&src) || photon_core::is_background_throttled();
     if skip_export_caches {
         if let Ok(mut guard) = session().lock() {
             guard.export_decoded_cache = None;
             guard.export_emitted_cache = None;
+            #[cfg(target_os = "android")]
+            {
+                guard.active_fulls.clear();
+            }
         }
     }
 
-    // Level 1 cache lookup: reuse full-resolution DecodedImage if already decoded with matching bin.
-    let cached_decoded = if skip_export_caches {
+    // Level 1 cache lookup: share Arc<DecodedImage> zero-copy when caching is enabled.
+    let cached_decoded: Option<Arc<DecodedImage>> = if skip_export_caches {
         None
     } else {
         let Ok(guard) = session().lock() else {
@@ -1371,7 +1377,7 @@ unsafe fn photon_export_photo_json_inner(
         if let Some(ref cur_fp) = fp {
             if let Some(ref c) = guard.export_decoded_cache {
                 if &c.fp == cur_fp && c.bin_factor == bin_factor {
-                    Some(c.decoded.clone())
+                    Some(Arc::clone(&c.decoded))
                 } else {
                     None
                 }
@@ -1379,7 +1385,7 @@ unsafe fn photon_export_photo_json_inner(
                 guard
                     .active_fulls
                     .get(&bin_factor)
-                    .and_then(|(lim, img)| if lim.is_none() { Some((**img).clone()) } else { None })
+                    .and_then(|(lim, img)| if lim.is_none() { Some(Arc::clone(img)) } else { None })
             } else {
                 None
             }
@@ -1389,29 +1395,30 @@ unsafe fn photon_export_photo_json_inner(
     };
 
     let t_dec = std::time::Instant::now();
-    let decoded = match cached_decoded {
+    let decoded: Arc<DecodedImage> = match cached_decoded {
         Some(d) => d,
-        None => match photon_core::run_throttled_if_enabled(|| {
+        None => match photon_core::run_export_pool(|| {
             decode_image_file_with_binning(src_path, None, bin_factor)
         }) {
             Ok(d) => {
+                let arc_d = Arc::new(d);
                 if !skip_export_caches {
                     if let (Some(cur_fp), Ok(mut guard)) = (fp.clone(), session().lock()) {
                         guard.export_decoded_cache = Some(CachedFullDecoded {
                             fp: cur_fp,
                             bin_factor,
-                            decoded: d.clone(),
+                            decoded: Arc::clone(&arc_d),
                         });
                         if guard.active_path.as_deref() == Some(src.as_str())
                             && !guard.active_fulls.contains_key(&bin_factor)
                         {
                             guard
                                 .active_fulls
-                                .insert(bin_factor, (None, std::sync::Arc::new(d.clone())));
+                                .insert(bin_factor, (None, Arc::clone(&arc_d)));
                         }
                     }
                 }
-                d
+                arc_d
             }
             Err(e) => {
                 return into_raw_c_string(format!(
@@ -1445,6 +1452,27 @@ unsafe fn photon_export_photo_json_inner(
         }
     };
 
+    // Precompute lightweight metadata shell + optional SceneAverage meter luma so we can
+    // drop the full-res `decoded` pixel buffer (up to 600MB) BEFORE allocating sensor output buffers.
+    let target_luma_override = match doc.print.auto_exposure_mode {
+        photon_core::schema::AutoExposureMode::SceneAverage => {
+            Some(photon_core::run_export_pool(|| {
+                photon_gpu::pipeline::compute_original_meter_luma(&decoded)
+            }))
+        }
+        photon_core::schema::AutoExposureMode::FollowRestore => None,
+    };
+    let decoded_meta = DecodedImage {
+        width: decoded.width,
+        height: decoded.height,
+        linear_rec2020: Vec::new(),
+        is_raw: decoded.is_raw,
+        camera_make: decoded.camera_make.clone(),
+        camera_model: decoded.camera_model.clone(),
+        distortion: decoded.distortion.clone(),
+        detected_color_space: decoded.detected_color_space,
+    };
+
     let mut gpu_spectral_ms = 0_u64;
     let sensor_finalize_ms: u64;
     let rendered = {
@@ -1452,6 +1480,7 @@ unsafe fn photon_export_photo_json_inner(
             return into_raw_c_string(r#"{"ok":false,"error":"session lock poisoned"}"#.to_string());
         };
         if let Some(emitted_full) = cached_emitted {
+            drop(decoded);
             let engine = match ensure_engine(&mut guard) {
                 Ok(e) => e,
                 Err(err) => {
@@ -1462,14 +1491,17 @@ unsafe fn photon_export_photo_json_inner(
                 }
             };
             let t_sen = std::time::Instant::now();
-            let r = match engine.finalize_ideal_sensor_for_export(
-                &decoded,
-                &doc,
-                &emitted_full,
-                need_rgba16,
-                need_hdr_linear,
-                need_gain_map_grid,
-            ) {
+            let r = match photon_core::run_export_pool(|| {
+                engine.finalize_ideal_sensor_for_export_with_target_luma(
+                    &decoded_meta,
+                    &doc,
+                    &emitted_full,
+                    need_rgba16,
+                    need_hdr_linear,
+                    need_gain_map_grid,
+                    target_luma_override,
+                )
+            }) {
                 Ok(r) => r,
                 Err(err) => {
                     return into_raw_c_string(format!(
@@ -1492,7 +1524,7 @@ unsafe fn photon_export_photo_json_inner(
                         ))
                     }
                 };
-                match engine.render_emitted_full(&decoded, &doc) {
+                match photon_core::run_export_pool(|| engine.render_emitted_full(&decoded, &doc)) {
                     Ok(v) => v,
                     Err(err) => {
                         return into_raw_c_string(format!(
@@ -1503,6 +1535,9 @@ unsafe fn photon_export_photo_json_inner(
                 }
             };
             gpu_spectral_ms = t_gpu.elapsed().as_millis() as u64;
+            // Drop full-res decoded linear buffer IMMEDIATELY after spectral GPU pass
+            // so `decoded` and `rgba8`/`rgba16` are NEVER simultaneously resident in RAM.
+            drop(decoded);
             if !skip_export_caches {
                 if let Some(cur_fp) = fp {
                     guard.export_emitted_cache =
@@ -1522,14 +1557,15 @@ unsafe fn photon_export_photo_json_inner(
                 }
             };
             let t_sen = std::time::Instant::now();
-            let r = match photon_core::run_throttled_if_enabled(|| {
-                engine.finalize_ideal_sensor_for_export(
-                    &decoded,
+            let r = match photon_core::run_export_pool(|| {
+                engine.finalize_ideal_sensor_for_export_with_target_luma(
+                    &decoded_meta,
                     &doc,
                     &emitted_full,
                     need_rgba16,
                     need_hdr_linear,
                     need_gain_map_grid,
+                    target_luma_override,
                 )
             }) {
                 Ok(r) => r,
@@ -1545,10 +1581,7 @@ unsafe fn photon_export_photo_json_inner(
         }
     };
 
-    // Release full-res decoded linear buffer BEFORE JPEG/UltraHDR/PNG encoding to cut peak RAM.
-    drop(decoded);
-
-    match photon_core::run_throttled_if_enabled(|| {
+    match photon_core::run_export_pool(|| {
         export_rendered_image_ext(
             Some(Path::new(&src)),
             Path::new(&out_s),

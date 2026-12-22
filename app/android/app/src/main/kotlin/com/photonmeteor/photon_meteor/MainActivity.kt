@@ -148,8 +148,8 @@ class MainActivity : FlutterActivity() {
                         return@setMethodCallHandler
                     }
                     try {
-                        materializeUri(uriStr, destPath)
-                        result.success(destPath)
+                        val resolved = materializeUri(uriStr, destPath)
+                        result.success(resolved)
                     } catch (e: Exception) {
                         result.error("ORIGINAL_MISSING", e.message, null)
                     }
@@ -205,6 +205,9 @@ class MainActivity : FlutterActivity() {
                 }
                 "pickPhotos" -> {
                     launchAndroidPhotoPicker(result)
+                }
+                "pickDocuments" -> {
+                    launchAndroidDocumentPicker(result)
                 }
                 "ensureMediaReadPermission" -> {
                     requestMediaReadPermission(result)
@@ -1086,8 +1089,48 @@ class MainActivity : FlutterActivity() {
         }
     }
 
-    private fun materializeUri(uriStr: String, destPath: String) {
+    private fun tryResolveDirectReadablePath(uri: Uri): String? {
+        if (uri.scheme == "file") {
+            val p = uri.path
+            if (!p.isNullOrBlank()) {
+                val f = File(p)
+                if (f.exists() && f.isFile && f.canRead() && f.length() > 0L) return f.absolutePath
+            }
+            return null
+        }
+        if (uri.scheme != "content") return null
+        return try {
+            contentResolver.query(
+                uri,
+                arrayOf(MediaStore.MediaColumns.DATA),
+                null,
+                null,
+                null,
+            )?.use { cursor ->
+                if (cursor.moveToFirst()) {
+                    val idx = cursor.getColumnIndex(MediaStore.MediaColumns.DATA)
+                    if (idx >= 0) {
+                        val p = cursor.getString(idx)
+                        if (!p.isNullOrBlank()) {
+                            val f = File(p)
+                            if (f.exists() && f.isFile && f.canRead() && f.length() > 0L) {
+                                return f.absolutePath
+                            }
+                        }
+                    }
+                }
+                null
+            }
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun materializeUri(uriStr: String, destPath: String): String {
         val uri = Uri.parse(uriStr)
+        // Zero-copy fast path: when the external file is directly readable via MediaStore DATA,
+        // read it in-place without duplicating tens of MB into private cache.
+        tryResolveDirectReadablePath(uri)?.let { return it }
         val destFile = File(destPath)
         destFile.parentFile?.mkdirs()
         val tmpFile = File("${destPath}.${Thread.currentThread().id}.tmp")
@@ -1109,6 +1152,7 @@ class MainActivity : FlutterActivity() {
                 tmpFile.copyTo(destFile, overwrite = true)
                 tmpFile.delete()
             }
+            return destFile.absolutePath
         } catch (e: Exception) {
             tmpFile.delete()
             throw e
@@ -1200,6 +1244,26 @@ class MainActivity : FlutterActivity() {
                 100
             }
             putExtra(EXTRA_PICK_IMAGES_MAX, maxLimit)
+        }
+        if (intent.resolveActivity(packageManager) == null) {
+            result.success(null)
+            return
+        }
+        pendingPickPhotosResult?.success(emptyList<String>())
+        pendingPickPhotosResult = result
+        @Suppress("DEPRECATION")
+        startActivityForResult(intent, REQ_PICK_PHOTOS)
+    }
+
+    private fun launchAndroidDocumentPicker(result: MethodChannel.Result) {
+        val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+            addCategory(Intent.CATEGORY_OPENABLE)
+            type = "*/*"
+            putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
+            addFlags(
+                Intent.FLAG_GRANT_READ_URI_PERMISSION or
+                    Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION
+            )
         }
         if (intent.resolveActivity(packageManager) == null) {
             result.success(null)

@@ -300,6 +300,11 @@ class _EditorPageState extends State<EditorPage>
     _styleEyedropperImage?.dispose();
     _residualLightImage?.dispose();
     _cropBaseImage?.dispose();
+    final leased = _resolvedPhotoPath;
+    _resolvedPhotoPath = null;
+    if (leased != null) {
+      unawaited(StorageService.instance.releaseReadablePath(leased));
+    }
     super.dispose();
   }
 
@@ -462,8 +467,16 @@ class _EditorPageState extends State<EditorPage>
       if (widget.photoPath.toLowerCase().endsWith('standard_ref_32bit.pmdng')) {
         await StorageService.instance.ensureEmbeddedReferencePmdngPath();
       }
-      final readable = await StorageService.instance.resolveReadablePath(widget.photoPath);
+      final readable = await StorageService.instance.acquireReadablePath(widget.photoPath);
+      if (!mounted) {
+        await StorageService.instance.releaseReadablePath(readable);
+        return;
+      }
+      final prevLeased = _resolvedPhotoPath;
       _resolvedPhotoPath = readable;
+      if (prevLeased != null && prevLeased != readable) {
+        unawaited(StorageService.instance.releaseReadablePath(prevLeased));
+      }
       final info = await PhotonWorker.instance.openPhoto(
         readable,
         maxPreviewEdge: _previewQuality.maxPreviewEdge,
@@ -497,9 +510,17 @@ class _EditorPageState extends State<EditorPage>
     if (!widget.enableNativeBridge || _photoInfo?.ok != true) return;
     if (prev.maxPreviewEdge != next.maxPreviewEdge) {
       try {
-        final readable = _resolvedPhotoPath ??
-            await StorageService.instance.resolveReadablePath(widget.photoPath);
-        _resolvedPhotoPath = readable;
+        String readable;
+        if (_resolvedPhotoPath != null) {
+          readable = _resolvedPhotoPath!;
+        } else {
+          readable = await StorageService.instance.acquireReadablePath(widget.photoPath);
+          if (!mounted) {
+            await StorageService.instance.releaseReadablePath(readable);
+            return;
+          }
+          _resolvedPhotoPath = readable;
+        }
         final info = await PhotonWorker.instance.openPhoto(
           readable,
           maxPreviewEdge: next.maxPreviewEdge,

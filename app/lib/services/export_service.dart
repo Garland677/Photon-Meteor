@@ -226,66 +226,82 @@ class ExportService {
     String? thumbnailPath,
     int? thumbnailMaxEdge,
   }) async {
-    final readableSrc = (readableSourceOverride != null && File(readableSourceOverride).existsSync())
+    final hasOverride = readableSourceOverride != null && File(readableSourceOverride).existsSync();
+    final readableSrc = hasOverride
         ? readableSourceOverride
-        : await StorageService.instance.resolveReadablePath(item.sourcePath);
-    final baseName = _stripExt(item.displayName);
-    final ext = settings.format.ext;
+        : await StorageService.instance.acquireReadablePath(item.sourcePath);
+    try {
+      final baseName = _stripExt(item.displayName);
+      final ext = settings.format.ext;
 
-    final docJson = item.document.toJsonString();
-    final optsJson = settings.toOptionsJson(
-      colorSpaceOverride: item.document.print.outputColorSpace,
-      thumbnailPath: thumbnailPath,
-      thumbnailMaxEdge: thumbnailMaxEdge,
-    );
+      final docJson = item.document.toJsonString();
+      final optsJson = settings.toOptionsJson(
+        colorSpaceOverride: item.document.print.outputColorSpace,
+        thumbnailPath: thumbnailPath,
+        thumbnailMaxEdge: thumbnailMaxEdge,
+      );
 
-    if (Platform.isAndroid) {
-      final outFileName = '$baseName.$ext';
-      final tmpDir = await getTemporaryDirectory();
-      final tmpPath =
-          '${tmpDir.path}${Platform.pathSeparator}exp_${DateTime.now().microsecondsSinceEpoch}.$ext';
-      final res = await PhotonWorker.instance.exportPhoto(
-        srcPath: readableSrc,
-        docJson: docJson,
-        exportOptionsJson: optsJson,
-        outPath: tmpPath,
-      );
-      if (res['ok'] != true) {
-        throw StateError(res['error']?.toString() ?? 'Export failed');
-      }
-      debugPrint(
-        '[PhotonExport] fmt=${settings.format.wire} ${res['width']}x${res['height']} '
-        'bytes=${res['bytes']} total=${res['total_ms']}ms'
-        '(dec=${res['decode_ms']},gpu=${res['gpu_spectral_ms']},sen=${res['sensor_finalize_ms']},enc=${res['encode_ms']})',
-      );
-      return StorageService.instance.saveExportedToPictures(
-        tempPath: tmpPath,
-        fileName: outFileName,
-        mimeType: settings.format.mimeType,
-        dateTakenMs: item.importedAtMs > 0 ? item.importedAtMs : null,
-      );
-    } else {
-      final dir = settings.windowsOutputDir ??
-          await StorageService.instance.resolveWindowsExportDir(
-            (await AppSettingsStore.instance.load()).windowsLightplateDir,
+      if (Platform.isAndroid) {
+        final outFileName = '$baseName.$ext';
+        final tmpDir = await getTemporaryDirectory();
+        final tmpPath =
+            '${tmpDir.path}${Platform.pathSeparator}exp_${DateTime.now().microsecondsSinceEpoch}.$ext';
+        try {
+          final res = await PhotonWorker.instance.exportPhoto(
+            srcPath: readableSrc,
+            docJson: docJson,
+            exportOptionsJson: optsJson,
+            outPath: tmpPath,
           );
-      final outFileName = resolveUniqueFileName(dir, baseName, ext);
-      final outPath = '$dir${Platform.pathSeparator}$outFileName';
-      final res = await PhotonWorker.instance.exportPhoto(
-        srcPath: readableSrc,
-        docJson: docJson,
-        exportOptionsJson: optsJson,
-        outPath: outPath,
-      );
-      if (res['ok'] != true) {
-        throw StateError(res['error']?.toString() ?? 'Export failed');
+          if (res['ok'] != true) {
+            throw StateError(res['error']?.toString() ?? 'Export failed');
+          }
+          debugPrint(
+            '[PhotonExport] fmt=${settings.format.wire} ${res['width']}x${res['height']} '
+            'bytes=${res['bytes']} total=${res['total_ms']}ms'
+            '(dec=${res['decode_ms']},gpu=${res['gpu_spectral_ms']},sen=${res['sensor_finalize_ms']},enc=${res['encode_ms']})',
+          );
+          return await StorageService.instance.saveExportedToPictures(
+            tempPath: tmpPath,
+            fileName: outFileName,
+            mimeType: settings.format.mimeType,
+            dateTakenMs: item.importedAtMs > 0 ? item.importedAtMs : null,
+          );
+        } finally {
+          try {
+            final leftover = File(tmpPath);
+            if (await leftover.exists()) {
+              await leftover.delete();
+            }
+          } catch (_) {}
+        }
+      } else {
+        final dir = settings.windowsOutputDir ??
+            await StorageService.instance.resolveWindowsExportDir(
+              (await AppSettingsStore.instance.load()).windowsLightplateDir,
+            );
+        final outFileName = resolveUniqueFileName(dir, baseName, ext);
+        final outPath = '$dir${Platform.pathSeparator}$outFileName';
+        final res = await PhotonWorker.instance.exportPhoto(
+          srcPath: readableSrc,
+          docJson: docJson,
+          exportOptionsJson: optsJson,
+          outPath: outPath,
+        );
+        if (res['ok'] != true) {
+          throw StateError(res['error']?.toString() ?? 'Export failed');
+        }
+        debugPrint(
+          '[PhotonExport] fmt=${settings.format.wire} ${res['width']}x${res['height']} '
+          'bytes=${res['bytes']} total=${res['total_ms']}ms'
+          '(dec=${res['decode_ms']},gpu=${res['gpu_spectral_ms']},sen=${res['sensor_finalize_ms']},enc=${res['encode_ms']})',
+        );
+        return outPath;
       }
-      debugPrint(
-        '[PhotonExport] fmt=${settings.format.wire} ${res['width']}x${res['height']} '
-        'bytes=${res['bytes']} total=${res['total_ms']}ms'
-        '(dec=${res['decode_ms']},gpu=${res['gpu_spectral_ms']},sen=${res['sensor_finalize_ms']},enc=${res['encode_ms']})',
-      );
-      return outPath;
+    } finally {
+      if (!hasOverride) {
+        await StorageService.instance.releaseReadablePath(readableSrc);
+      }
     }
   }
 

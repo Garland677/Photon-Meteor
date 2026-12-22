@@ -168,15 +168,13 @@ pub fn export_rendered_image_ext(
         }
         ExportFormat::Jpeg => {
             let quality = opts.quality.clamp(10, 100);
-            let mut jpg = encode_rgb8_jpeg(width, height, rgba8, quality)?;
+            let jpg = encode_rgb8_jpeg(width, height, rgba8, quality)?;
             let mut segs = Vec::new();
             if let Some(exif) = exif_tiff.as_deref() {
                 segs.push(build_app1_exif(exif));
             }
             segs.push(build_app2_icc(&icc_profile));
-            jpg = inject_jpeg_segments(&jpg, &segs)?;
-            std::fs::write(out_path, &jpg).map_err(|e| CoreError::Io(e.to_string()))?;
-            jpg.len()
+            write_jpeg_with_segments(out_path, &jpg, &segs)?
         }
         ExportFormat::UltraHdrJpeg => {
             let quality = opts.quality.clamp(10, 100);
@@ -604,6 +602,29 @@ fn build_app1_xmp(xml: &str) -> Vec<u8> {
     payload.extend_from_slice(ns);
     payload.extend_from_slice(xml.as_bytes());
     jpeg_segment(0xE1, &payload)
+}
+
+fn write_jpeg_with_segments(
+    out_path: &Path,
+    jpeg: &[u8],
+    segments: &[Vec<u8>],
+) -> Result<usize, CoreError> {
+    use std::io::Write;
+    if jpeg.len() < 4 || jpeg[0] != 0xFF || jpeg[1] != 0xD8 {
+        return Err(CoreError::Io("invalid JPEG stream".to_string()));
+    }
+    let file = File::create(out_path).map_err(|e| CoreError::Io(e.to_string()))?;
+    let mut writer = BufWriter::new(file);
+    writer.write_all(&jpeg[..2]).map_err(|e| CoreError::Io(e.to_string()))?;
+    let mut total = 2_usize;
+    for seg in segments {
+        writer.write_all(seg).map_err(|e| CoreError::Io(e.to_string()))?;
+        total += seg.len();
+    }
+    writer.write_all(&jpeg[2..]).map_err(|e| CoreError::Io(e.to_string()))?;
+    total += jpeg.len() - 2;
+    writer.flush().map_err(|e| CoreError::Io(e.to_string()))?;
+    Ok(total)
 }
 
 fn inject_jpeg_segments(jpeg: &[u8], segments: &[Vec<u8>]) -> Result<Vec<u8>, CoreError> {

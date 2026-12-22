@@ -41,7 +41,7 @@ void main() {
 
       final winSvc = AppUpdateService(isAndroidOverride: false, isWindowsOverride: true);
       expect(winSvc.expectedAssetName('1.2.2'), 'Photon-Meteor-v1.2.2-windows-x64.zip');
-      expect(winSvc.currentVersion, '1.3.2');
+      expect(winSvc.currentVersion, '1.3.3');
 
       // 1. Newer release available -> updateAvailable + hasNewerVersion
       final svcUpdate = AppUpdateService(

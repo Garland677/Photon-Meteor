@@ -405,5 +405,6 @@
   "rawEngineerProjectSaved": "Raw Engineer project saved",
   "githubStarPrefix": "If you like Photon Meteor~ please give my ",
   "githubStarLinkText": "GitHub page",
-  "githubStarSuffix": " a star"
+  "githubStarSuffix": " a star",
+  "thumbnailsClearedRebuilding": "Thumbnails were deleted externally, rebuilding..."
 }

@@ -85,6 +85,11 @@ class HomePage extends StatefulWidget {
   final bool enableNativeCamera;
   final AppUpdateService? updateService;
 
+  static bool areAllThumbnailsExternallyCleared(
+    List<PhotoLibraryItem> items,
+    Set<String> missingOriginalIds,
+  ) => _HomePageState.areAllThumbnailsExternallyCleared(items, missingOriginalIds);
+
   @override
   State<HomePage> createState() => _HomePageState();
 }
@@ -225,14 +230,138 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     });
   }
 
+  bool _rebuildingThumbnails = false;
+
+  /// Returns true when there is at least one non-project photo whose original exists,
+  /// at least one of those items previously had a recorded thumbnail path, and ZERO
+  /// of those thumbnail files currently exist on disk (e.g. wiped by an external cleaner).
+  static bool areAllThumbnailsExternallyCleared(
+    List<PhotoLibraryItem> items,
+    Set<String> missingOriginalIds,
+  ) {
+    final rebuildable = items
+        .where((it) => !it.isProject && !missingOriginalIds.contains(it.id))
+        .toList();
+    if (rebuildable.isEmpty) return false;
+    var hadRecordedThumb = false;
+    for (final it in rebuildable) {
+      final p = it.thumbnailPath;
+      if (p != null && p.isNotEmpty) {
+        hadRecordedThumb = true;
+        final f = File(p);
+        if (f.existsSync() && f.lengthSync() > 0) {
+          return false;
+        }
+      }
+    }
+    return hadRecordedThumb;
+  }
+
+  Future<void> _checkAndRebuildClearedThumbnails() async {
+    if (!widget.enableNativeBridge || _rebuildingThumbnails || !mounted) return;
+    if (!areAllThumbnailsExternallyCleared(_items, _missingOriginalIds)) return;
+    final rebuildable = _items
+        .where((it) => !it.isProject && !_missingOriginalIds.contains(it.id))
+        .toList();
+    if (rebuildable.isEmpty) return;
+
+    _rebuildingThumbnails = true;
+    final nav = Navigator.of(context, rootNavigator: true);
+    final progress = ValueNotifier<({int done, int total, String name})>(
+      (done: 0, total: rebuildable.length, name: rebuildable.first.displayName),
+    );
+    final route = DialogRoute<void>(
+      context: context,
+      barrierDismissible: false,
+      builder: (ctx) => _buildRebuildThumbnailsDialog(ctx, progress),
+    );
+    final dialogFuture = nav.push(route);
+    try {
+      final updatedById = <String, PhotoLibraryItem>{};
+      for (var i = 0; i < rebuildable.length; i++) {
+        final it = rebuildable[i];
+        progress.value = (done: i, total: rebuildable.length, name: it.displayName);
+        try {
+          final refreshed = await LibraryStore.instance.refreshThumbnail(it);
+          updatedById[refreshed.id] = refreshed;
+        } catch (_) {}
+        progress.value = (done: i + 1, total: rebuildable.length, name: it.displayName);
+      }
+      if (updatedById.isNotEmpty) {
+        final merged = _items
+            .map((it) => updatedById[it.id] ?? it)
+            .toList(growable: false);
+        await LibraryStore.instance.saveAll(merged);
+        if (mounted) {
+          setState(() => _items = merged);
+        }
+      }
+    } finally {
+      _rebuildingThumbnails = false;
+      if (route.navigator != null) {
+        nav.removeRoute(route);
+      }
+      await dialogFuture;
+      progress.dispose();
+    }
+  }
+
+  Widget _buildRebuildThumbnailsDialog(
+    BuildContext ctx,
+    ValueNotifier<({int done, int total, String name})> progress,
+  ) {
+    final l10n = AppLocalizations.of(ctx)!;
+    final theme = Theme.of(ctx);
+    return AlertDialog(
+      key: const ValueKey<String>('home_rebuild_thumbs_dialog'),
+      title: Text(l10n.thumbnailsClearedRebuilding),
+      content: SizedBox(
+        width: 340,
+        child: ValueListenableBuilder<({int done, int total, String name})>(
+          valueListenable: progress,
+          builder: (_, p, _) {
+            final ratio = p.total > 0 ? (p.done / p.total).clamp(0.0, 1.0) : null;
+            return Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                LinearProgressIndicator(value: ratio),
+                const SizedBox(height: 10),
+                Text(
+                  l10n.importingProgress(p.done, p.total),
+                  style: theme.textTheme.bodyMedium,
+                ),
+                if (p.name.isNotEmpty) ...[
+                  const SizedBox(height: 4),
+                  Text(
+                    p.name,
+                    style: theme.textTheme.bodySmall,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                  ),
+                ],
+              ],
+            );
+          },
+        ),
+      ),
+    );
+  }
+
   Future<void> _syncOriginalsAndPmCamera() async {
     if (widget.enableNativeBridge || widget.updateService != null) {
       unawaited(_checkPendingUpdateResult());
       unawaited(_updateService.cleanupUpdateCache());
       unawaited(_checkForAppUpdate());
     }
+    unawaited(
+      StorageService.instance.cleanupTransientCaches(
+        keepPaths: ExportQueueService.instance.activeSourceOverrides,
+      ),
+    );
     await _reconcileLegacyCameraCacheItems();
     await _refreshOriginalAvailability();
+    await _checkAndRebuildClearedThumbnails();
     await _scanAndImportPmCameraPhotos();
     await _syncExternalPmreProjectsAndValidate();
     await _syncMissingLightplateCovers();
@@ -618,7 +747,19 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
       }
     }
 
-    if (!Platform.isAndroid || forceFilePicker) {
+    if (Platform.isAndroid && forceFilePicker) {
+      final pickedDocs = await StorageService.instance.pickDocumentsAndroid();
+      if (pickedDocs != null) {
+        paths = pickedDocs;
+      } else {
+        final res = await FilePicker.platform.pickFiles(
+          allowMultiple: true,
+          type: FileType.any,
+        );
+        if (res == null) return;
+        paths = res.paths.whereType<String>().where((p) => p.trim().isNotEmpty).toList();
+      }
+    } else if (!Platform.isAndroid) {
       final res = await FilePicker.platform.pickFiles(
         allowMultiple: true,
         type: Platform.isWindows ? FileType.custom : FileType.any,

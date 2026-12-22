@@ -153,12 +153,28 @@ class ExportQueueService {
   Timer? _unthrottleTimer;
   bool _appForeground = true;
 
+  /// Pure helper for determining whether GPU yield mode should be active.
+  /// On Android, keep GPU yield enabled whenever an export is running — even in background —
+  /// so system SurfaceFlinger / launcher / other apps never stall during background export.
+  @visibleForTesting
+  static bool shouldEnableUiYieldMode({
+    required bool isAndroid,
+    required bool appForeground,
+    required bool running,
+  }) {
+    if (!running) return false;
+    return isAndroid ? true : appForeground;
+  }
+
   void _syncUiYieldMode() {
     if (_runnerOverride != null) return;
-    // Split GPU compute submissions into short chunks whenever the app UI is in foreground
-    // AND an export is running, so Flutter 60/120Hz animations stay smooth without shrinking
-    // spectral tiles or throttling CPU cores unnecessarily.
-    PhotonBridge.instance.setUiYieldMode(_appForeground && _running);
+    PhotonBridge.instance.setUiYieldMode(
+      shouldEnableUiYieldMode(
+        isAndroid: Platform.isAndroid,
+        appForeground: _appForeground,
+        running: _running,
+      ),
+    );
   }
 
   void setAppForeground(bool foreground) {
@@ -392,6 +408,12 @@ class ExportQueueService {
 
         _syncPendingState();
         await _syncNotification(pendingCount.value);
+        // Round 183 (v1.3.3): On Android batch exports, insert a brief 100ms breather
+        // between consecutive photos so Android GC, GPU memory reclamation, and system UI
+        // remain responsive across multi-photo queues.
+        if (Platform.isAndroid && _queue.isNotEmpty && _runnerOverride == null) {
+          await Future<void>.delayed(const Duration(milliseconds: 100));
+        }
       }
     } finally {
       _running = false;

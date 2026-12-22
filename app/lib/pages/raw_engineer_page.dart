@@ -198,16 +198,23 @@ class _RawEngineerPageState extends State<RawEngineerPage> with SingleTickerProv
     }
     _curveRawPreviewImage?.dispose();
     _vertexLoupeNotifier.dispose();
+    for (final p in _leasedPlatePaths) {
+      unawaited(StorageService.instance.releaseReadablePath(p));
+    }
+    _leasedPlatePaths.clear();
     super.dispose();
   }
+
+  final List<String> _leasedPlatePaths = <String>[];
 
   Future<void> _ensureReadablePlatePaths() async {
     for (final plate in _project.allPlates) {
       final raw = _resolvedPaths[plate.id] ?? plate.sourcePath;
       if (raw.isEmpty) continue;
       if (raw.startsWith('content://') || !await File(raw).exists()) {
-        final readable = await StorageService.instance.resolveReadablePath(raw);
+        final readable = await StorageService.instance.acquireReadablePath(raw);
         if (readable.isNotEmpty) {
+          _leasedPlatePaths.add(readable);
           _resolvedPaths[plate.id] = readable;
         }
       }

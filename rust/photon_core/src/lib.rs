@@ -58,6 +58,8 @@ static BACKGROUND_THROTTLE: std::sync::atomic::AtomicBool =
 static UI_YIELD_MODE: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 static BG_RAYON_POOL: std::sync::OnceLock<rayon::ThreadPool> = std::sync::OnceLock::new();
+#[cfg(target_os = "android")]
+static EXPORT_RAYON_POOL: std::sync::OnceLock<rayon::ThreadPool> = std::sync::OnceLock::new();
 
 #[cfg(unix)]
 extern "C" {
@@ -128,6 +130,51 @@ where
         background_pool().install(f)
     } else {
         f()
+    }
+}
+
+#[cfg(target_os = "android")]
+fn export_pool() -> &'static rayon::ThreadPool {
+    EXPORT_RAYON_POOL.get_or_init(|| {
+        let cores = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4);
+        // Round 183 (v1.3.3): Dedicated low-priority export pool on Android.
+        // Cap at 2-3 threads (e.g. 2 on 6-8 core SoCs, 3 on 9+ core SoCs) and set
+        // nice +10 (Android THREAD_PRIORITY_BACKGROUND) so SystemUI, SurfaceFlinger,
+        // touch input, and other foreground apps keep ample big/mid-core headroom.
+        let threads = (cores / 3).clamp(2, 3);
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(threads)
+            .thread_name(|idx| format!("photon-exp-{idx}"))
+            .start_handler(|_| {
+                #[cfg(unix)]
+                unsafe {
+                    // PRIO_PROCESS = 0, who = 0 sets the calling thread's nice value on Linux/Android.
+                    // nice +10 aligns with Android Process.THREAD_PRIORITY_BACKGROUND.
+                    let _ = setpriority(0, 0, 10);
+                }
+            })
+            .build()
+            .expect("build android export rayon pool")
+    })
+}
+
+/// Runs heavy export work inside the dedicated low-priority (nice +10, 2-3 threads) export
+/// Rayon pool on Android, or the throttled/full pool on desktop, preventing CPU & memory-bus
+/// starvation of Android SystemUI/SurfaceFlinger during photo export.
+pub fn run_export_pool<F, R>(f: F) -> R
+where
+    F: FnOnce() -> R + Send,
+    R: Send,
+{
+    #[cfg(target_os = "android")]
+    {
+        export_pool().install(f)
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        run_throttled_if_enabled(f)
     }
 }
 

@@ -12,6 +12,180 @@ class StorageService {
 
   static const MethodChannel _channel = MethodChannel('com.photonmeteor/storage');
   final Map<String, Future<String>> _inflightMaterialize = {};
+  final Map<String, int> _activeReadableLeases = {};
+
+  static String _normCacheKey(String path) => path.replaceAll('\\', '/');
+
+  /// Returns true ONLY for ephemeral decoded/materialized copies managed by StorageService
+  /// (`uri_read/` and `heic_cache/`). Never returns true for real user external files.
+  static bool isManagedTransientCachePath(String? path) {
+    if (path == null || path.isEmpty || path.startsWith('content://')) {
+      return false;
+    }
+    final norm = _normCacheKey(path).toLowerCase();
+    return norm.contains('/uri_read/') || norm.contains('/heic_cache/');
+  }
+
+  /// Acquires a ref-counted lease on a readable local path for [sourcePath].
+  /// Always pair with [releaseReadablePath] (or use [withReadablePath]) so private
+  /// `uri_read/` and `heic_cache/` copies are deleted immediately after use.
+  Future<String> acquireReadablePath(String sourcePath) async {
+    String? intermediateUriCopy;
+    String resolved;
+    if (sourcePath.startsWith('content://')) {
+      final rawLocal = await _resolveContentUriCoalesced(sourcePath);
+      resolved = await decodeHeicIfNeeded(rawLocal);
+      if (resolved != rawLocal && isManagedTransientCachePath(rawLocal)) {
+        intermediateUriCopy = rawLocal;
+      }
+    } else {
+      resolved = await decodeHeicIfNeeded(sourcePath);
+    }
+
+    if (isManagedTransientCachePath(resolved)) {
+      final key = _normCacheKey(resolved);
+      _activeReadableLeases[key] = (_activeReadableLeases[key] ?? 0) + 1;
+    }
+
+    // If a content:// HEIC/AVIF was materialized to uri_read/ and decoded to heic_cache/*.png,
+    // immediately remove the unleased intermediate uri_read/ copy.
+    if (intermediateUriCopy != null) {
+      final interKey = _normCacheKey(intermediateUriCopy);
+      if ((_activeReadableLeases[interKey] ?? 0) <= 0) {
+        try {
+          final f = File(intermediateUriCopy);
+          if (f.existsSync()) f.deleteSync();
+        } catch (_) {}
+      }
+    }
+    return resolved;
+  }
+
+  /// Releases a ref-counted lease obtained from [acquireReadablePath].
+  /// When the last lease drops to 0, deletes the transient `uri_read/` or `heic_cache/` file.
+  Future<void> releaseReadablePath(String? resolvedPath) async {
+    if (!isManagedTransientCachePath(resolvedPath)) return;
+    final key = _normCacheKey(resolvedPath!);
+    final prev = _activeReadableLeases[key] ?? 0;
+    if (prev <= 1) {
+      _activeReadableLeases.remove(key);
+      try {
+        final f = File(resolvedPath);
+        if (await f.exists()) {
+          await f.delete();
+        }
+      } catch (_) {}
+    } else {
+      _activeReadableLeases[key] = prev - 1;
+    }
+  }
+
+  /// Runs [action] with a leased readable path for [sourcePath] and immediately
+  /// deletes any transient `uri_read/` or `heic_cache/` copy once [action] completes.
+  Future<T> withReadablePath<T>(
+    String sourcePath,
+    Future<T> Function(String readablePath) action,
+  ) async {
+    final readable = await acquireReadablePath(sourcePath);
+    try {
+      return await action(readable);
+    } finally {
+      await releaseReadablePath(readable);
+    }
+  }
+
+  /// Deletes any unleased cached copies (`uri_read/` & `heic_cache/`) associated with [sourcePath].
+  Future<void> deleteCachedFilesForSource(String sourcePath) async {
+    if (sourcePath.isEmpty) return;
+    try {
+      final cacheDir = await getTemporaryDirectory();
+      if (sourcePath.startsWith('content://')) {
+        final tempDir = Directory('${cacheDir.path}${Platform.pathSeparator}uri_read');
+        if (await tempDir.exists()) {
+          final prefix = 'src_${_stableHashHex(sourcePath)}';
+          await for (final ent in tempDir.list()) {
+            if (ent is! File) continue;
+            final base = ent.path.split(Platform.pathSeparator).last;
+            if (!base.startsWith(prefix)) continue;
+            final key = _normCacheKey(ent.path);
+            if ((_activeReadableLeases[key] ?? 0) > 0) continue;
+            try {
+              await ent.delete();
+            } catch (_) {}
+          }
+        }
+      } else if (_isHeicExtension(sourcePath)) {
+        final heicDir = Directory('${cacheDir.path}${Platform.pathSeparator}heic_cache');
+        if (await heicDir.exists()) {
+          final srcFile = File(sourcePath);
+          final stat = srcFile.existsSync() ? srcFile.statSync() : null;
+          final sig = '${sourcePath}_${stat?.size ?? 0}_${stat?.modified.millisecondsSinceEpoch ?? 0}';
+          final candidate = File('${heicDir.path}${Platform.pathSeparator}heic_${_stableHashHex(sig)}.png');
+          final key = _normCacheKey(candidate.path);
+          if ((_activeReadableLeases[key] ?? 0) <= 0 && await candidate.exists()) {
+            try {
+              await candidate.delete();
+            } catch (_) {}
+          }
+        }
+      }
+    } catch (_) {}
+  }
+
+  /// Cleans up stale/unleased transient caches across both Android and Windows:
+  /// `uri_read/`, `heic_cache/`, legacy `photon_export_cache/`, `file_picker/`, and
+  /// orphaned `exp_*` temporary export files (preserving any actively leased or kept paths).
+  Future<void> cleanupTransientCaches({
+    Set<String> keepPaths = const <String>{},
+  }) async {
+    try {
+      final cacheDir = await getTemporaryDirectory();
+      final protected = <String>{
+        ...keepPaths.where((p) => p.isNotEmpty).map(_normCacheKey),
+        ..._activeReadableLeases.keys,
+      };
+      for (final sub in const <String>['uri_read', 'heic_cache', 'photon_export_cache', 'file_picker']) {
+        final dir = Directory('${cacheDir.path}${Platform.pathSeparator}$sub');
+        if (!await dir.exists()) continue;
+        await for (final ent in dir.list(recursive: true, followLinks: false)) {
+          if (ent is! File) continue;
+          final key = _normCacheKey(ent.path);
+          if (protected.contains(key)) continue;
+          try {
+            await ent.delete();
+          } catch (_) {}
+        }
+      }
+      // Also sweep orphaned `exp_*` temp export files older than 5 minutes.
+      final now = DateTime.now();
+      await for (final ent in cacheDir.list(recursive: false, followLinks: false)) {
+        if (ent is! File) continue;
+        final base = ent.path.split(Platform.pathSeparator).last;
+        if (!base.startsWith('exp_')) continue;
+        final key = _normCacheKey(ent.path);
+        if (protected.contains(key)) continue;
+        try {
+          final mod = await ent.lastModified();
+          if (now.difference(mod) >= const Duration(minutes: 5)) {
+            await ent.delete();
+          }
+        } catch (_) {}
+      }
+    } catch (_) {}
+  }
+
+  /// Opens Android's native `ACTION_OPEN_DOCUMENT` picker returning persistent `content://` URIs
+  /// without copying selected files into `cache/file_picker/`.
+  Future<List<String>?> pickDocumentsAndroid() async {
+    if (!Platform.isAndroid) return null;
+    try {
+      final res = await _channel.invokeMethod<List<dynamic>>('pickDocuments');
+      if (res == null) return null;
+      return res.whereType<String>().where((s) => s.trim().isNotEmpty).toList();
+    } catch (_) {
+      return null;
+    }
+  }
 
   static String _stableHashHex(String input) {
     var hash = 0x811c9dc5;
@@ -325,20 +499,25 @@ class StorageService {
     } catch (_) {}
   }
 
-  Future<String> resolveReadablePath(String sourcePath) async {
-    if (!sourcePath.startsWith('content://')) {
-      return decodeHeicIfNeeded(sourcePath);
-    }
+  Future<String> _resolveContentUriCoalesced(String sourcePath) async {
     final inflight = _inflightMaterialize[sourcePath];
     if (inflight != null) return inflight;
 
-    final future = _resolveContentUriSerialized(sourcePath).then(decodeHeicIfNeeded);
+    final future = _resolveContentUriSerialized(sourcePath);
     _inflightMaterialize[sourcePath] = future;
     try {
       return await future;
     } finally {
       _inflightMaterialize.remove(sourcePath);
     }
+  }
+
+  Future<String> resolveReadablePath(String sourcePath) async {
+    if (!sourcePath.startsWith('content://')) {
+      return decodeHeicIfNeeded(sourcePath);
+    }
+    final local = await _resolveContentUriCoalesced(sourcePath);
+    return decodeHeicIfNeeded(local);
   }
 
   Future<String> _resolveContentUriSerialized(String sourcePath) async {

@@ -278,11 +278,13 @@ class _LightfilmPresetPanelState extends State<LightfilmPresetPanel> {
         final outPng =
             '${tempDir.path}${Platform.pathSeparator}lp_cover_${DateTime.now().microsecondsSinceEpoch}.png';
         String srcPath;
+        var leasedSrc = false;
         EditDocument renderDoc;
         if (source == LightplateCoverSource.currentPhoto &&
             widget.photoPath != null &&
             widget.photoPath!.isNotEmpty) {
-          srcPath = await StorageService.instance.resolveReadablePath(widget.photoPath!);
+          srcPath = await StorageService.instance.acquireReadablePath(widget.photoPath!);
+          leasedSrc = true;
           renderDoc = docSnapshot ?? widget.currentDocument;
         } else {
           srcPath = await StorageService.instance.ensureEmbeddedReferencePath();
@@ -306,12 +308,18 @@ class _LightfilmPresetPanelState extends State<LightfilmPresetPanel> {
             spectralInit: isStylePreset ? preset.spectralInitConfig : null,
           );
         }
-        await PhotonWorker.instance.renderThumbnailPng(
-          srcPath: srcPath,
-          docJson: renderDoc.toJsonString(),
-          maxEdge: 720,
-          outPngPath: outPng,
-        );
+        try {
+          await PhotonWorker.instance.renderThumbnailPng(
+            srcPath: srcPath,
+            docJson: renderDoc.toJsonString(),
+            maxEdge: 720,
+            outPngPath: outPng,
+          );
+        } finally {
+          if (leasedSrc) {
+            await StorageService.instance.releaseReadablePath(srcPath);
+          }
+        }
         final outFile = File(outPng);
         if (await outFile.exists() && await outFile.length() > 0) {
           final bytes = await outFile.readAsBytes();
