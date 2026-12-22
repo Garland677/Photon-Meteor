@@ -15,6 +15,7 @@
 ---
 <img width="3428" height="2742" alt="ResizedImage_2026-12-12_01-10-20_1947" src="https://github.com/user-attachments/assets/bb7aed83-edc8-4c08-9478-1d0394664577" />
 <img width="3840" height="2112" alt="2026-12-07_00-20-58" src="https://github.com/user-attachments/assets/f6736879-704e-4c6d-a4bb-16185a67ad2d" />
+<img width="225" height="228" alt="2026-12-22_23-41-08" src="https://github.com/user-attachments/assets/7d4f6b5d-102e-49ad-acc2-3b6a98122c4d" />支持我
 
 ## 1. 设计原理、光片渲染管线与学术致谢
 
