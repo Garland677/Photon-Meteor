@@ -1,6 +1,7 @@
 import 'dart:convert';
 import 'dart:math' as math;
 
+import 'curve_math.dart';
 import 'edit_document.dart';
 
 const int kRawEngineerMaxPlates = 50;
@@ -129,7 +130,7 @@ class ReMaskSpec {
       );
 }
 
-/// Default identity energy curve `y = x` over [-6, 6] EV (standard 3 points).
+/// Default identity energy curve `y = x` over [-6, +6] EV (standard 3 points).
 Curve1D defaultReEnergyCurve() => Curve1D(
       points: const <CurvePoint>[
         CurvePoint(x: -6.0, y: -6.0),
@@ -137,6 +138,55 @@ Curve1D defaultReEnergyCurve() => Curve1D(
         CurvePoint(x: 6.0, y: 6.0),
       ],
     );
+
+/// Builds the read-only composite 3-layer Restore curve over `[-6, +6]` EV by summing
+/// the exact linear energies of the 3 Raw Engineer preset layers:
+/// `E_out = 2^c1(x) + 2^c2(x) + 2^c3(x)`, `y = log2(E_out)`.
+Curve1D buildRestoreCompositeCurve(double highlights, double shadows) {
+  final hi = highlights.isFinite ? highlights.clamp(-1.0, 1.0) : 0.0;
+  final sh = shadows.isFinite ? shadows.clamp(-1.0, 1.0) : 0.0;
+  final yA = (0.75 + 0.25 * hi).clamp(0.0, 1.0);
+  final yB = (0.63 + 0.0625 * hi).clamp(0.0, 1.0);
+  final yD = (0.37 + 0.25 * sh).clamp(0.0, 1.0);
+  final yC = (0.42 + 0.0625 * sh).clamp(0.0, 1.0);
+
+  double toEv(double u) => -6.0 + 12.0 * u;
+
+  final c1 = Curve1D(
+    points: <CurvePoint>[
+      CurvePoint(x: toEv(0.50), y: toEv(0.00)),
+      CurvePoint(x: toEv(0.75), y: toEv(yA)),
+      CurvePoint(x: toEv(1.00), y: toEv(1.00)),
+    ],
+  );
+  final c2 = Curve1D(
+    points: <CurvePoint>[
+      CurvePoint(x: toEv(0.25), y: toEv(0.00)),
+      CurvePoint(x: toEv(0.50), y: toEv(yC)),
+      CurvePoint(x: toEv(0.75), y: toEv(yB)),
+      CurvePoint(x: toEv(1.00), y: toEv(0.75)),
+    ],
+  );
+  final c3 = Curve1D(
+    points: <CurvePoint>[
+      CurvePoint(x: toEv(0.00), y: toEv(0.00)),
+      CurvePoint(x: toEv(0.50), y: toEv(yD)),
+      CurvePoint(x: toEv(1.00), y: toEv(0.50)),
+    ],
+  );
+
+  const samples = 25;
+  final pts = <CurvePoint>[];
+  for (var i = 0; i < samples; i++) {
+    final x = -6.0 + 12.0 * (i / (samples - 1));
+    final e1 = math.pow(2.0, evaluateCurvePchip(c1, x, CurveExtrapolation.tangent).clamp(-24.0, 24.0)).toDouble();
+    final e2 = math.pow(2.0, evaluateCurvePchip(c2, x, CurveExtrapolation.tangent).clamp(-24.0, 24.0)).toDouble();
+    final e3 = math.pow(2.0, evaluateCurvePchip(c3, x, CurveExtrapolation.tangent).clamp(-24.0, 24.0)).toDouble();
+    final y = (math.log(math.max(e1 + e2 + e3, 1e-12)) / math.ln2).clamp(-6.0, 6.0);
+    pts.add(CurvePoint(x: x, y: y));
+  }
+  return Curve1D(points: pts);
+}
 
 /// Default zero-absorption spectral filter curve over 380–780 nm (standard 3 points).
 Curve1D defaultReAbsorptionCurve() => Curve1D(
@@ -298,6 +348,7 @@ class ReGroupNode extends ReNode {
     this.scale = 1.0,
     this.rotationDeg = 0.0,
     this.flipX = false,
+    this.enabled = true,
     this.children = const <ReNode>[],
   }) : absorptionCurve = absorptionCurve ?? defaultReAbsorptionCurve();
 
@@ -311,6 +362,7 @@ class ReGroupNode extends ReNode {
   final double scale;
   final double rotationDeg;
   final bool flipX;
+  final bool enabled;
   final List<ReNode> children;
 
   bool get hasNonTrivialFilter {
@@ -344,6 +396,7 @@ class ReGroupNode extends ReNode {
     double? scale,
     double? rotationDeg,
     bool? flipX,
+    bool? enabled,
     List<ReNode>? children,
   }) =>
       ReGroupNode(
@@ -357,6 +410,7 @@ class ReGroupNode extends ReNode {
         scale: scale ?? this.scale,
         rotationDeg: rotationDeg ?? this.rotationDeg,
         flipX: flipX ?? this.flipX,
+        enabled: enabled ?? this.enabled,
         children: children ?? this.children,
       );
 
@@ -373,6 +427,7 @@ class ReGroupNode extends ReNode {
         'scale': scale.clamp(0.1, 8.0),
         'rotation_deg': rotationDeg.clamp(-180.0, 180.0),
         'flip_x': flipX,
+        'enabled': enabled,
         'children': children.map((c) => c.toJson(resolvedPaths: resolvedPaths)).toList(),
       };
 
@@ -397,6 +452,7 @@ class ReGroupNode extends ReNode {
       scale: ((json['scale'] as num?)?.toDouble() ?? 1.0).clamp(0.1, 8.0),
       rotationDeg: ((json['rotation_deg'] as num?)?.toDouble() ?? 0.0).clamp(-180.0, 180.0),
       flipX: json['flip_x'] as bool? ?? false,
+      enabled: json['enabled'] as bool? ?? true,
       children: (json['children'] as List<dynamic>? ?? const <dynamic>[])
           .whereType<Map<String, dynamic>>()
           .map(ReNode.fromJson)

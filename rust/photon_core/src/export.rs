@@ -604,6 +604,18 @@ fn build_app1_xmp(xml: &str) -> Vec<u8> {
     jpeg_segment(0xE1, &payload)
 }
 
+/// Returns the byte offset right after SOI + leading APP0 (JFIF) if present,
+/// so injected APP1 (EXIF/XMP) and APP2 (ICC) segments strictly follow JFIF order.
+fn jpeg_insert_offset_after_app0(jpeg: &[u8]) -> usize {
+    if jpeg.len() >= 6 && jpeg[2] == 0xFF && jpeg[3] == 0xE0 {
+        let seg_len = u16::from_be_bytes([jpeg[4], jpeg[5]]) as usize;
+        if seg_len >= 2 && 4 + seg_len <= jpeg.len() {
+            return 4 + seg_len;
+        }
+    }
+    2
+}
+
 fn write_jpeg_with_segments(
     out_path: &Path,
     jpeg: &[u8],
@@ -613,16 +625,17 @@ fn write_jpeg_with_segments(
     if jpeg.len() < 4 || jpeg[0] != 0xFF || jpeg[1] != 0xD8 {
         return Err(CoreError::Io("invalid JPEG stream".to_string()));
     }
+    let split = jpeg_insert_offset_after_app0(jpeg);
     let file = File::create(out_path).map_err(|e| CoreError::Io(e.to_string()))?;
     let mut writer = BufWriter::new(file);
-    writer.write_all(&jpeg[..2]).map_err(|e| CoreError::Io(e.to_string()))?;
-    let mut total = 2_usize;
+    writer.write_all(&jpeg[..split]).map_err(|e| CoreError::Io(e.to_string()))?;
+    let mut total = split;
     for seg in segments {
         writer.write_all(seg).map_err(|e| CoreError::Io(e.to_string()))?;
         total += seg.len();
     }
-    writer.write_all(&jpeg[2..]).map_err(|e| CoreError::Io(e.to_string()))?;
-    total += jpeg.len() - 2;
+    writer.write_all(&jpeg[split..]).map_err(|e| CoreError::Io(e.to_string()))?;
+    total += jpeg.len() - split;
     writer.flush().map_err(|e| CoreError::Io(e.to_string()))?;
     Ok(total)
 }
@@ -631,13 +644,14 @@ fn inject_jpeg_segments(jpeg: &[u8], segments: &[Vec<u8>]) -> Result<Vec<u8>, Co
     if jpeg.len() < 4 || jpeg[0] != 0xFF || jpeg[1] != 0xD8 {
         return Err(CoreError::Io("invalid JPEG stream".to_string()));
     }
+    let split = jpeg_insert_offset_after_app0(jpeg);
     let extra_len: usize = segments.iter().map(|s| s.len()).sum();
     let mut out = Vec::with_capacity(jpeg.len() + extra_len);
-    out.extend_from_slice(&jpeg[..2]); // SOI
+    out.extend_from_slice(&jpeg[..split]); // SOI (+ APP0 JFIF if present)
     for seg in segments {
         out.extend_from_slice(seg);
     }
-    out.extend_from_slice(&jpeg[2..]);
+    out.extend_from_slice(&jpeg[split..]);
     Ok(out)
 }
 
@@ -901,8 +915,9 @@ hdrgm:Version=\"1.0\">\
 
     // Reserve fixed-size MPF APP2 (92 bytes total: 4 header + 4 "MPF\0" + 84 TIFF MPF payload)
     let mpf_placeholder = build_mpf_app2(0, 0, 0);
-    let prefix_bytes_len: usize = 2 + prefix_segs.iter().map(|s| s.len()).sum::<usize>();
-    // MPF TIFF header starts right after SOI(2) + prefix_segs + APP2_marker_len(4) + "MPF\0"(4)
+    let split = jpeg_insert_offset_after_app0(&raw_primary_jpg);
+    let prefix_bytes_len: usize = split + prefix_segs.iter().map(|s| s.len()).sum::<usize>();
+    // MPF TIFF header starts right after SOI(+APP0 JFIF) + prefix_segs + APP2_marker_len(4) + "MPF\0"(4)
     let mpf_tiff_start_in_file = prefix_bytes_len + 8;
     let total_primary_len = raw_primary_jpg.len()
         + prefix_segs.iter().map(|s| s.len()).sum::<usize>()
@@ -1493,5 +1508,63 @@ mod tests {
             }
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn round184_jpeg_inject_keeps_app0_jfif_immediately_after_soi() {
+        // Minimal SOI + APP0 (JFIF) + EOI stream
+        let mut fake_jpeg = vec![0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10];
+        fake_jpeg.extend_from_slice(b"JFIF      ");
+        fake_jpeg.extend_from_slice(&[0xFF, 0xD9]);
+        let app1 = jpeg_segment(0xE1, b"Exif  test");
+        let app2 = jpeg_segment(0xE2, b"ICC_PROFILE test");
+        let merged = inject_jpeg_segments(&fake_jpeg, &[app1, app2]).unwrap();
+        // SOI (0..2), APP0 (2..20), then APP1 (20..), then APP2
+        assert_eq!(&merged[0..2], &[0xFF, 0xD8]);
+        assert_eq!(&merged[2..4], &[0xFF, 0xE0]);
+        assert_eq!(&merged[20..22], &[0xFF, 0xE1]);
+    }
+
+    #[test]
+    fn round185_ultra_hdr_mpf_gainmap_offset_points_exact_to_soi() {
+        let (w, h) = (128_u32, 128_u32);
+        let mut rgba = Vec::with_capacity((w * h * 4) as usize);
+        let mut hdr = Vec::with_capacity((w * h) as usize);
+        for y in 0..h {
+            for x in 0..w {
+                let v = ((x + y) & 255) as u8;
+                rgba.extend_from_slice(&[v, v, v, 255]);
+                let lin = (v as f32 / 255.0) * 4.0;
+                hdr.push([lin, lin, lin, 1.0]);
+            }
+        }
+        let uhdr = encode_ultra_hdr_jpeg(w, h, &rgba, &hdr, 92, None).unwrap();
+        let mpf_sig = b"MPF\0";
+        let mpf_pos = uhdr.windows(4).position(|w| w == mpf_sig).expect("MPF APP2 must exist");
+        let mpf_tiff_start = mpf_pos + 4;
+        let le = &uhdr[mpf_tiff_start..mpf_tiff_start + 2] == b"II";
+        let rd16 = |o: usize| -> u16 {
+            let b: [u8; 2] = uhdr[o..o + 2].try_into().unwrap();
+            if le { u16::from_le_bytes(b) } else { u16::from_be_bytes(b) }
+        };
+        let rd32 = |o: usize| -> u32 {
+            let b: [u8; 4] = uhdr[o..o + 4].try_into().unwrap();
+            if le { u32::from_le_bytes(b) } else { u32::from_be_bytes(b) }
+        };
+        let ifd_off = rd32(mpf_tiff_start + 4) as usize;
+        let cnt = rd16(mpf_tiff_start + ifd_off) as usize;
+        let mut mp_entry_off = None;
+        for i in 0..cnt {
+            let e = mpf_tiff_start + ifd_off + 2 + i * 12;
+            if rd16(e) == 0xB002 {
+                mp_entry_off = Some(rd32(e + 8) as usize);
+            }
+        }
+        let eoff = mpf_tiff_start + mp_entry_off.expect("MP Entry tag 0xB002 must exist");
+        let gain_size = rd32(eoff + 20) as usize;
+        let gain_rel_off = rd32(eoff + 24) as usize;
+        let gain_abs = mpf_tiff_start + gain_rel_off;
+        assert_eq!(&uhdr[gain_abs..gain_abs + 2], &[0xFF, 0xD8], "MPF GainMap offset must point exactly to SOI 0xFF 0xD8");
+        assert_eq!(&uhdr[gain_abs + gain_size - 2..gain_abs + gain_size], &[0xFF, 0xD9], "MPF GainMap must end at EOI 0xFF 0xD9");
     }
 }

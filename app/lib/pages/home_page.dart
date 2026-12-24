@@ -40,6 +40,53 @@ class _CopiedClipboard {
 }
 
 class HomePage extends StatefulWidget {
+  /// Exact hit-test math matching SliverGridDelegateWithMaxCrossAxisExtent (childAspectRatio = 0.88).
+  @visibleForTesting
+  static int? computeGridHitIndex({
+    required double viewportWidth,
+    required double viewportHeight,
+    required double localDx,
+    required double localDy,
+    required double scrollOffset,
+    required int itemCount,
+    required bool isPortrait,
+    double spacing = 12.0,
+    double childAspectRatio = 0.88,
+  }) {
+    if (itemCount <= 0 || viewportWidth <= 0) return null;
+    final maxCrossAxisExtent = isPortrait ? 220.0 : 260.0;
+    final crossAxisCount = math.max(
+      1,
+      ((viewportWidth + spacing) / (maxCrossAxisExtent + spacing)).ceil(),
+    );
+    final usableWidth = math.max(0.0, viewportWidth - spacing * (crossAxisCount - 1));
+    final tileWidth = usableWidth / crossAxisCount;
+    if (tileWidth <= 0) return null;
+    final tileHeight = tileWidth / childAspectRatio;
+    final colStride = tileWidth + spacing;
+    final rowStride = tileHeight + spacing;
+
+    final clampedDx = localDx.clamp(0.0, viewportWidth);
+    final clampedDy = viewportHeight > 0 ? localDy.clamp(0.0, viewportHeight) : localDy;
+    final contentY = math.max(0.0, clampedDy + scrollOffset);
+
+    final col = (clampedDx / colStride).floor().clamp(0, crossAxisCount - 1);
+    final maxRow = (itemCount - 1) ~/ crossAxisCount;
+    final row = (contentY / rowStride).floor().clamp(0, maxRow);
+    var idx = row * crossAxisCount + col;
+    if (idx >= itemCount) {
+      idx = itemCount - 1;
+    }
+
+    final cellRow = idx ~/ crossAxisCount;
+    final cellCol = idx % crossAxisCount;
+    final rect = Rect.fromLTWH(cellCol * colStride, cellRow * rowStride, tileWidth, tileHeight);
+    final cx = clampedDx.clamp(rect.left, rect.right);
+    final cy = contentY.clamp(rect.top, rect.bottom);
+    final dx = clampedDx - cx;
+    final dy = contentY - cy;
+    return (dx * dx + dy * dy) <= 72.0 * 72.0 ? idx : null;
+  }
   const HomePage({
     super.key,
     required this.themeMode,
@@ -1047,6 +1094,15 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     return false;
   }
 
+  bool _hasSelectedImage() {
+    for (final id in _selectedIds) {
+      for (final it in _items) {
+        if (it.id == id && !it.isProject) return true;
+      }
+    }
+    return false;
+  }
+
   bool _canLaunchRawEngineer() {
     if (_selectedIds.isEmpty) return false;
     final selectedItems = <PhotoLibraryItem>[];
@@ -1189,7 +1245,21 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     }
   }
 
+  bool _isOpeningEditor = false;
+
   Future<void> _openPhoto(PhotoLibraryItem item) async {
+    if (_isOpeningEditor || EditorPage.isAnyEditorActive) {
+      return;
+    }
+    _isOpeningEditor = true;
+    try {
+      await _openPhotoImpl(item);
+    } finally {
+      _isOpeningEditor = false;
+    }
+  }
+
+  Future<void> _openPhotoImpl(PhotoLibraryItem item) async {
     final l10n = AppLocalizations.of(context)!;
     if (item.isProject) {
       final proj = await LibraryStore.instance.loadRawEngineerProject(item);
@@ -1392,7 +1462,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     final updated = <PhotoLibraryItem>[];
     final changed = <PhotoLibraryItem>[];
     for (final it in _items) {
-      if (_selectedIds.contains(it.id) && it.id != clip.sourceItemId) {
+      if (_selectedIds.contains(it.id) && !it.isProject && it.id != clip.sourceItemId) {
         final nextDoc = LibraryStore.applyCopiedSections(
           src: clip.document,
           dst: it.document,
@@ -2370,7 +2440,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                               key: const ValueKey<String>('home_paste_edits_btn'),
                               icon: Icons.content_paste_outlined,
                               tooltip: l10n.pasteEdits,
-                              onPressed: (_clipboard != null && _selectedIds.isNotEmpty && !_hasSelectedProject())
+                              onPressed: (_clipboard != null && _hasSelectedImage())
                                   ? _pasteToSelected
                                   : null,
                               size: btnSize,
@@ -2708,34 +2778,17 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     if (gridCtx == null) return null;
     final gridBox = gridCtx.findRenderObject() as RenderBox?;
     if (gridBox == null || !gridBox.hasSize || !gridBox.attached) return null;
-    final width = gridBox.size.width;
-    final maxCrossAxisExtent = _gridIsPortrait ? 220.0 : 260.0;
-    const spacing = 12.0;
-    final crossAxisCount = math.max(1, (width / (maxCrossAxisExtent + spacing)).ceil());
-    final usableWidth = math.max(0.0, width - spacing * (crossAxisCount - 1));
-    final tileSize = usableWidth / crossAxisCount;
-    if (tileSize <= 0) return null;
-    final stride = tileSize + spacing;
     final local = gridBox.globalToLocal(globalPos);
     final scrollOffset = _gridScrollCtrl.hasClients ? _gridScrollCtrl.offset : 0.0;
-    final contentY = local.dy + scrollOffset;
-
-    final col = (local.dx / stride).floor().clamp(0, crossAxisCount - 1);
-    final maxRow = (_items.length - 1) ~/ crossAxisCount;
-    final row = (contentY / stride).floor().clamp(0, maxRow);
-    var idx = row * crossAxisCount + col;
-    if (idx >= _items.length) {
-      idx = _items.length - 1;
-    }
-
-    final cellRow = idx ~/ crossAxisCount;
-    final cellCol = idx % crossAxisCount;
-    final rect = Rect.fromLTWH(cellCol * stride, cellRow * stride, tileSize, tileSize);
-    final cx = local.dx.clamp(rect.left, rect.right);
-    final cy = contentY.clamp(rect.top, rect.bottom);
-    final dx = local.dx - cx;
-    final dy = contentY - cy;
-    return (dx * dx + dy * dy) <= 72.0 * 72.0 ? idx : null;
+    return HomePage.computeGridHitIndex(
+      viewportWidth: gridBox.size.width,
+      viewportHeight: gridBox.size.height,
+      localDx: local.dx,
+      localDy: local.dy,
+      scrollOffset: scrollOffset,
+      itemCount: _items.length,
+      isPortrait: _gridIsPortrait,
+    );
   }
 
   void _applySlideRangeToIndex(int targetIdx) {
@@ -2769,8 +2822,8 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     if (isCopySource) return;
     if (!_selectionMode) {
       _clipboard = null;
-      HapticFeedback.heavyImpact();
     }
+    HapticFeedback.heavyImpact();
     final shouldSelect = _selectionMode ? !_selectedIds.contains(item.id) : true;
     _slideAnchorIdx = idx;
     _slideBaseSelectedIds = Set<String>.from(_selectedIds);
@@ -2872,6 +2925,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
         return GridView.builder(
           key: _gridViewportKey,
           controller: _gridScrollCtrl,
+          padding: EdgeInsets.zero,
           gridDelegate: SliverGridDelegateWithMaxCrossAxisExtent(
             maxCrossAxisExtent: maxCrossAxisExtent,
             mainAxisSpacing: spacing,

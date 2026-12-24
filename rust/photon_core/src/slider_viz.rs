@@ -360,77 +360,31 @@ fn compute_proxy_restored_spectra(
         work.push((rgb, y));
     }
 
-    let hi = doc.input.highlights;
-    let sh = doc.input.shadows;
-    let has_hi_sh = hi.abs() > 1e-4 || sh.abs() > 1e-4;
-    let mut l_guide = log_y.clone();
-    if has_hi_sh && pw > 2 && ph > 2 {
-        let rad: isize = 2;
-        let eps = 0.06_f32;
-        let pwu = pw as usize;
-        let phu = ph as usize;
-        let mut mean_h = vec![(0.0_f32, 0.0_f32); n];
-        for y in 0..phu {
-            for x in 0..pwu {
-                let mut si = 0.0_f32;
-                let mut si2 = 0.0_f32;
-                let mut c = 0.0_f32;
-                for dx in -rad..=rad {
-                    let sx = (x as isize + dx).clamp(0, pwu as isize - 1) as usize;
-                    let v = log_y[y * pwu + sx];
-                    si += v;
-                    si2 += v * v;
-                    c += 1.0;
-                }
-                mean_h[y * pwu + x] = (si / c, si2 / c);
-            }
-        }
-        for y in 0..phu {
-            for x in 0..pwu {
-                let mut mi = 0.0_f32;
-                let mut mii = 0.0_f32;
-                let mut c = 0.0_f32;
-                for dy in -rad..=rad {
-                    let sy = (y as isize + dy).clamp(0, phu as isize - 1) as usize;
-                    let (a, b) = mean_h[sy * pwu + x];
-                    mi += a;
-                    mii += b;
-                    c += 1.0;
-                }
-                let mean_i = mi / c;
-                let var_i = (mii / c - mean_i * mean_i).max(0.0);
-                let a = var_i / (var_i + eps);
-                let b = (1.0 - a) * mean_i;
-                l_guide[y * pwu + x] = a * log_y[y * pwu + x] + b;
-            }
-        }
-    }
+    let mut sorted_ev: Vec<f32> = log_y.iter().map(|&v| v - doc.input.exposure_ev).collect();
+    sorted_ev.sort_unstable_by(|a, b| a.total_cmp(b));
+    let m = sorted_ev.len();
+    let (ev_low_base, ev_high_base) = if m > 0 {
+        let lo = sorted_ev[((m - 1) as f32 * 0.005).round() as usize];
+        let hi = sorted_ev[((m - 1) as f32 * 0.999).round() as usize];
+        (lo, hi)
+    } else {
+        (-6.0, 6.0)
+    };
+    let restore_lut = crate::raw_engineer::bake_restore_combined_ev_lut(
+        doc.input.highlights,
+        doc.input.shadows,
+        ev_low_base,
+        ev_high_base,
+        doc.input.exposure_ev,
+        &doc.input.luma_curve,
+    );
 
     let mut specs = Vec::with_capacity(n);
     for idx in 0..n {
         let (rgb, y_in) = work[idx];
-        let mut recovered = log_y[idx];
-        if has_hi_sh {
-            let lg = l_guide[idx];
-            let p_h = (lg + 0.25).max(0.0);
-            let q_h = (p_h * p_h) / (p_h + 0.30);
-            let hi_coef = if hi >= 0.0 { 0.94 } else { 0.90 };
-            let delta_hi = -hi * hi_coef * q_h;
-
-            let p_s = (-lg + 0.25).max(0.0);
-            let q_s = (p_s * p_s) / (p_s + 0.30);
-            let sh_coef = if sh >= 0.0 { 0.94 } else { 1.00 };
-            let delta_sh = sh * sh_coef * q_s;
-
-            recovered += delta_hi + delta_sh;
-        }
-        let curved_log = evaluate_curve(
-            &doc.input.luma_curve,
-            recovered,
-            ExtrapolationMode::Tangent,
-        );
-        let target_y = 0.184 * curved_log.clamp(-20.0, 20.0).exp2();
-        let scale = target_y / y_in;
+        let curved_log = crate::raw_engineer::eval_restore_ev_lut(&restore_lut, log_y[idx]);
+        let target_y = 0.184 * curved_log.clamp(-24.0, 24.0).exp2();
+        let scale = (target_y / y_in).clamp(0.0, 16_777_216.0);
         let final_rgb = [
             (rgb[0] * scale).max(0.0),
             (rgb[1] * scale).max(0.0),

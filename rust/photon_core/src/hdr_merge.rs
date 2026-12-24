@@ -1021,7 +1021,7 @@ pub fn read_pm_hdr_format(path: &Path) -> Option<(f32, PmHdrFormat)> {
         return None;
     };
     let stops = f32::from_le_bytes([tail[8], tail[9], tail[10], tail[11]]);
-    if stops.is_finite() && (0.0..=16.0).contains(&stops) {
+    if stops.is_finite() && (0.0..=24.0).contains(&stops) {
         Some((stops, fmt))
     } else {
         None

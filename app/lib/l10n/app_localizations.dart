@@ -332,13 +332,13 @@ abstract class AppLocalizations {
   /// No description provided for @highlights.
   ///
   /// In en, this message translates to:
-  /// **'Highlights'**
+  /// **'Brights'**
   String get highlights;
 
   /// No description provided for @shadows.
   ///
   /// In en, this message translates to:
-  /// **'Shadows'**
+  /// **'Darks'**
   String get shadows;
 
   /// No description provided for @lumaCurve.

@@ -19,6 +19,9 @@ enum CurveAxisKind {
   /// Input luma or Curve A: log exposure [-6, 6] -> log exposure [-6, 6], tangent extrapolated
   exposureToExposure,
 
+  /// Raw Engineer plate energy curve: full 32-stop [-16, 16] -> [-16, 16] EV, tangent extrapolated
+  rawEngineerEnergy32,
+
   /// Curve B: log exposure [-6, 6] -> absolute visible color hue [0, 1] (closed loop incl. magenta)
   exposureToVisibleColor,
 
@@ -173,18 +176,24 @@ class _FloatingCurveOverlayState extends State<FloatingCurveOverlay> {
 
   double get _xMin => widget.axisKind == CurveAxisKind.wavelengthAbsorb
       ? 380.0
-      : (_isUnitX ? 0.0 : -6.0);
+      : (_isUnitX
+          ? 0.0
+          : (-6.0));
   double get _xMax => widget.axisKind == CurveAxisKind.wavelengthAbsorb
       ? 780.0
-      : (_isUnitX ? 1.0 : 6.0);
+      : (_isUnitX
+          ? 1.0
+          : (6.0));
 
   double _yMinFor(CurveBranch b) {
     if (_isDual) return (widget.dualBothExposureCurves || b == CurveBranch.a) ? -6.0 : 0.0;
+    if (widget.axisKind == CurveAxisKind.rawEngineerEnergy32) return -6.0;
     return widget.axisKind == CurveAxisKind.exposureToExposure ? -6.0 : 0.0;
   }
 
   double _yMaxFor(CurveBranch b) {
     if (_isDual) return (widget.dualBothExposureCurves || b == CurveBranch.a) ? 6.0 : 1.0;
+    if (widget.axisKind == CurveAxisKind.rawEngineerEnergy32) return 6.0;
     if (widget.axisKind == CurveAxisKind.exposureToExposure) return 6.0;
     if (_isUnitX) return 2.0;
     return 1.0;
@@ -196,7 +205,8 @@ class _FloatingCurveOverlayState extends State<FloatingCurveOverlay> {
           ? CurveExtrapolation.tangent
           : CurveExtrapolation.horizontalClamp;
     }
-    return widget.axisKind == CurveAxisKind.exposureToExposure
+    return (widget.axisKind == CurveAxisKind.exposureToExposure ||
+            widget.axisKind == CurveAxisKind.rawEngineerEnergy32)
         ? CurveExtrapolation.tangent
         : CurveExtrapolation.horizontalClamp;
   }
@@ -1622,7 +1632,7 @@ class _CurveCanvasPainter extends CustomPainter {
     }
 
     // Diagonal identity reference for exposure-to-exposure or dual A/B curves
-    if (isDualABMode || axisKind == CurveAxisKind.exposureToExposure) {
+    if (isDualABMode || axisKind == CurveAxisKind.exposureToExposure || axisKind == CurveAxisKind.rawEngineerEnergy32) {
       canvas.drawLine(
         Offset(0, size.height),
         Offset(size.width, 0),

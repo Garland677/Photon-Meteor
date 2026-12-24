@@ -14,7 +14,7 @@ class CurvePreviewSquare extends StatelessWidget {
     super.key,
     required this.curve,
     required this.axisKind,
-    required this.onTap,
+    this.onTap,
     this.size = 36,
     this.tooltip,
     this.color,
@@ -22,7 +22,7 @@ class CurvePreviewSquare extends StatelessWidget {
 
   final Curve1D curve;
   final CurveAxisKind axisKind;
-  final VoidCallback onTap;
+  final VoidCallback? onTap;
   final double size;
   final String? tooltip;
   final Color? color;
@@ -38,10 +38,7 @@ class CurvePreviewSquare extends StatelessWidget {
               )
             : theme.colorScheme.primary);
 
-    final box = InkWell(
-      onTap: onTap,
-      borderRadius: BorderRadius.circular(6),
-      child: Container(
+    final inner = Container(
         width: size,
         height: size,
         padding: const EdgeInsets.all(2),
@@ -61,8 +58,14 @@ class CurvePreviewSquare extends StatelessWidget {
             dimmed: false,
           ),
         ),
-      ),
-    );
+      );
+    final box = onTap != null
+        ? InkWell(
+            onTap: onTap,
+            borderRadius: BorderRadius.circular(6),
+            child: inner,
+          )
+        : inner;
     if (tooltip != null && tooltip!.isNotEmpty) {
       return Tooltip(message: tooltip!, child: box);
     }
@@ -632,7 +635,8 @@ class _MiniCurvePainter extends CustomPainter {
       ..strokeWidth = 0.6;
     canvas.drawLine(Offset(size.width * 0.5, 0), Offset(size.width * 0.5, size.height), gridPaint);
     canvas.drawLine(Offset(0, size.height * 0.5), Offset(size.width, size.height * 0.5), gridPaint);
-    if (axisKind == CurveAxisKind.exposureToExposure) {
+    final isRe32 = axisKind == CurveAxisKind.rawEngineerEnergy32;
+    if (axisKind == CurveAxisKind.exposureToExposure || isRe32) {
       canvas.drawLine(Offset(0, size.height), Offset(size.width, 0), gridPaint);
     }
 
@@ -640,15 +644,15 @@ class _MiniCurvePainter extends CustomPainter {
         axisKind == CurveAxisKind.textureActivation;
     final xMin = axisKind == CurveAxisKind.wavelengthAbsorb
         ? 380.0
-        : (isUnitX ? 0.0 : -6.0);
+        : (isUnitX ? 0.0 : (-6.0));
     final xMax = axisKind == CurveAxisKind.wavelengthAbsorb
         ? 780.0
-        : (isUnitX ? 1.0 : 6.0);
-    final yMin = axisKind == CurveAxisKind.exposureToExposure ? -6.0 : 0.0;
-    final yMax = axisKind == CurveAxisKind.exposureToExposure
+        : (isUnitX ? 1.0 : (6.0));
+    final yMin = (axisKind == CurveAxisKind.exposureToExposure || isRe32) ? -6.0 : 0.0;
+    final yMax = (axisKind == CurveAxisKind.exposureToExposure || isRe32)
         ? 6.0
         : (isUnitX ? 2.0 : 1.0);
-    final mode = axisKind == CurveAxisKind.exposureToExposure
+    final mode = (axisKind == CurveAxisKind.exposureToExposure || isRe32)
         ? CurveExtrapolation.tangent
         : CurveExtrapolation.horizontalClamp;
 

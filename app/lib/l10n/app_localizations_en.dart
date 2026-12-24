@@ -128,10 +128,10 @@ class AppLocalizationsEn extends AppLocalizations {
   String get wbTint => 'Tint';
 
   @override
-  String get highlights => 'Highlights';
+  String get highlights => 'Brights';
 
   @override
-  String get shadows => 'Shadows';
+  String get shadows => 'Darks';
 
   @override
   String get lumaCurve => 'Energy Curve';

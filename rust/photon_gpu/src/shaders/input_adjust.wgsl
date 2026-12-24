@@ -137,62 +137,11 @@ fn apply_input_tone(@builtin(global_invocation_id) gid: vec3<u32>) {
     let y_in = rec2020_luma(rgb);
     let log_y = log2(y_in / 0.184);
 
-    let hi = u.dims_exp_hi.w;
-    let sh = u.sh_curve.x;
-    let use_guide = u.blur.x > 0.5;
-
-    // 1. Macro highlight / shadow local exposure offset on the edge-preserving guided base
-    //    (guided filter runs strictly for highlights/shadows sliders, never for the energy curve).
-    var recovered_log = log_y;
-    if (abs(hi) > 1e-4 || abs(sh) > 1e-4) {
-        var l_guide = log_y;
-        if (use_guide) {
-            var ab = vec2<f32>(0.0, log_y);
-            let sub_w = u32(u.blur.z);
-            let sub_h = u32(u.blur.w);
-            if (sub_w > 0u && sub_h > 0u) {
-                // Fast Guided Filter (ECCV 2015): fixed-scale 4x center-aligned bilinear sample of (a, b)
-                let fx = clamp((f32(gid.x) + 0.5) * 0.25 - 0.5, 0.0, f32(sub_w - 1u));
-                let fy = clamp((f32(gid.y) + 0.5) * 0.25 - 0.5, 0.0, f32(sub_h - 1u));
-                let x0 = u32(floor(fx));
-                let y0 = u32(floor(fy));
-                let x1 = min(x0 + 1u, sub_w - 1u);
-                let y1 = min(y0 + 1u, sub_h - 1u);
-                let tx = fx - f32(x0);
-                let ty = fy - f32(y0);
-                let r0 = y0 * sub_w;
-                let r1 = y1 * sub_w;
-                let v00 = guide_a[r0 + x0];
-                let v10 = guide_a[r0 + x1];
-                let v01 = guide_a[r1 + x0];
-                let v11 = guide_a[r1 + x1];
-                let top = v00 + (v10 - v00) * tx;
-                let bot = v01 + (v11 - v01) * tx;
-                ab = top + (bot - top) * ty;
-            } else {
-                ab = guide_a[idx];
-            }
-            l_guide = ab.x * log_y + ab.y;
-        }
-
-        let p_h = max(l_guide + 0.25, 0.0);
-        let q_h = (p_h * p_h) / (p_h + 0.30);
-        let hi_coef = 0.72;
-        let delta_hi = -hi * hi_coef * q_h;
-
-        let p_s = max(-l_guide + 0.25, 0.0);
-        let q_s = (p_s * p_s) / (p_s + 0.30);
-        let sh_coef = select(0.76, 0.72, sh >= 0.0);
-        let delta_sh = sh * sh_coef * q_s;
-
-        recovered_log = log_y + delta_hi + delta_sh;
-    }
-
-    // 2. Round 120: Pure pointwise global input energy curve (zero guided-filter detail reinjection
-    //    or slope damping, matching physical input energy directly and CPU slider_viz).
-    let curved_log = eval_luma_curve_tangent(recovered_log);
-    let target_y = 0.184 * exp2(clamp(curved_log, -20.0, 20.0));
-    let scale = target_y / y_in;
+    // Round 184 (v1.3.4): Pure pointwise 32-stop 3-layer Restore expansion + user luma curve
+    // pre-baked into luma_curve_lut via Raw Engineer's 3-layer additive energy-curve math.
+    let curved_log = eval_luma_curve_tangent(log_y);
+    let target_y = 0.184 * exp2(clamp(curved_log, -24.0, 24.0));
+    let scale = clamp(target_y / y_in, 0.0, 16777216.0);
 
     work_rgb[idx] = vec4<f32>(max(rgb * scale, vec3<f32>(0.0)), 1.0);
 }

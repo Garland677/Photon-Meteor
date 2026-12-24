@@ -509,6 +509,26 @@ class _RawEngineerPageState extends State<RawEngineerPage> with SingleTickerProv
     _scheduleMainPreviewRender();
   }
 
+  void _handleToggleGroupEnabled(String groupId) {
+    _pushUndoSnapshot();
+    setState(() {
+      _project = _project.updateGroup(groupId, (g) => g.copyWith(enabled: !g.enabled));
+    });
+    _scheduleMainPreviewRender();
+  }
+
+  void _handleLongPressGroupEyeStart(String groupId) {
+    if (_previewUpToPlateId == groupId) return;
+    setState(() => _previewUpToPlateId = groupId);
+    _scheduleMainPreviewRender();
+  }
+
+  void _handleLongPressGroupEyeEnd() {
+    if (_previewUpToPlateId == null) return;
+    setState(() => _previewUpToPlateId = null);
+    _scheduleMainPreviewRender();
+  }
+
   void _toggleLedMultiSelect(String plateId) {
     setState(() {
       if (plateId == _activePlateId) {
@@ -1142,17 +1162,14 @@ class _RawEngineerPageState extends State<RawEngineerPage> with SingleTickerProv
 
     final tmpDir = await getTemporaryDirectory();
     final tmpOut = '${tmpDir.path}${Platform.pathSeparator}$displayName';
-    final naturalDoc = EditDocument.defaults().copyWith(
-      layers: PresetStore.instance.naturalPresetLayers(),
-      imagingInitialized: false,
-    );
+    final filmDoc = PresetStore.instance.applyBuiltinFilmPreset(EditDocument.defaults());
     final placeholderItem = PhotoLibraryItem(
       id: newId,
       sourcePath: tmpOut,
       displayName: displayName,
       importedAtMs: now.millisecondsSinceEpoch,
       thumbnailPath: placeholderThumbPath,
-      document: naturalDoc,
+      document: filmDoc,
       isRaw: true,
       capturedByCamera: true,
     );
@@ -2687,6 +2704,9 @@ class _RawEngineerPageState extends State<RawEngineerPage> with SingleTickerProv
         onTogglePlateEnabled: _handleTogglePlateEnabled,
         onLongPressPlateEyeStart: _handleLongPressPlateEyeStart,
         onLongPressPlateEyeEnd: _handleLongPressPlateEyeEnd,
+        onToggleGroupEnabled: _handleToggleGroupEnabled,
+        onLongPressGroupEyeStart: _handleLongPressGroupEyeStart,
+        onLongPressGroupEyeEnd: _handleLongPressGroupEyeEnd,
         previewUpToPlateId: _previewUpToPlateId,
         plateThumbnails: _plateThumbnails,
       );
@@ -2713,7 +2733,7 @@ class _RawEngineerPageState extends State<RawEngineerPage> with SingleTickerProv
         title: title,
         initialCurve: initialCurve,
         defaultCurve: defaultCurve,
-        axisKind: isPlate ? CurveAxisKind.exposureToExposure : CurveAxisKind.wavelengthAbsorb,
+        axisKind: isPlate ? CurveAxisKind.rawEngineerEnergy32 : CurveAxisKind.wavelengthAbsorb,
         onDynamicRangeStopsChanged: null,
         onLiveChanged: _scheduleCurveRawRender,
         onConfirm: (c) => unawaited(_confirmCurveEdit(c)),

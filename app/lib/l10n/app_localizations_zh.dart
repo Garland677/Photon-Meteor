@@ -128,10 +128,10 @@ class AppLocalizationsZh extends AppLocalizations {
   String get wbTint => '色调';
 
   @override
-  String get highlights => '高光补偿';
+  String get highlights => '亮部';
 
   @override
-  String get shadows => '阴影补偿';
+  String get shadows => '暗部';
 
   @override
   String get lumaCurve => '能量曲线';

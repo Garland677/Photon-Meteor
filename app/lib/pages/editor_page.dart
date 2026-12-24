@@ -10,6 +10,7 @@ import 'package:flutter/services.dart';
 import '../l10n/app_localizations.dart';
 import '../models/curve_math.dart';
 import '../models/edit_document.dart';
+import '../models/raw_engineer_project.dart';
 import '../models/spectral_init.dart';
 import '../models/style_stack.dart';
 import '../services/app_settings_store.dart';
@@ -92,6 +93,15 @@ class _EyedropperTarget {
 }
 
 class EditorPage extends StatefulWidget {
+  static int _activeEditorCount = 0;
+
+  /// True while any [EditorPage] instance is mounted and has not yet exited.
+  static bool get isAnyEditorActive => _activeEditorCount > 0;
+
+  @visibleForTesting
+  static void resetActiveEditorCountForTest() {
+    _activeEditorCount = 0;
+  }
   const EditorPage({
     super.key,
     this.photoId,
@@ -226,6 +236,7 @@ class _EditorPageState extends State<EditorPage>
   @override
   void initState() {
     super.initState();
+    EditorPage._activeEditorCount += 1;
     _presetPanelAnimCtrl = AnimationController(
       vsync: this,
       duration: const Duration(milliseconds: 240),
@@ -271,6 +282,9 @@ class _EditorPageState extends State<EditorPage>
 
   @override
   void dispose() {
+    if (EditorPage._activeEditorCount > 0) {
+      EditorPage._activeEditorCount -= 1;
+    }
     _interactiveRefineTimer?.cancel();
     _sliderVizTimer?.cancel();
     HardwareKeyboard.instance.removeHandler(_handleEditorKeyEvent);
@@ -2713,6 +2727,50 @@ class _EditorPageState extends State<EditorPage>
             doc.copyWith(input: input.copyWith(exposureEv: v)),
           ),
         ),
+        Row(
+          crossAxisAlignment: CrossAxisAlignment.center,
+          children: [
+            CurvePreviewSquare(
+              key: const ValueKey<String>('restore_composite_curve_preview'),
+              curve: buildRestoreCompositeCurve(input.highlights, input.shadows),
+              axisKind: CurveAxisKind.exposureToExposure,
+              size: 46,
+              onTap: null,
+            ),
+            const SizedBox(width: 8),
+            Expanded(
+              child: TactileDualRulerSlider(
+                key: const ValueKey<String>('restore_brights_darks_dual_slider'),
+                label: '${l10n.shadows} / ${l10n.highlights}',
+                value: input.shadows,
+                topValue: input.highlights,
+                min: -1.0,
+                max: 1.0,
+                defaultValue: 0.0,
+                topMin: -1.0,
+                topMax: 1.0,
+                defaultTopValue: 0.0,
+                showCenterMarker: true,
+                onChanged: (pair) => _history.updatePreviewOnly(
+                  doc.copyWith(
+                    input: input.copyWith(
+                      shadows: pair.value,
+                      highlights: pair.topValue,
+                    ),
+                  ),
+                ),
+                onChangeEnd: (pair) => _history.commitSnapshot(
+                  doc.copyWith(
+                    input: input.copyWith(
+                      shadows: pair.value,
+                      highlights: pair.topValue,
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          ],
+        ),
         TactileRulerSlider(
           label: l10n.wbTemperature,
           value: input.temperature,
@@ -2751,32 +2809,6 @@ class _EditorPageState extends State<EditorPage>
           ),
           onChangeEnd: (v) => _history.commitSnapshot(
             doc.copyWith(input: input.copyWith(tint: v)),
-          ),
-        ),
-        TactileRulerSlider(
-          label: l10n.highlights,
-          value: input.highlights,
-          min: -1.0,
-          max: 1.0,
-          defaultValue: 0.0,
-          onChanged: (v) => _history.updatePreviewOnly(
-            doc.copyWith(input: input.copyWith(highlights: v)),
-          ),
-          onChangeEnd: (v) => _history.commitSnapshot(
-            doc.copyWith(input: input.copyWith(highlights: v)),
-          ),
-        ),
-        TactileRulerSlider(
-          label: l10n.shadows,
-          value: input.shadows,
-          min: -1.0,
-          max: 1.0,
-          defaultValue: 0.0,
-          onChanged: (v) => _history.updatePreviewOnly(
-            doc.copyWith(input: input.copyWith(shadows: v)),
-          ),
-          onChangeEnd: (v) => _history.commitSnapshot(
-            doc.copyWith(input: input.copyWith(shadows: v)),
           ),
         ),
         const SizedBox(height: 8),

@@ -151,10 +151,6 @@ pub fn can_use_fused_chromo_absorb(doc: &EditDocument, bypass_imaging: bool) -> 
     (1..=8).contains(&visible_chromo)
 }
 
-fn is_luma_curve_identity(curve: &photon_core::schema::Curve1D) -> bool {
-    curve.points.iter().all(|pt| (pt.y - pt.x).abs() <= 1e-4)
-}
-
 fn build_gaussian_weights_lut(sigma: f32, radius: usize) -> Vec<f32> {
     let inv_2sig = 1.0 / (2.0 * sigma * sigma).max(1e-4);
     let len = (radius + 1).max(4);
@@ -298,6 +294,10 @@ pub struct SceneDynamicRangeStats {
     pub log_p05: f32,
     pub log_geo_mean: f32,
     pub log_p995: f32,
+    /// Pre-exposure_ev 0.5th percentile log2 luminance (for Restore 32-stop DR stretch).
+    pub log_p005_base: f32,
+    /// Pre-exposure_ev 99.9th percentile log2 luminance (for Restore 32-stop DR stretch).
+    pub log_p999_base: f32,
 }
 
 impl Default for SceneDynamicRangeStats {
@@ -306,7 +306,23 @@ impl Default for SceneDynamicRangeStats {
             log_p05: -6.44,
             log_geo_mean: -2.44,
             log_p995: 0.0,
+            log_p005_base: -8.44,
+            log_p999_base: 3.56,
         }
+    }
+}
+
+/// Computes a dynamic f16 centering scale for the 32-band `pack2x16float` spectral buffer
+/// so both standard photos and extreme 32-bit `.pmdng` HDR highlights stay safely below
+/// the f16 ceiling (`65000.0`) without clipping.
+#[inline]
+fn compute_f16_spec_norm_scale(input_meter_gain: f32, exposure_ev: f32, log_p99: f32) -> f32 {
+    let base = (1.0_f32 / (input_meter_gain * exposure_ev.exp2()).max(1e-6)).clamp(1.0 / 256.0, 256.0);
+    let est_peak = log_p99.clamp(-16.0, 20.0).exp2();
+    if est_peak * base > 4096.0_f32 {
+        (4096.0_f32 / est_peak).clamp(1.0 / 4096.0, base)
+    } else {
+        base
     }
 }
 
@@ -341,14 +357,19 @@ pub fn compute_scene_dr_stats(
     }
     logs.sort_unstable_by(|a, b| a.total_cmp(b));
     let m = logs.len();
+    let log_p005 = logs[((m - 1) as f32 * 0.005).round() as usize];
     let log_p05 = logs[((m - 1) as f32 * 0.05).round() as usize];
     let log_p995_raw = logs[((m - 1) as f32 * 0.995).round() as usize];
+    let log_p999 = logs[((m - 1) as f32 * 0.999).round() as usize];
     let log_geo_mean = (sum_log / m as f64) as f32;
     let log_p995 = log_p995_raw.max(log_p05 + 1.0);
+    let exp_ev = if doc.input.exposure_ev.is_finite() { doc.input.exposure_ev } else { 0.0 };
     SceneDynamicRangeStats {
         log_p05,
         log_geo_mean,
         log_p995,
+        log_p005_base: log_p005 - exp_ev,
+        log_p999_base: log_p999 - exp_ev,
     }
 }
 
@@ -1539,14 +1560,7 @@ impl SpectralGpuEngine {
             })
             .fold(0.0_f32, f32::max);
         let sigma_max = max_scatter * short_side * 0.0375;
-        let has_hi_sh = doc.input.highlights.abs() > 1e-4
-            || doc.input.shadows.abs() > 1e-4;
-        let guide_halo = if has_hi_sh {
-            let rad = (short_side * 0.015).round().max(1.0);
-            (rad * 2.0 + 4.0).ceil() as u32
-        } else {
-            0
-        };
+        let guide_halo: u32 = 0;
         let has_dir_diff = doc.layers.iter().any(|l| {
             l.visible
                 && matches!(&l.kind, LayerKind::Chromogenic(ch) if ch.inhibition_tolerance.clamp(0.0, 1.0) > 1e-5)
@@ -1594,14 +1608,7 @@ impl SpectralGpuEngine {
             })
             .fold(0.0_f32, f32::max);
         let sigma_max = max_scatter * short_side * 0.0375;
-        let has_hi_sh = doc.input.highlights.abs() > 1e-4
-            || doc.input.shadows.abs() > 1e-4;
-        let guide_halo = if has_hi_sh {
-            let rad = (short_side * 0.015).round().max(1.0);
-            (rad * 2.0 + 4.0).ceil() as u32
-        } else {
-            0
-        };
+        let guide_halo: u32 = 0;
         let has_dir_diff = doc.layers.iter().any(|l| {
             l.visible
                 && matches!(&l.kind, LayerKind::Chromogenic(ch) if ch.inhibition_tolerance.clamp(0.0, 1.0) > 1e-5)
@@ -2665,9 +2672,7 @@ impl SpectralGpuEngine {
                 LayerKind::Chromogenic(_) => None,
             })
             .fold(0.0_f32, f32::max);
-        let has_hi_sh = !bypass_imaging
-            && (doc.input.highlights.abs() > 1e-4 || doc.input.shadows.abs() > 1e-4);
-        let min_halo = if has_hi_sh { 0.032_f32 } else { 0.012_f32 };
+        let min_halo = 0.012_f32;
         let span_min = (max_sx - min_sx).min(max_sy - min_sy).max(0.01);
         let halo_norm = if max_scatter <= 1e-4 {
             min_halo
@@ -2853,25 +2858,26 @@ impl SpectralGpuEngine {
         &self,
         doc: &EditDocument,
         bypass_imaging: bool,
+        scene_dr: SceneDynamicRangeStats,
     ) -> PrebakedSpectralParams {
+        const LOG2_MID_GREY: f32 = -2.4422223; // log2(0.184)
         let identity_luma_curve = photon_core::schema::Curve1D::linear_exposure_identity();
         let luma_curve_ref = if bypass_imaging {
             &identity_luma_curve
         } else {
             &doc.input.luma_curve
         };
-        let luma_curve_data = bake_curve_lut(
+        let ev_low_base = scene_dr.log_p005_base - LOG2_MID_GREY;
+        let ev_high_base = scene_dr.log_p999_base - LOG2_MID_GREY;
+        let luma_curve_data = photon_core::raw_engineer::bake_restore_combined_ev_lut(
+            doc.input.highlights,
+            doc.input.shadows,
+            ev_low_base,
+            ev_high_base,
+            doc.input.exposure_ev,
             luma_curve_ref,
-            CURVE_X_MIN,
-            CURVE_X_MAX,
-            CURVE_LUT_SAMPLES,
-            ExtrapolationMode::Tangent,
         );
-        let step = (CURVE_X_MAX - CURVE_X_MIN) / (CURVE_LUT_SAMPLES - 1) as f32;
-        let luma_curve_is_identity = luma_curve_data.iter().enumerate().all(|(i, &y)| {
-            let x = CURVE_X_MIN + (i as f32) * step;
-            (y - x).abs() < 1e-4
-        });
+        let luma_curve_is_identity = false;
         let luma_curve_buf = self
             .device
             .create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -2883,7 +2889,7 @@ impl SpectralGpuEngine {
         if bypass_imaging {
             return PrebakedSpectralParams {
                 luma_curve_buf,
-                luma_curve_is_identity: true,
+                luma_curve_is_identity,
                 layer_resps: Vec::new(),
                 filter_trans_bufs: Vec::new(),
                 chromo_ref_energies: Vec::new(),
@@ -3210,9 +3216,9 @@ impl SpectralGpuEngine {
             }
         }
         let hue_refs: Vec<&wgpu::Buffer> = ws_hue_lut_bufs.iter().collect();
-        let prebaked = self.prebake_spectral_params(doc, false);
-        let scatter_pool = has_any_scatter.then(|| ScatterScratchPool::new(&self.device, max_rw, max_rh));
         let scene_dr = compute_scene_dr_stats(img, doc, input_meter_gain);
+        let prebaked = self.prebake_spectral_params(doc, false, scene_dr);
+        let scatter_pool = has_any_scatter.then(|| ScatterScratchPool::new(&self.device, max_rw, max_rh));
         let global_scatter = if has_any_scatter {
             self.compute_or_get_global_scatter_field(img, 0, doc, input_meter_gain, scene_dr)
         } else {
@@ -3981,22 +3987,17 @@ impl SpectralGpuEngine {
             contents: bytemuck::cast_slice(&[1.0_f32; NUM_BANDS * 3]),
             usage: wgpu::BufferUsages::STORAGE,
         });
-        let prebaked = self.prebake_spectral_params(doc, false);
+        let prebaked = self.prebake_spectral_params(doc, false, scene_dr);
         let pool = ScatterScratchPool::new(&self.device, w, h);
 
         let mut enc = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("global_scatter_field_enc"),
         });
 
-        // Step 1: Input Restore (exposure/WB/highlights/shadows/luma curve)
-        let has_hi_sh = doc.input.highlights.abs() > 1e-4
-            || doc.input.shadows.abs() > 1e-4;
-        let blur_rad = if has_hi_sh {
-            (short_side * 0.015).round().max(1.0)
-        } else {
-            0.0
-        };
-        let skip_input_tone = !has_hi_sh && prebaked.luma_curve_is_identity;
+        // Step 1: Input Restore (exposure/WB + 32-stop 3-layer Raw-Engineer expansion + luma curve)
+        let has_hi_sh = false;
+        let blur_rad = 0.0_f32;
+        let skip_input_tone = prebaked.luma_curve_is_identity;
         let wb_m = compute_wb_rec2020_matrix(doc.input.temperature, doc.input.tint);
         let input_u = make_uniform_buf(
             &self.device,
@@ -4006,13 +4007,13 @@ impl SpectralGpuEngine {
                     w as f32,
                     h as f32,
                     input_meter_gain * doc.input.exposure_ev.exp2(),
-                    doc.input.highlights,
+                    0.0,
                 ],
                 sh_curve: [
-                    doc.input.shadows,
-                    CURVE_LUT_SAMPLES as f32,
-                    CURVE_X_MIN,
-                    CURVE_X_MAX,
+                    0.0,
+                    photon_core::raw_engineer::RESTORE_LUT_SAMPLES as f32,
+                    photon_core::raw_engineer::RESTORE_LUT_X_MIN,
+                    photon_core::raw_engineer::RESTORE_LUT_X_MAX,
                 ],
                 blur: [blur_rad, 0.06, 0.0, 0.0],
                 wb_row0: [wb_m[0][0], wb_m[0][1], wb_m[0][2], 0.0],
@@ -4035,8 +4036,7 @@ impl SpectralGpuEngine {
 
         // Step 2: RGB -> 32-band spectrum (same dynamic f16 centering scale as encode_spectral_passes)
         let gs_spec_norm_scale =
-            (1.0 / (input_meter_gain * doc.input.exposure_ev.exp2()).max(1e-6))
-                .clamp(1.0 / 256.0, 256.0);
+            compute_f16_spec_norm_scale(input_meter_gain, doc.input.exposure_ev, scene_dr.log_p995);
         let rgb2spec_u = make_uniform_buf(
             &self.device,
             "gs_rgb2spec_u",
@@ -4633,12 +4633,15 @@ impl SpectralGpuEngine {
                 usage: wgpu::BufferUsages::STORAGE,
             });
 
-            let luma_curve_data = bake_curve_lut(
+            let act_scene_dr = compute_scene_dr_stats(small_img, doc, input_meter_gain);
+            const ACT_LOG2_MID_GREY: f32 = -2.4422223;
+            let luma_curve_data = photon_core::raw_engineer::bake_restore_combined_ev_lut(
+                doc.input.highlights,
+                doc.input.shadows,
+                act_scene_dr.log_p005_base - ACT_LOG2_MID_GREY,
+                act_scene_dr.log_p999_base - ACT_LOG2_MID_GREY,
+                doc.input.exposure_ev,
                 &doc.input.luma_curve,
-                CURVE_X_MIN,
-                CURVE_X_MAX,
-                CURVE_LUT_SAMPLES,
-                ExtrapolationMode::Tangent,
             );
             let luma_curve_buf = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: Some("act_q_luma_curve"),
@@ -4646,14 +4649,9 @@ impl SpectralGpuEngine {
                 usage: wgpu::BufferUsages::STORAGE,
             });
 
-            let has_hi_sh = doc.input.highlights.abs() > 1e-4
-                || doc.input.shadows.abs() > 1e-4;
-            let skip_input_tone = !has_hi_sh && is_luma_curve_identity(&doc.input.luma_curve);
-            let blur_rad = if has_hi_sh {
-                (short_side * 0.015).round().max(1.0)
-            } else {
-                0.0
-            };
+            let has_hi_sh = false;
+            let skip_input_tone = false;
+            let blur_rad = 0.0_f32;
             let wb_m = compute_wb_rec2020_matrix(doc.input.temperature, doc.input.tint);
             let input_u_buf = make_uniform_buf(
                 &self.device,
@@ -4663,13 +4661,13 @@ impl SpectralGpuEngine {
                         w as f32,
                         h as f32,
                         input_meter_gain * doc.input.exposure_ev.exp2(),
-                        doc.input.highlights,
+                        0.0,
                     ],
                     sh_curve: [
-                        doc.input.shadows,
-                        CURVE_LUT_SAMPLES as f32,
-                        CURVE_X_MIN,
-                        CURVE_X_MAX,
+                        0.0,
+                        photon_core::raw_engineer::RESTORE_LUT_SAMPLES as f32,
+                        photon_core::raw_engineer::RESTORE_LUT_X_MIN,
+                        photon_core::raw_engineer::RESTORE_LUT_X_MAX,
                     ],
                     blur: [blur_rad, 0.06, 0.0, 0.0],
                     wb_row0: [wb_m[0][0], wb_m[0][1], wb_m[0][2], 0.0],
@@ -4690,8 +4688,7 @@ impl SpectralGpuEngine {
                 ],
             });
             let act_spec_norm_scale =
-                (1.0 / (input_meter_gain * doc.input.exposure_ev.exp2()).max(1e-6))
-                    .clamp(1.0 / 256.0, 256.0);
+                compute_f16_spec_norm_scale(input_meter_gain, doc.input.exposure_ev, act_scene_dr.log_p995);
             let spec_u_buf = make_uniform_buf(
                 &self.device,
                 "act_q_spec_u",
@@ -4809,8 +4806,7 @@ impl SpectralGpuEngine {
 
                     let act_scene_dr = compute_scene_dr_stats(&small_img, doc, input_meter_gain);
                     let act_spec_norm_scale =
-                        (1.0 / (input_meter_gain * doc.input.exposure_ev.exp2()).max(1e-6))
-                            .clamp(1.0 / 256.0, 256.0);
+                        compute_f16_spec_norm_scale(input_meter_gain, doc.input.exposure_ev, act_scene_dr.log_p995);
                     // L1: single_wl_b (illumination-invariant log-reflectance domain)
                     let single_wl_b = if layer_l1_hit[c_idx] {
                         prev_layer.unwrap().single_wl_b.clone()
@@ -5058,20 +5054,15 @@ impl SpectralGpuEngine {
         let pb = match prebaked {
             Some(p) => p,
             None => {
-                owned_prebaked = self.prebake_spectral_params(doc, bypass_imaging);
+                owned_prebaked = self.prebake_spectral_params(doc, bypass_imaging, scene_dr);
                 &owned_prebaked
             }
         };
         let luma_curve_buf = &pb.luma_curve_buf;
 
         let _ = quality_level;
-        let has_hi_sh = doc.input.highlights.abs() > 1e-4
-            || doc.input.shadows.abs() > 1e-4;
-        let blur_rad = if has_hi_sh {
-            (short_side * 0.015).round().max(1.0)
-        } else {
-            0.0
-        };
+        let has_hi_sh = false;
+        let blur_rad = 0.0_f32;
 
         let wb_m = compute_wb_rec2020_matrix(doc.input.temperature, doc.input.tint);
         let input_u_buf = make_uniform_buf(
@@ -5082,13 +5073,13 @@ impl SpectralGpuEngine {
                     w as f32,
                     h as f32,
                     input_meter_gain * doc.input.exposure_ev.exp2(),
-                    doc.input.highlights,
+                    0.0,
                 ],
                 sh_curve: [
-                    doc.input.shadows,
-                    CURVE_LUT_SAMPLES as f32,
-                    CURVE_X_MIN,
-                    CURVE_X_MAX,
+                    0.0,
+                    photon_core::raw_engineer::RESTORE_LUT_SAMPLES as f32,
+                    photon_core::raw_engineer::RESTORE_LUT_X_MIN,
+                    photon_core::raw_engineer::RESTORE_LUT_X_MAX,
                 ],
                 blur: [blur_rad, 0.06, 0.0, 0.0],
                 wb_row0: [wb_m[0][0], wb_m[0][1], wb_m[0][2], 0.0],
@@ -5114,8 +5105,7 @@ impl SpectralGpuEngine {
         let spec_norm_scale: f32 = if bypass_imaging || use_fused_preview {
             1.0
         } else {
-            (1.0 / (input_meter_gain * doc.input.exposure_ev.exp2()).max(1e-6))
-                .clamp(1.0 / 256.0, 256.0)
+            compute_f16_spec_norm_scale(input_meter_gain, doc.input.exposure_ev, scene_dr.log_p995)
         };
         let spec_u_buf = make_uniform_buf(
             &self.device,
@@ -6555,12 +6545,15 @@ impl SpectralGpuEngine {
         let guide_a_buf = make_rw_buffer(&self.device, "inc_guide_a", px_count * 8);
         let guide_b_buf = make_rw_buffer(&self.device, "inc_guide_b", px_count * 8);
 
-        let luma_curve_data = bake_curve_lut(
+        let inc_scene_dr = compute_scene_dr_stats(img, doc, input_meter_gain);
+        const INC_LOG2_MID_GREY: f32 = -2.4422223;
+        let luma_curve_data = photon_core::raw_engineer::bake_restore_combined_ev_lut(
+            doc.input.highlights,
+            doc.input.shadows,
+            inc_scene_dr.log_p005_base - INC_LOG2_MID_GREY,
+            inc_scene_dr.log_p999_base - INC_LOG2_MID_GREY,
+            doc.input.exposure_ev,
             &doc.input.luma_curve,
-            CURVE_X_MIN,
-            CURVE_X_MAX,
-            CURVE_LUT_SAMPLES,
-            ExtrapolationMode::Tangent,
         );
         let luma_curve_buf = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("inc_luma_curve_lut"),
@@ -6568,14 +6561,9 @@ impl SpectralGpuEngine {
             usage: wgpu::BufferUsages::STORAGE,
         });
 
-        let has_hi_sh = doc.input.highlights.abs() > 1e-4
-            || doc.input.shadows.abs() > 1e-4;
-        let skip_input_tone = !has_hi_sh && is_luma_curve_identity(&doc.input.luma_curve);
-        let blur_rad = if has_hi_sh {
-            (short_side * 0.015).round().max(1.0)
-        } else {
-            0.0
-        };
+        let has_hi_sh = false;
+        let skip_input_tone = false;
+        let blur_rad = 0.0_f32;
         let wb_m = compute_wb_rec2020_matrix(doc.input.temperature, doc.input.tint);
         let input_u_buf = make_uniform_buf(
             &self.device,
@@ -6585,13 +6573,13 @@ impl SpectralGpuEngine {
                     w as f32,
                     h as f32,
                     input_meter_gain * doc.input.exposure_ev.exp2(),
-                    doc.input.highlights,
+                    0.0,
                 ],
                 sh_curve: [
-                    doc.input.shadows,
-                    CURVE_LUT_SAMPLES as f32,
-                    CURVE_X_MIN,
-                    CURVE_X_MAX,
+                    0.0,
+                    photon_core::raw_engineer::RESTORE_LUT_SAMPLES as f32,
+                    photon_core::raw_engineer::RESTORE_LUT_X_MIN,
+                    photon_core::raw_engineer::RESTORE_LUT_X_MAX,
                 ],
                 blur: [blur_rad, 0.06, 0.0, 0.0],
                 wb_row0: [wb_m[0][0], wb_m[0][1], wb_m[0][2], 0.0],

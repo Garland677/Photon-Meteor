@@ -3,7 +3,7 @@
   <h1>Photon Meteor (光子流星)</h1>
   <p><strong>Forward Physical-Spectral Photo Grading Pipeline &amp; RAW Camera for Android &amp; Windows</strong></p>
   <p>
-    <img alt="Version" src="https://img.shields.io/badge/version-1.3.3-blue.svg" />
+    <img alt="Version" src="https://img.shields.io/badge/version-1.3.4-blue.svg" />
     <img alt="License" src="https://img.shields.io/badge/License-CC%20BY--NC--SA%204.0-lightgrey.svg" />
     <img alt="Platforms" src="https://img.shields.io/badge/Platforms-Android%20(arm64)%20%7C%20Windows%20(x64)-success.svg" />
   </p>
@@ -31,7 +31,7 @@ Unlike conventional film-emulation tools, **Photon Meteor is NOT a film stock si
 
 ```mermaid
 flowchart TD
-    A["Input (RAW / DNG / HEIC / JPG / PNG or Android Camera2 HDR RAW)"] --> B["Restore Stage (Linear Rec.2020, Bradford WB, Anti-Aliased Binning, 2D Guided Highlights/Shadows)"]
+    A["Input (RAW / DNG / HEIC / JPG / PNG or Android Camera2 HDR RAW)"] --> B["Restore Stage (Linear Rec.2020, Bradford WB, Anti-Aliased Binning, 2D Guided Brights/Darks)"]
     B --> C["32-Band Spectral Upsampling (380-780 nm, 32x32x32 Max-Smoothness Direct-Reflectance LUT)"]
     C --> D["Imaging Stage: Modular Lightplate & Style Stack (PNG Cover Packaged)"]
     subgraph D ["Imaging Stage: Lightplate & Style Tools"]
@@ -48,14 +48,14 @@ flowchart TD
     F --> G["Background Export Queue (JPG / PNG / 8 & 16-bit TIFF / Ultra HDR GainMap JPG)"]
 ```
 
-### Built-in Lightplate Presets (v1.3.3)
+### Built-in Lightplate Presets (v1.3.4)
 Photon Meteor ships with 16 built-in lightplates ready for grading and live Camera2 preview:
 - **Natural (`自然`)**: Neutral, color-accurate spectral baseline.
 - **Cold Water (`冷水`)**: The present moment rinsed once in clear water—slightly cool to the touch; things seem cleaner, yet nothing seems to have changed at all. You rinse it a second time: what was old remains old, and what was new remains new.
 - **Film (`胶片`)**: Classic Photon Meteor lightplate.
+- **Glass Room (`玻璃房`)**: Clean, clear, and solid. A glass room does nothing except let light pass through. Yet purity itself is moving—you know there is no impurity in that light and shadow, and what you see is real, just as you imagined…
 - **Vivid (`鲜活`)**: The air is crisp, your spirits are high, the fruit is sweet, and even the coats of small animals gleam with richer color. The world feels joyful—you love this world.
 - **Zero Degree (`零度`)**: The whole scene simply sits there—no colors meant to stir emotion, no contrived light or shadow, noise scattered casually across the frame—as if you are photographing a scene scarcely worth photographing.
-- **Glass Room (`玻璃房`)**: Clean, clear, and solid. A glass room does nothing except let light pass through. Yet purity itself is moving—you know there is no impurity in that light and shadow, and what you see is real, just as you imagined…
 - **Severe Winter (`严冬`)**: It has been cold for a long time now—the woods have lost their color, and the streets lie lifeless. Frost-dusted fruit stalls stir no appetite, and leftovers on the table can scarcely wake your palate. Looking out the window at drifting flurries, winter is so cold, too cold…
 - **After Rain (`雨后`)**: When you look out the window, the rain has already stopped. You open the sash to air out the room, and the crisp air draws you outside—damp pavement, glistening walls, leaves beaded with droplets, all freshly touched by a rain you missed.
 - **Corner (`角落`)**: Like peering out at the world from a dim corner, where everyday light feels both warm and blinding. You can no longer remember the last time you truly lived in this world… yet you still want to look at it one more time.
@@ -100,11 +100,11 @@ Prepares the raw physical light field before it enters the Lightplate stack.
 | Term | Meaning |
 | :--- | :--- |
 | **Exposure Metering (`光强测光`)** | Controls initial linear light calibration: **Original (`原始光强`)** (default, `0 EV`) preserves raw decoded exposure and true scene dynamic range; **Average Metering (`平均测光`)** auto-normalizes scene luminance. |
-| **Light Intensity (EV) (`光强 (EV)`)** | Linear exposure compensation (`-8.0` to `+8.0 EV`) applied to the incident light field. |
+| **Light Intensity (EV) (`光强 (EV)`)** | Linear exposure compensation (`-8.0` to `+8.0 EV`) applied to the incident light field, with one-tap **Auto Exposure Restore**. |
 | **Temperature (`色温`)** | Warm/cool white balance shift along the Planckian/Bradford axis (`-100` to `+100`). |
 | **Tint (`色调`)** | Green/magenta white balance shift perpendicular to Temperature (`-100` to `+100`). |
-| **Highlights (`高光补偿`)** | Halo-free, edge-preserving highlight recovery/compression using 2D guided base-detail separation. |
-| **Shadows (`阴影补偿`)** | Edge-preserving shadow lift/compression in the linear domain. |
+| **Brights (`亮部`)** | Halo-free, edge-preserving bright-region adjustment using 2D guided base-detail separation. |
+| **Darks (`暗部`)** | Edge-preserving dark-region lift/compression in the linear domain. |
 | **Pixel Binning (`像素合并`)** | Anti-aliased Mitchell–Netravali Bayer binning during RAW decode (`Orig`, `1/4`, `1/9`, `1/16`), with optional automatic `1/4` binning for `>21 MP` photos, trading spatial resolution for cleaner deep-shadow chroma noise. |
 
 ### 2.2 Imaging (`成像`)
@@ -208,9 +208,9 @@ copy app\android\key.properties.example app\android\key.properties
 .\scripts\package_release.ps1 -Target android -AllowDebugReleaseSigning
 ```
 
-Packaged outputs are placed in `dist/v1.3.3/`:
-- `Photon-Meteor-v1.3.3-android-arm64.apk`
-- `Photon-Meteor-v1.3.3-windows-x64.zip` (extract and run `photon_meteor.exe`)
+Packaged outputs are placed in `dist/v1.3.4/`:
+- `Photon-Meteor-v1.3.4-android-arm64.apk`
+- `Photon-Meteor-v1.3.4-windows-x64.zip` (extract and run `photon_meteor.exe`)
 - `SHA256SUMS.txt`
 
 ---

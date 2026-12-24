@@ -142,7 +142,8 @@ fn fdct_quant_zigzag(block: &[f32; 64], inv_q: &[f32; 64]) -> [i16; 64] {
         coeff[u * 8..u * 8 + 8].copy_from_slice(&t[u]);
     }
     let mut zz = [0_i16; 64];
-    zz[0] = (coeff[0] * inv_q[0]).round().clamp(-32767.0, 32767.0) as i16;
+    // ITU-T T.81 Baseline 8-bit (SOF0): DC in [-1024, 1023] => DC diff in [-2047, 2047] (category <= 11)
+    zz[0] = (coeff[0] * inv_q[0]).round().clamp(-1024.0, 1023.0) as i16;
     for k in 1..64 {
         let idx = ZIGZAG[k];
         let v = coeff[idx] * inv_q[idx];
@@ -158,7 +159,8 @@ fn fdct_quant_zigzag(block: &[f32; 64], inv_q: &[f32; 64]) -> [i16; 64] {
         } else {
             v.round()
         };
-        zz[k] = qv.clamp(-32767.0, 32767.0) as i16;
+        // ITU-T T.81 Baseline 8-bit (SOF0): AC in [-1023, 1023] (size <= 10)
+        zz[k] = qv.clamp(-1023.0, 1023.0) as i16;
     }
     zz
 }
@@ -285,16 +287,16 @@ fn build_optimal_huffman(freq: &[u64; 257]) -> OptimalHuff {
         }
     }
 
-    let mut bits_raw = [0_i32; 33];
+    let mut bits_raw = [0_i32; 65];
     for &sz in &codesize {
         if sz > 0 {
-            let d = (sz as usize).min(32);
+            let d = (sz as usize).min(64);
             bits_raw[d] += 1;
         }
     }
 
     // Annex K.2 Figure K.3: reduce code lengths > 16 down to <= 16
-    for i in (17..=32).rev() {
+    for i in (17..=64).rev() {
         while bits_raw[i] > 0 {
             let mut j = i - 2;
             while j > 0 && bits_raw[j] == 0 {
@@ -325,7 +327,7 @@ fn build_optimal_huffman(freq: &[u64; 257]) -> OptimalHuff {
     }
 
     let mut vals = Vec::new();
-    for l in 1..=32_u8 {
+    for l in 1..=64_u8 {
         for sym in 0..256_usize {
             if codesize[sym] == l {
                 vals.push(sym as u8);
@@ -532,15 +534,17 @@ fn encode_one_mcu_blocks(
 }
 
 fn seed_complete_huffman_freqs(dc_freq: &mut [u64; 257], ac_freq: &mut [u64; 257]) {
-    // Guarantee every valid JPEG Baseline DC (0..=15) & AC (EOB, ZRL, run 0..=15 x size 1..=11)
-    // symbol has a non-zero code length when building tables from a sampled subset of MCU rows.
-    for s in 0..=15 {
+    // Guarantee every valid ITU-T T.81 8-bit Baseline (SOF0) DC (0..=11) & AC (EOB, ZRL,
+    // run 0..=15 x size 1..=10) symbol has a non-zero code length when building tables from
+    // a sampled subset of MCU rows. Never emit 12-bit extended symbols (DC 12..15 / AC size 11),
+    // which strict parsers like Adobe Photoshop reject as malformed Baseline DHT tables.
+    for s in 0..=11 {
         dc_freq[s] = dc_freq[s].max(1);
     }
     ac_freq[0x00] = ac_freq[0x00].max(1);
     ac_freq[0xF0] = ac_freq[0xF0].max(1);
     for run in 0..=15_usize {
-        for s in 1..=11_usize {
+        for s in 1..=10_usize {
             let sym = (run << 4) | s;
             ac_freq[sym] = ac_freq[sym].max(1);
         }
@@ -949,15 +953,16 @@ pub fn build_icc_profile(cs: OutputColorSpace) -> Vec<u8> {
 
     let to_s15 = |v: f32| -> [u8; 4] { ((v * 65536.0).round().clamp(-2e9, 2e9) as i32).to_be_bytes() };
 
-    // Tag payloads:
-    // 1. desc (type 'desc')
+    // Tag payloads (strictly ICC v2.4.0 compliant for Adobe ACE / Photoshop):
+    // 1. desc (type 'desc'): 8B header + 4B ascii count + NUL-terminated ASCII +
+    //    4B unicode lang + 4B unicode count + 2B scriptcode + 1B scriptcode count + 67B scriptcode buf (78B trailer).
     let mut desc_tag = Vec::new();
     desc_tag.extend_from_slice(b"desc\0\0\0\0");
     let dbytes = desc_str.as_bytes();
     desc_tag.extend_from_slice(&((dbytes.len() + 1) as u32).to_be_bytes());
     desc_tag.extend_from_slice(dbytes);
     desc_tag.push(0);
-    desc_tag.extend_from_slice(&[0_u8; 12]); // unicode + scriptcode
+    desc_tag.extend_from_slice(&[0_u8; 78]); // full ICC v2 unicode(8) + scriptcode(70)
 
     // 2. wtpt (D50)
     let mut wtpt_tag = Vec::with_capacity(20);
@@ -978,16 +983,21 @@ pub fn build_icc_profile(cs: OutputColorSpace) -> Vec<u8> {
     let g_tag = make_xyz_tag(g_xyz);
     let b_tag = make_xyz_tag(b_xyz);
 
-    // 3. sRGB parametric TRC ('para' function=3: g, a, b, c, d)
-    let mut trc_tag = Vec::with_capacity(32);
-    trc_tag.extend_from_slice(b"para\0\0\0\0");
-    trc_tag.extend_from_slice(&3_u16.to_be_bytes());
-    trc_tag.extend_from_slice(&0_u16.to_be_bytes());
-    trc_tag.extend_from_slice(&to_s15(2.4));
-    trc_tag.extend_from_slice(&to_s15(1.0 / 1.055));
-    trc_tag.extend_from_slice(&to_s15(0.055 / 1.055));
-    trc_tag.extend_from_slice(&to_s15(1.0 / 12.92));
-    trc_tag.extend_from_slice(&to_s15(0.04045));
+    // 3. sRGB TRC using ICC v2 standard 'curv' (1024-entry u16 LUT; 'para' is ICC v4-only and rejected by Photoshop ACE)
+    const TRC_N: usize = 1024;
+    let mut trc_tag = Vec::with_capacity(12 + TRC_N * 2);
+    trc_tag.extend_from_slice(b"curv\0\0\0\0");
+    trc_tag.extend_from_slice(&(TRC_N as u32).to_be_bytes());
+    for i in 0..TRC_N {
+        let x = i as f64 / (TRC_N - 1) as f64;
+        let y = if x <= 0.04045 {
+            x / 12.92
+        } else {
+            ((x + 0.055) / 1.055).powf(2.4)
+        };
+        let q = (y * 65535.0).round().clamp(0.0, 65535.0) as u16;
+        trc_tag.extend_from_slice(&q.to_be_bytes());
+    }
 
     // 4. cprt
     let mut cprt_tag = Vec::new();
@@ -1018,6 +1028,11 @@ pub fn build_icc_profile(cs: OutputColorSpace) -> Vec<u8> {
     entries.push((*b"gTRC", trc_off, trc_tag.len() as u32));
     entries.push((*b"bTRC", trc_off, trc_tag.len() as u32));
     append_tag(b"cprt", &cprt_tag, &mut entries);
+
+    // ICC spec requires profile total size to be a multiple of 4 bytes.
+    while (table_end + body.len()) % 4 != 0 {
+        body.push(0);
+    }
 
     let total_size = (table_end + body.len()) as u32;
     let mut icc = vec![0_u8; 128];
@@ -1162,5 +1177,89 @@ mod tests {
         let psnr = 10.0 * (255.0_f64 * 255.0 / mse.max(1e-6)).log10();
         assert!(psnr > 40.0, "Q97 psychovisual PSNR must stay high (>40 dB), got {psnr:.2} dB");
         assert!(bpp < 3.6, "Q97 noisy photo bitrate should stay compact (<3.6 bpp), got {bpp:.2} bpp");
+    }
+
+    #[test]
+    fn round184_icc_v24_profile_strict_photoshop_compliance() {
+        for cs in [OutputColorSpace::SRgb, OutputColorSpace::DisplayP3, OutputColorSpace::Rec2020] {
+            let icc = build_icc_profile(cs);
+            let declared_len = u32::from_be_bytes([icc[0], icc[1], icc[2], icc[3]]) as usize;
+            assert_eq!(declared_len, icc.len(), "ICC declared size must match byte length");
+            assert_eq!(icc.len() % 4, 0, "ICC total size must be 4-byte aligned");
+            assert_eq!(&icc[8..12], &0x0240_0000_u32.to_be_bytes(), "ICC version must be v2.4.0");
+            assert_eq!(&icc[36..40], b"acsp");
+
+            let tag_count = u32::from_be_bytes([icc[128], icc[129], icc[130], icc[131]]) as usize;
+            assert_eq!(tag_count, 9);
+            for i in 0..tag_count {
+                let base = 132 + i * 12;
+                let sig = &icc[base..base + 4];
+                let off = u32::from_be_bytes([icc[base + 4], icc[base + 5], icc[base + 6], icc[base + 7]]) as usize;
+                let sz = u32::from_be_bytes([icc[base + 8], icc[base + 9], icc[base + 10], icc[base + 11]]) as usize;
+                assert_eq!(off % 4, 0, "tag {:?} offset must be 4-byte aligned", sig);
+                assert!(off + sz <= icc.len(), "tag {:?} out of bounds", sig);
+                if sig == b"desc" {
+                    assert_eq!(&icc[off..off + 4], b"desc");
+                    let ascii_len = u32::from_be_bytes([icc[off + 8], icc[off + 9], icc[off + 10], icc[off + 11]]) as usize;
+                    assert_eq!(sz, 12 + ascii_len + 78, "ICC v2 desc tag must include full 78B unicode+scriptcode trailer");
+                }
+                if sig == b"rTRC" || sig == b"gTRC" || sig == b"bTRC" {
+                    assert_eq!(&icc[off..off + 4], b"curv", "ICC v2 TRC must use 'curv' (never v4-only 'para')");
+                    let entries = u32::from_be_bytes([icc[off + 8], icc[off + 9], icc[off + 10], icc[off + 11]]) as usize;
+                    assert_eq!(entries, 1024);
+                    assert_eq!(sz, 12 + entries * 2);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn round185_parallel_dri_jpeg_dht_strictly_obeys_8bit_baseline_sof0_limits() {
+        // 256x192 triggers parallel DRI single-pass path (mcu_rows = 12 >= 8)
+        let (w, h) = (256_u32, 192_u32);
+        let mut rgba = Vec::with_capacity((w * h * 4) as usize);
+        for y in 0..h {
+            for x in 0..w {
+                rgba.push(((x * 255) / w) as u8);
+                rgba.push(((y * 255) / h) as u8);
+                rgba.push((((x ^ y) * 3) & 255) as u8);
+                rgba.push(255);
+            }
+        }
+        let jpg = encode_rgb8_420_optimized(w, h, &rgba, 95).unwrap();
+        // Walk all JPEG markers before SOS and validate every DHT table
+        let mut pos = 2_usize;
+        let mut dht_count = 0_usize;
+        while pos + 4 <= jpg.len() {
+            assert_eq!(jpg[pos], 0xFF, "expected marker at {pos}");
+            let m = jpg[pos + 1];
+            if m == 0xDA || m == 0xD9 { break; }
+            let seg_len = u16::from_be_bytes([jpg[pos + 2], jpg[pos + 3]]) as usize;
+            let payload = &jpg[pos + 4..pos + 2 + seg_len];
+            if m == 0xC4 {
+                let mut off = 0_usize;
+                while off < payload.len() {
+                    let tc_th = payload[off];
+                    let tc = tc_th >> 4;
+                    let bits = &payload[off + 1..off + 17];
+                    let total_vals: usize = bits.iter().map(|&b| b as usize).sum();
+                    let vals = &payload[off + 17..off + 17 + total_vals];
+                    if tc == 0 {
+                        for &sym in vals {
+                            assert!(sym <= 11, "Baseline 8-bit DC symbol {sym} > 11 rejected by Photoshop");
+                        }
+                    } else {
+                        for &sym in vals {
+                            let sz = sym & 0x0F;
+                            assert!(sz <= 10, "Baseline 8-bit AC symbol 0x{sym:02X} has size {sz} > 10 rejected by Photoshop");
+                        }
+                    }
+                    dht_count += 1;
+                    off += 17 + total_vals;
+                }
+            }
+            pos += 2 + seg_len;
+        }
+        assert_eq!(dht_count, 4, "expected 4 Baseline DHT tables");
     }
 }

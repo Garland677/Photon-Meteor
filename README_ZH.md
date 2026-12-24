@@ -3,7 +3,7 @@
   <h1>光子流星 (Photon Meteor)</h1>
   <p><strong>面向 Android 与 Windows 的仿物理光谱成像照片调色软件与专业 RAW 相机</strong></p>
   <p>
-    <img alt="Version" src="https://img.shields.io/badge/version-1.3.3-blue.svg" />
+    <img alt="Version" src="https://img.shields.io/badge/version-1.3.4-blue.svg" />
     <img alt="License" src="https://img.shields.io/badge/License-CC%20BY--NC--SA%204.0-lightgrey.svg" />
     <img alt="Platforms" src="https://img.shields.io/badge/Platforms-Android%20(arm64)%20%7C%20Windows%20(x64)-success.svg" />
   </p>
@@ -30,7 +30,7 @@
 
 ```mermaid
 flowchart TD
-    A["输入照片 (RAW / DNG / HEIC / JPG / PNG 或 Android Camera2 多帧 HDR RAW)"] --> B["还原阶段 (线性 Rec.2020、Bradford 白平衡、抗混叠像素合并、2D 引导滤波高光/阴影)"]
+    A["输入照片 (RAW / DNG / HEIC / JPG / PNG 或 Android Camera2 多帧 HDR RAW)"] --> B["还原阶段 (线性 Rec.2020、Bradford 白平衡、抗混叠像素合并、2D 引导滤波亮部/暗部)"]
     B --> C["32 波段波谱还原 (380-780 nm, 32x32x32 最大平滑度直接反射率 LUT)"]
     C --> D["成像阶段：模块化光片与风格工具栈 (支持 PNG 封面封装)"]
     subgraph D ["成像阶段：光片与风格工具"]
@@ -47,14 +47,14 @@ flowchart TD
     F --> G["后台排队导出 (JPG / PNG / 8 & 16-bit TIFF / Ultra HDR GainMap JPG)"]
 ```
 
-### 内置光片预设（v1.3.3）
+### 内置光片预设（v1.3.4）
 光子流星内置 16 款光片，开箱即用于调色与相机实时取景：
 - **自然（Natural）**：忠实还原、平直均衡的中性光谱基线。
 - **冷水（Cold Water）**：把当下用清水洗了一遍，感觉有些凉，东西仿佛变得更干净了，但又仿佛什么也没变。你再洗了一次，旧的东西还是旧的，新的东西还是新的。
 - **胶片（Film）**：光子流星的经典光片质感。
+- **玻璃房（Glass Room）**：干净、清晰、坚实。玻璃房除了透过光线以外，它什么也不做。但纯粹本身却令人感动，你知道那光影中没杂质，你看见的东西是真实的，正如同你想象的那样……
 - **鲜活（Vivid）**：空气很新鲜，心情也很好，水果都很甜，小动物们的皮毛都长艳了。这世界令人开心，你爱这个世界。
 - **零度（Zero Degree）**：整个场景就在这里，没有激动心情的色彩，没有刻意操作的明暗，噪声随意地洒在其中，你正拍摄着一个仿佛不值得拍摄的场景。
-- **玻璃房（Glass Room）**：干净、清晰、坚实。玻璃房除了透过光线以外，它什么也不做。但纯粹本身却令人感动，你知道那光影中没杂质，你看见的东西是真实的，正如同你想象的那样……
 - **严冬（Severe Winter）**：已经冷了很久了，树林没有颜色，大街上也了无生气。覆盖着白霜的水果摊让你没有食欲，餐桌上的剩菜也不见得能唤醒你的味蕾。望向飘着小雪的窗外，冬天太冷了，太冷了……
 - **雨后（After Rain）**：当你望向窗外的时候，雨已经停了，然后你打开窗户给房间透气，又被那清新的空气吸引而出了门。湿漉漉的地面，泛着光的墙壁，挂着水珠的树叶，它们才经历了被你忽略的一场雨。
 - **角落（Corner）**：就像在暗处偷窥这个世界，日常的光线显得温暖又刺眼。你上次活在这世界是什么时候……你不记得了，但你还想再看这世界一眼。
@@ -99,11 +99,11 @@ flowchart TD
 | 术语 | 含义说明 |
 | :--- | :--- |
 | **光强测光（Exposure Metering）** | 决定进入还原流程前的初始光强基准：**原始光强（Original）**（默认，`0 EV`）严格保留原始解码曝光与真实场景动态范围；**平均测光（Average Metering）** 自动对全图平均亮度做归一化校准。 |
-| **光强 (EV)（Light Intensity (EV)）** | 在线性空间对入射光场进行的曝光增减调节（`-8.0` 至 `+8.0 EV`）。 |
+| **光强 (EV)（Light Intensity (EV)）** | 在线性空间对入射光场进行的曝光增减调节（`-8.0` 至 `+8.0 EV`），支持**自动光强还原**。 |
 | **色温（Temperature）** | 沿冷蓝—暖黄黑体轨迹调整白平衡（`-100` 至 `+100`）。 |
 | **色调（Tint）** | 沿绿—品红方向微调白平衡偏移（`-100` 至 `+100`）。 |
-| **高光补偿（Highlights）** | 基于 2D 引导滤波基础-细节分解的边缘保持高光压暗/提亮，消除白边光晕伪影。 |
-| **阴影补偿（Shadows）** | 在线性光域进行的边缘保持暗部细节提亮或压暗。 |
+| **亮部（Brights）** | 基于 2D 引导滤波基础-细节分解的边缘保持亮部压暗/提亮，消除白边光晕伪影。 |
+| **暗部（Darks）** | 在线性光域进行的边缘保持暗部细节提亮或压暗。 |
 | **像素合并（Pixel Binning）** | 在 RAW 解码阶段进行抗混叠合并（**原始 / `1/4` / `1/9` / `1/16`**），支持设置 `>2100 万像素` 默认自动 `1/4`，以分辨率换取极暗部色彩噪点的显著净化。 |
 
 ### 2.2 成像区（Imaging）
@@ -207,9 +207,9 @@ copy app\android\key.properties.example app\android\key.properties
 .\scripts\package_release.ps1 -Target android -AllowDebugReleaseSigning
 ```
 
-打包完成后，成品统一位于 `dist/v1.3.3/`：
-- `Photon-Meteor-v1.3.3-android-arm64.apk`
-- `Photon-Meteor-v1.3.3-windows-x64.zip`（解压后双击 `photon_meteor.exe` 即可运行）
+打包完成后，成品统一位于 `dist/v1.3.4/`：
+- `Photon-Meteor-v1.3.4-android-arm64.apk`
+- `Photon-Meteor-v1.3.4-windows-x64.zip`（解压后双击 `photon_meteor.exe` 即可运行）
 - `SHA256SUMS.txt`
 
 ---

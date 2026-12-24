@@ -99,6 +99,9 @@ class ReNodeList extends StatefulWidget {
     this.onTogglePlateEnabled,
     this.onLongPressPlateEyeStart,
     this.onLongPressPlateEyeEnd,
+    this.onToggleGroupEnabled,
+    this.onLongPressGroupEyeStart,
+    this.onLongPressGroupEyeEnd,
     this.onSelectMask,
     this.onToggleInvertMask,
     this.onResetMask,
@@ -130,6 +133,9 @@ class ReNodeList extends StatefulWidget {
   final ValueChanged<String>? onTogglePlateEnabled;
   final ValueChanged<String>? onLongPressPlateEyeStart;
   final VoidCallback? onLongPressPlateEyeEnd;
+  final ValueChanged<String>? onToggleGroupEnabled;
+  final ValueChanged<String>? onLongPressGroupEyeStart;
+  final VoidCallback? onLongPressGroupEyeEnd;
   final void Function(String groupId, String maskId)? onSelectMask;
   final void Function(String groupId, String maskId)? onToggleInvertMask;
   final void Function(String groupId, String maskId)? onResetMask;
@@ -1043,7 +1049,7 @@ class _ReNodeListState extends State<ReNodeList> {
                   CurvePreviewSquare(
                     key: ValueKey<String>('re_plate_curve_${plate.id}'),
                     curve: plate.energyCurve,
-                    axisKind: CurveAxisKind.exposureToExposure,
+                    axisKind: CurveAxisKind.rawEngineerEnergy32,
                     size: 36,
                     color: isDark ? Colors.white : const Color(0xFF1D2939),
                     tooltip: l10n.rawEngineerEnergyCurve,
@@ -1208,13 +1214,34 @@ class _ReNodeListState extends State<ReNodeList> {
                       ),
                     ),
                     const SizedBox(width: 2),
-                    CurvePreviewSquare(
-                      key: ValueKey<String>('re_group_filter_${group.id}'),
-                      curve: group.absorptionCurve,
-                      axisKind: CurveAxisKind.wavelengthAbsorb,
-                      size: 36,
-                      tooltip: l10n.rawEngineerGroupFilter,
-                      onTap: () => widget.onOpenGroupFilterCurve(group),
+                    LayerVisibilityEyeButton(
+                      key: ValueKey<String>('re_group_eye_${group.id}'),
+                      visible: group.enabled,
+                      highlighted: widget.previewUpToPlateId == group.id,
+                      tooltip: l10n.layerVisible,
+                      width: 36,
+                      height: 36,
+                      matchCurveBox: true,
+                      onTap: widget.onToggleGroupEnabled != null
+                          ? () => widget.onToggleGroupEnabled!(group.id)
+                          : null,
+                      onLongPressStart: widget.onLongPressGroupEyeStart != null
+                          ? () => widget.onLongPressGroupEyeStart!(group.id)
+                          : null,
+                      onLongPressEnd: widget.onLongPressGroupEyeEnd,
+                      onLongPressCancel: widget.onLongPressGroupEyeEnd,
+                    ),
+                    const SizedBox(width: 5),
+                    Opacity(
+                      opacity: group.enabled ? 1.0 : 0.48,
+                      child: CurvePreviewSquare(
+                        key: ValueKey<String>('re_group_filter_${group.id}'),
+                        curve: group.absorptionCurve,
+                        axisKind: CurveAxisKind.wavelengthAbsorb,
+                        size: 36,
+                        tooltip: l10n.rawEngineerGroupFilter,
+                        onTap: () => widget.onOpenGroupFilterCurve(group),
+                      ),
                     ),
                     const SizedBox(width: 8),
                     Expanded(

@@ -1045,9 +1045,9 @@ void main() {
     expect(loaded[0].id, PresetStore.builtinNaturalId);
     expect(loaded[1].id, PresetStore.builtinColdWaterId);
     expect(loaded[2].id, PresetStore.builtinHighContrastFilmId);
-    expect(loaded[3].id, PresetStore.builtinVividId);
-    expect(loaded[4].id, PresetStore.builtinZeroDegreeId);
-    expect(loaded[5].id, PresetStore.builtinGlassRoomId);
+    expect(loaded[3].id, PresetStore.builtinGlassRoomId);
+    expect(loaded[4].id, PresetStore.builtinVividId);
+    expect(loaded[5].id, PresetStore.builtinZeroDegreeId);
     expect(loaded[6].id, PresetStore.builtinSevereWinterId);
     expect(loaded[7].id, PresetStore.builtinAfterRainId);
     expect(loaded[8].id, PresetStore.builtinCornerId);
@@ -2120,9 +2120,9 @@ void main() {
     expect(migrated[0].id, PresetStore.builtinNaturalId);
     expect(migrated[1].id, PresetStore.builtinColdWaterId);
     expect(migrated[2].id, PresetStore.builtinHighContrastFilmId);
-    expect(migrated[3].id, PresetStore.builtinVividId);
-    expect(migrated[4].id, PresetStore.builtinZeroDegreeId);
-    expect(migrated[5].id, PresetStore.builtinGlassRoomId);
+    expect(migrated[3].id, PresetStore.builtinGlassRoomId);
+    expect(migrated[4].id, PresetStore.builtinVividId);
+    expect(migrated[5].id, PresetStore.builtinZeroDegreeId);
     expect(migrated[6].id, PresetStore.builtinSevereWinterId);
     expect(migrated[7].id, PresetStore.builtinAfterRainId);
     expect(migrated[8].id, PresetStore.builtinCornerId);
@@ -5052,7 +5052,7 @@ void main() {
     final filmPreset = builtins.firstWhere((p) => p.id == PresetStore.builtinHighContrastFilmId);
     final natPreset = builtins.firstWhere((p) => p.id == PresetStore.builtinNaturalId);
     expect(filmPreset.spectralInitConfig?.styleCards.length, 3);
-    expect(filmPreset.spectralInitConfig?.scattering, closeTo(0.0829288, 1e-5));
+    expect(filmPreset.spectralInitConfig?.scattering, closeTo(0.0625747, 1e-5));
     expect(filmPreset.inputLumaCurve, isNotNull);
     expect(natPreset.spectralInitConfig?.styleCards, isEmpty);
     expect(natPreset.spectralInitConfig?.scattering, closeTo(0.0, 1e-6));
@@ -8155,9 +8155,9 @@ void main() {
         PresetStore.builtinNaturalId,
         PresetStore.builtinColdWaterId,
         PresetStore.builtinHighContrastFilmId,
+        PresetStore.builtinGlassRoomId,
         PresetStore.builtinVividId,
         PresetStore.builtinZeroDegreeId,
-        PresetStore.builtinGlassRoomId,
         PresetStore.builtinSevereWinterId,
         PresetStore.builtinAfterRainId,
         PresetStore.builtinCornerId,
@@ -8174,12 +8174,12 @@ void main() {
     final l10nEn = await AppLocalizations.delegate.load(const Locale('en'));
     expect(PresetStore.displayName(builtins[1], l10nZh), '冷水');
     expect(PresetStore.displayName(builtins[1], l10nEn), 'Cold Water');
-    expect(PresetStore.displayName(builtins[3], l10nZh), '鲜活');
-    expect(PresetStore.displayName(builtins[3], l10nEn), 'Vivid');
-    expect(PresetStore.displayName(builtins[4], l10nZh), '零度');
-    expect(PresetStore.displayName(builtins[4], l10nEn), 'Zero Degree');
-    expect(PresetStore.displayName(builtins[5], l10nZh), '玻璃房');
-    expect(PresetStore.displayName(builtins[5], l10nEn), 'Glass Room');
+    expect(PresetStore.displayName(builtins[3], l10nZh), '玻璃房');
+    expect(PresetStore.displayName(builtins[3], l10nEn), 'Glass Room');
+    expect(PresetStore.displayName(builtins[4], l10nZh), '鲜活');
+    expect(PresetStore.displayName(builtins[4], l10nEn), 'Vivid');
+    expect(PresetStore.displayName(builtins[5], l10nZh), '零度');
+    expect(PresetStore.displayName(builtins[5], l10nEn), 'Zero Degree');
     expect(PresetStore.displayName(builtins[6], l10nZh), '严冬');
     expect(PresetStore.displayName(builtins[6], l10nEn), 'Severe Winter');
     expect(PresetStore.displayName(builtins[7], l10nZh), '雨后');

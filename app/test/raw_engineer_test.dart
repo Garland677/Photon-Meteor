@@ -422,7 +422,7 @@ void main() {
     await tester.pump();
 
     // Shared StyleStack eye button widget is used
-    expect(find.byType(LayerVisibilityEyeButton), findsNWidgets(2));
+    expect(find.byType(LayerVisibilityEyeButton), findsNWidgets(3));
     // Magic wand icon is completely replaced by cutout icon CustomPaint
     expect(find.byIcon(Icons.auto_fix_high_outlined), findsNothing);
 
