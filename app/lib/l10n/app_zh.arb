@@ -88,7 +88,7 @@
   "autoExposureMode": "自动曝光标定",
   "modeFollowRestore": "沿用还原",
   "modeSceneAverage": "平均测光",
-  "modeLockOriginal": "锁定原始",
+  "modeLockOriginal": "锁定还原",
   "printExposureEv": "投影曝光 (EV)",
   "dynamicRangeStops": "宽容度 (档位)",
   "resolutionScale": "分辨率",

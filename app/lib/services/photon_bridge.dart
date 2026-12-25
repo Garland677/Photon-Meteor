@@ -354,6 +354,8 @@ class PhotonBridge {
   _PhotonSampleEyedropperOrientedDart? _sampleLayerIncidentEyedropperFn;
   _PhotonExportDart? _exportPhotoFn;
   _PhotonThumbDart? _renderThumbFn;
+  _PhotonThumbDart? _renderExportThumbFn;
+  void Function()? _releaseExportEngineFn;
   _PhotonMergeHdrDngBurstDart? _mergeHdrDngBurstFn;
   _PhotonMergeHdrDngBurstDart? _mergeHdrJpegBurstFn;
   _PhotonDoubleExposureOpenDart? _doubleExposureOpenFn;
@@ -553,6 +555,20 @@ class PhotonBridge {
       _renderThumbFn = _lib!
           .lookup<NativeFunction<_PhotonThumbNative>>('photon_render_thumbnail_png')
           .asFunction();
+      try {
+        _renderExportThumbFn = _lib!
+            .lookup<NativeFunction<_PhotonThumbNative>>('photon_render_export_thumbnail_png')
+            .asFunction();
+      } catch (_) {
+        _renderExportThumbFn = null;
+      }
+      try {
+        _releaseExportEngineFn = _lib!
+            .lookup<NativeFunction<Void Function()>>('photon_release_export_engine')
+            .asFunction();
+      } catch (_) {
+        _releaseExportEngineFn = null;
+      }
       _freeStringFn = _lib!
           .lookup<NativeFunction<_PhotonFreeStringNative>>('photon_free_string')
           .asFunction();
@@ -1026,14 +1042,30 @@ class PhotonBridge {
     required String outDngPath,
     double maxExtendStops = 3.0,
     List<double>? exposureProducts,
+    List<int?>? dynamicWhiteLevels,
+    List<List<List<double>>?>? noiseProfiles,
+    List<List<double>?>? oisShiftsPx,
+    List<int?>? rollingShutterSkewNs,
   }) {
     _ensureLoaded();
     final fn = _mergeHdrDngBurstFn;
     if (fn == null) {
       return {'ok': false, 'error': _loadError ?? 'native library unavailable'};
     }
-    final payload = (exposureProducts != null && exposureProducts.length == framePaths.length)
-        ? jsonEncode({'paths': framePaths, 'exposure_products': exposureProducts})
+    final hasExp = exposureProducts != null && exposureProducts.length == framePaths.length;
+    final hasDynWl = dynamicWhiteLevels != null && dynamicWhiteLevels.length == framePaths.length;
+    final hasNp = noiseProfiles != null && noiseProfiles.length == framePaths.length;
+    final hasOis = oisShiftsPx != null && oisShiftsPx.length == framePaths.length;
+    final hasSkew = rollingShutterSkewNs != null && rollingShutterSkewNs.length == framePaths.length;
+    final payload = (hasExp || hasDynWl || hasNp || hasOis || hasSkew)
+        ? jsonEncode({
+            'paths': framePaths,
+            if (hasExp) 'exposure_products': exposureProducts,
+            if (hasDynWl) 'dynamic_white_levels': dynamicWhiteLevels,
+            if (hasNp) 'noise_profiles': noiseProfiles,
+            if (hasOis) 'ois_shifts_px': oisShiftsPx,
+            if (hasSkew) 'rolling_shutter_skew_ns': rollingShutterSkewNs,
+          })
         : jsonEncode(framePaths);
     final pathsPtr = payload.toNativeUtf8();
     final outPtr = outDngPath.toNativeUtf8();
@@ -1440,6 +1472,39 @@ class PhotonBridge {
     }
   }
 
+  Map<String, dynamic> renderExportThumbnailPng({
+    required String srcPath,
+    required String docJson,
+    required int maxEdge,
+    required String outPngPath,
+  }) {
+    _ensureLoaded();
+    final fn = _renderExportThumbFn ?? _renderThumbFn;
+    if (fn == null) {
+      return {'ok': false, 'error': _loadError ?? 'native library unavailable'};
+    }
+    final srcPtr = srcPath.toNativeUtf8();
+    final docPtr = docJson.toNativeUtf8();
+    final outPtr = outPngPath.toNativeUtf8();
+    try {
+      final res = _takeCString(fn(srcPtr, docPtr, maxEdge, outPtr));
+      return jsonDecode(res) as Map<String, dynamic>;
+    } catch (e) {
+      return {'ok': false, 'error': e.toString()};
+    } finally {
+      calloc.free(srcPtr);
+      calloc.free(docPtr);
+      calloc.free(outPtr);
+    }
+  }
+
+  void releaseExportEngine() {
+    _ensureLoaded();
+    try {
+      _releaseExportEngineFn?.call();
+    } catch (_) {}
+  }
+
   /// Generates the 32-bit IEEE float Rec.2020 `.pmdng` reference chart at [outputPath].
   bool generateReferencePmdng(String outputPath) {
     _ensureLoaded();
@@ -1690,12 +1755,20 @@ class PhotonWorker {
     required String outDngPath,
     double maxExtendStops = 3.0,
     List<double>? exposureProducts,
+    List<int?>? dynamicWhiteLevels,
+    List<List<List<double>>?>? noiseProfiles,
+    List<List<double>?>? oisShiftsPx,
+    List<int?>? rollingShutterSkewNs,
   }) async {
     final res = await _call<Map<Object?, Object?>>('merge_hdr_dng_burst', {
       'framePaths': framePaths,
       'outDngPath': outDngPath,
       'maxExtendStops': maxExtendStops,
       if (exposureProducts != null) 'exposureProducts': exposureProducts,
+      if (dynamicWhiteLevels != null) 'dynamicWhiteLevels': dynamicWhiteLevels,
+      if (noiseProfiles != null) 'noiseProfiles': noiseProfiles,
+      if (oisShiftsPx != null) 'oisShiftsPx': oisShiftsPx,
+      if (rollingShutterSkewNs != null) 'rollingShutterSkewNs': rollingShutterSkewNs,
     });
     return Map<String, dynamic>.from(res);
   }
@@ -2088,6 +2161,20 @@ void _photonWorkerEntry(SendPort mainPort) {
             exposureProducts: (args['exposureProducts'] as List<dynamic>?)
                 ?.whereType<num>()
                 .map((e) => e.toDouble())
+                .toList(),
+            dynamicWhiteLevels: (args['dynamicWhiteLevels'] as List<dynamic>?)
+                ?.map((e) => (e as num?)?.toInt())
+                .toList(),
+            noiseProfiles: (args['noiseProfiles'] as List<dynamic>?)
+                ?.map((f) => f is List<dynamic>
+                    ? f.whereType<List<dynamic>>().map((p) => p.whereType<num>().map((v) => v.toDouble()).toList()).toList()
+                    : null)
+                .toList(),
+            oisShiftsPx: (args['oisShiftsPx'] as List<dynamic>?)
+                ?.map((s) => s is List<dynamic> ? s.whereType<num>().map((v) => v.toDouble()).toList() : null)
+                .toList(),
+            rollingShutterSkewNs: (args['rollingShutterSkewNs'] as List<dynamic>?)
+                ?.map((e) => (e as num?)?.toInt())
                 .toList(),
           );
           break;
@@ -2640,4 +2727,150 @@ class RenderScheduler {
     return lastImage;
   }
 
+}
+
+
+/// Dedicated background isolate for full-resolution photo exports and export-queue
+/// thumbnail refreshes so [PhotonWorker] remains 100% responsive for opening photos,
+/// interactive preview rendering, zoom ROI, and editing controls.
+class PhotonExportWorker {
+  PhotonExportWorker._();
+  static final PhotonExportWorker instance = PhotonExportWorker._();
+
+  SendPort? _workerPort;
+  Future<SendPort>? _starting;
+  int _nextId = 1;
+  final Map<int, Completer<Object?>> _inflight = {};
+  ReceivePort? _rxPort;
+
+  Future<SendPort> _ensureStarted() {
+    final existing = _workerPort;
+    if (existing != null) return Future.value(existing);
+    final inflightStart = _starting;
+    if (inflightStart != null) return inflightStart;
+
+    final startCompleter = Completer<SendPort>();
+    _starting = startCompleter.future;
+
+    final rx = ReceivePort();
+    _rxPort = rx;
+    rx.listen((msg) {
+      if (msg is SendPort) {
+        _workerPort = msg;
+        if (!startCompleter.isCompleted) startCompleter.complete(msg);
+        return;
+      }
+      if (msg is Map<Object?, Object?>) {
+        final id = msg['id'] as int?;
+        if (id == null) return;
+        final c = _inflight.remove(id);
+        if (c == null) return;
+        if (msg.containsKey('error')) {
+          c.completeError(StateError(msg['error'].toString()));
+        } else {
+          c.complete(msg['result']);
+        }
+      }
+    });
+
+    Isolate.spawn(
+      _photonExportWorkerEntry,
+      rx.sendPort,
+      debugName: 'photon_export_worker',
+    );
+    return startCompleter.future;
+  }
+
+  Future<Object?> _call(String op, Map<String, Object?> args) async {
+    final port = await _ensureStarted();
+    final id = _nextId++;
+    final completer = Completer<Object?>();
+    _inflight[id] = completer;
+    port.send({'id': id, 'op': op, 'args': args});
+    return completer.future;
+  }
+
+  Future<Map<String, dynamic>> exportPhoto({
+    required String srcPath,
+    required String docJson,
+    required String exportOptionsJson,
+    required String outPath,
+  }) async {
+    final raw = await _call('exportPhoto', {
+      'srcPath': srcPath,
+      'docJson': docJson,
+      'exportOptionsJson': exportOptionsJson,
+      'outPath': outPath,
+    });
+    return (raw as Map).cast<String, dynamic>();
+  }
+
+  Future<Map<String, dynamic>> renderExportThumbnailPng({
+    required String srcPath,
+    required String docJson,
+    required int maxEdge,
+    required String outPngPath,
+  }) async {
+    final raw = await _call('renderExportThumbnailPng', {
+      'srcPath': srcPath,
+      'docJson': docJson,
+      'maxEdge': maxEdge,
+      'outPngPath': outPngPath,
+    });
+    return (raw as Map).cast<String, dynamic>();
+  }
+
+  Future<void> releaseExportEngine() async {
+    if (_workerPort == null && _starting == null) return;
+    try {
+      await _call('releaseExportEngine', const <String, Object?>{});
+    } catch (_) {}
+  }
+
+  void debugUnused() {
+    _rxPort;
+  }
+}
+
+void _photonExportWorkerEntry(SendPort mainPort) {
+  final rx = ReceivePort();
+  mainPort.send(rx.sendPort);
+
+  rx.listen((msg) {
+    if (msg is! Map<Object?, Object?>) return;
+    final id = msg['id'] as int?;
+    final op = msg['op'] as String?;
+    final args = (msg['args'] as Map<Object?, Object?>?) ?? const {};
+    if (id == null || op == null) return;
+    try {
+      Object? result;
+      switch (op) {
+        case 'exportPhoto':
+          result = PhotonBridge.instance.exportPhoto(
+            srcPath: args['srcPath'] as String,
+            docJson: args['docJson'] as String,
+            exportOptionsJson: args['exportOptionsJson'] as String,
+            outPath: args['outPath'] as String,
+          );
+          break;
+        case 'renderExportThumbnailPng':
+          result = PhotonBridge.instance.renderExportThumbnailPng(
+            srcPath: args['srcPath'] as String,
+            docJson: args['docJson'] as String,
+            maxEdge: args['maxEdge'] as int,
+            outPngPath: args['outPngPath'] as String,
+          );
+          break;
+        case 'releaseExportEngine':
+          PhotonBridge.instance.releaseExportEngine();
+          result = true;
+          break;
+        default:
+          throw StateError('Unknown export worker op: $op');
+      }
+      mainPort.send({'id': id, 'result': result});
+    } catch (e) {
+      mainPort.send({'id': id, 'error': e.toString()});
+    }
+  });
 }

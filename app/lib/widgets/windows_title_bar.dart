@@ -18,7 +18,7 @@ class WindowsTitleBar extends StatefulWidget {
 }
 
 class _WindowsTitleBarState extends State<WindowsTitleBar> {
-  bool _isMaximized = false;
+  bool _isMaximized = !kIsWeb && Platform.isWindows;
 
   @override
   void initState() {

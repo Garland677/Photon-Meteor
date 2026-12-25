@@ -59,6 +59,9 @@ class ExportQueueService {
 
   final Queue<ExportQueueTask> _queue = Queue<ExportQueueTask>();
   final Map<String, Completer<void>> _prepareCompleters = <String, Completer<void>>{};
+  final Map<String, ExportQueueTask> _queuedPrepareTasks = <String, ExportQueueTask>{};
+  final Map<String, Future<_PreparedTaskResult>> _prepareFutures =
+      <String, Future<_PreparedTaskResult>>{};
   final ValueNotifier<int> pendingCount = ValueNotifier<int>(0);
   /// Item IDs currently queued or actively exporting (used by HomePage for 2Hz breathing red LED).
   final ValueNotifier<Set<String>> pendingItemIds = ValueNotifier<Set<String>>(const <String>{});
@@ -81,12 +84,81 @@ class ExportQueueService {
     }
   }
 
+  /// Ensures [task.prepareItem] runs at most once per item ID, returning the cached
+  /// prepared item and upgraded readable source override (e.g. `.pmdng` from JPEG HDR burst).
+  Future<_PreparedTaskResult> _ensureTaskPrepared(
+    ExportQueueTask task, {
+    required bool isTestRunner,
+  }) {
+    final prep = task.prepareItem;
+    if (prep == null) {
+      return Future<_PreparedTaskResult>.value(
+        _PreparedTaskResult(task.item, task.readableSourceOverride),
+      );
+    }
+    final existing = _prepareFutures[task.item.id];
+    if (existing != null) return existing;
+
+    final future = () async {
+      var activeItem = task.item;
+      var effectiveReadableOverride = task.readableSourceOverride;
+      try {
+        activeItem = await prep(activeItem);
+        if (!isTestRunner) {
+          // Round 149: When a non-RAW multi-frame JPEG HDR burst upgrades into a
+          // Bayer Float32 `.pmdng`, switch export & thumbnail source to the `.pmdng`.
+          if (activeItem.isRaw &&
+              !task.item.isRaw &&
+              effectiveReadableOverride != null &&
+              effectiveReadableOverride.toLowerCase().endsWith('.jpg')) {
+            final pmdngPath =
+                '${effectiveReadableOverride.substring(0, effectiveReadableOverride.length - 4)}.pmdng';
+            if (File(pmdngPath).existsSync()) {
+              effectiveReadableOverride = pmdngPath;
+            } else {
+              effectiveReadableOverride = null;
+            }
+          }
+          await LibraryStore.instance.updateItem(activeItem.id, (_) => activeItem);
+          task.onItemUpdated?.call(activeItem);
+        }
+        return _PreparedTaskResult(activeItem, effectiveReadableOverride);
+      } finally {
+        _queuedPrepareTasks.remove(task.item.id);
+        final c = _prepareCompleters.remove(task.item.id);
+        if (c != null && !c.isCompleted) {
+          c.complete();
+        }
+      }
+    }();
+    _prepareFutures[task.item.id] = future;
+    return future;
+  }
+
   /// Waits for an in-flight/queued `prepareItem` step (such as multi-frame HDR DNG merge
   /// and MediaStore sync) to finish for [itemId] before opening the RAW in EditorPage.
+  /// If the task is still waiting behind earlier exports in `_queue`, immediately promotes
+  /// and executes its `prepareItem` ahead of the queue (deduplicated so `_drainLoop` reuses
+  /// the prepared result without running `prepareItem` twice).
   Future<void> waitForItemPrepared(
     String itemId, {
     Duration timeout = const Duration(seconds: 20),
   }) async {
+    final inflight = _prepareFutures[itemId];
+    if (inflight != null) {
+      try {
+        await inflight.timeout(timeout);
+      } catch (_) {}
+      return;
+    }
+    final queued = _queuedPrepareTasks[itemId];
+    if (queued != null && queued.prepareItem != null) {
+      try {
+        await _ensureTaskPrepared(queued, isTestRunner: _runnerOverride != null)
+            .timeout(timeout);
+      } catch (_) {}
+      return;
+    }
     final c = _prepareCompleters[itemId];
     if (c == null || c.isCompleted) return;
     try {
@@ -96,14 +168,23 @@ class ExportQueueService {
 
   bool _running = false;
   bool _cameraActive = false;
+  int _interactiveSessionCount = 0;
+  DateTime? _interactiveHoldUntil;
   bool _captureInProgress = false;
   ExportQueueTask? _activeTask;
   String _notifTitle = 'Photon Meteor';
   String Function(int remaining) _notifBodyBuilder = (n) => 'Remaining: $n';
   ExportTaskRunner? _runnerOverride;
+  void Function(bool throttled)? _throttleObserverForTest;
 
   bool get isCameraActive => _cameraActive;
   bool get isCaptureInProgress => _captureInProgress;
+  int get interactiveSessionCount => _interactiveSessionCount;
+  bool get isEditorActive => _interactiveSessionCount > 0;
+  bool get isInteractiveActivityHolding {
+    final until = _interactiveHoldUntil;
+    return until != null && DateTime.now().isBefore(until);
+  }
 
   /// Returns temporary `readableSourceOverride` paths currently referenced by an active
   /// or queued export task so cache cleanup never deletes an in-flight capture file.
@@ -130,14 +211,23 @@ class ExportQueueService {
   }
 
   @visibleForTesting
-  void configureForTest({ExportTaskRunner? runner}) {
+  void configureForTest({
+    ExportTaskRunner? runner,
+    void Function(bool throttled)? throttleObserver,
+  }) {
     _unthrottleTimer?.cancel();
     _unthrottleTimer = null;
     _runnerOverride = runner;
+    _throttleObserverForTest = throttleObserver;
     _queue.clear();
+    _prepareCompleters.clear();
+    _queuedPrepareTasks.clear();
+    _prepareFutures.clear();
     _activeTask = null;
     _running = false;
     _cameraActive = false;
+    _interactiveSessionCount = 0;
+    _interactiveHoldUntil = null;
     _captureInProgress = false;
     _syncPendingState();
   }
@@ -182,22 +272,60 @@ class ExportQueueService {
     _syncUiYieldMode();
   }
 
-  void setCameraActive(bool active, {bool deferUnthrottle = false}) {
-    _cameraActive = active;
+  void _applyBackgroundThrottle(bool throttled) {
+    final observer = _throttleObserverForTest;
+    if (observer != null) {
+      observer(throttled);
+    }
+    if (_runnerOverride != null) return;
+    PhotonBridge.instance.setBackgroundThrottle(throttled);
+  }
+
+  void _syncBackgroundThrottle({bool deferUnthrottle = false}) {
     _unthrottleTimer?.cancel();
     _unthrottleTimer = null;
-    if (_runnerOverride != null) return;
-    if (active) {
-      PhotonBridge.instance.setBackgroundThrottle(true);
+    final shouldThrottle = _cameraActive || _interactiveSessionCount > 0;
+    if (shouldThrottle) {
+      _applyBackgroundThrottle(true);
     } else if (deferUnthrottle) {
-      // Keep brief CPU/GPU throttle for 4s after leaving CameraPage so return transition is smooth.
+      // Keep brief CPU/GPU throttle for 4s after leaving Camera/Editor so return transition is smooth.
       _unthrottleTimer = Timer(const Duration(seconds: 4), () {
-        if (!_cameraActive && _runnerOverride == null) {
-          PhotonBridge.instance.setBackgroundThrottle(false);
+        if (!_cameraActive && _interactiveSessionCount == 0) {
+          _applyBackgroundThrottle(false);
         }
       });
     } else {
-      PhotonBridge.instance.setBackgroundThrottle(false);
+      _applyBackgroundThrottle(false);
+    }
+  }
+
+  void setCameraActive(bool active, {bool deferUnthrottle = false}) {
+    _cameraActive = active;
+    _syncBackgroundThrottle(deferUnthrottle: deferUnthrottle);
+  }
+
+  /// Registers an active interactive viewing/editing page (EditorPage, RawEngineerPage,
+  /// DoubleExposureMergePage). Reference-counted so nested pushes/pops never clobber throttle.
+  void enterInteractiveSession() {
+    _interactiveSessionCount += 1;
+    _syncBackgroundThrottle();
+  }
+
+  /// Unregisters an active interactive viewing/editing page.
+  void leaveInteractiveSession({bool deferUnthrottle = true}) {
+    if (_interactiveSessionCount > 0) {
+      _interactiveSessionCount -= 1;
+    }
+    _syncBackgroundThrottle(deferUnthrottle: deferUnthrottle);
+  }
+
+  /// Signals active user interaction (slider drag, zoom, viewport pan) so `_drainLoop`
+  /// holds dispatching the next queued export for [hold] without cancelling the queue.
+  void notifyInteractiveActivity({Duration hold = const Duration(milliseconds: 1200)}) {
+    final target = DateTime.now().add(hold);
+    final cur = _interactiveHoldUntil;
+    if (cur == null || target.isAfter(cur)) {
+      _interactiveHoldUntil = target;
     }
   }
 
@@ -215,6 +343,7 @@ class ExportQueueService {
   void enqueue(ExportQueueTask task) {
     if (task.prepareItem != null) {
       _prepareCompleters[task.item.id] = Completer<void>();
+      _queuedPrepareTasks[task.item.id] = task;
     }
     _queue.addLast(task);
     _syncPendingState();
@@ -243,14 +372,15 @@ class ExportQueueService {
     _syncUiYieldMode();
     try {
       while (_queue.isNotEmpty) {
-        // Yield only during the brief hardware exposure window so capture never stalls.
-        while (_captureInProgress) {
-          await Future<void>.delayed(const Duration(milliseconds: 120));
+        // Yield during hardware capture exposure or active interactive editing bursts
+        // so camera captures and slider/zoom preview renders always take strict priority.
+        while (_captureInProgress || isInteractiveActivityHolding) {
+          await Future<void>.delayed(const Duration(milliseconds: 60));
         }
-        // Keep queue running continuously (never suspend) with a 1-frame breather while camera is active.
-        if (_cameraActive) {
+        // Keep queue running continuously (never suspend) with a 1-frame breather while camera/editor is active.
+        if (_cameraActive || _interactiveSessionCount > 0) {
           await Future<void>.delayed(const Duration(milliseconds: 16));
-          while (_captureInProgress) {
+          while (_captureInProgress || isInteractiveActivityHolding) {
             await Future<void>.delayed(const Duration(milliseconds: 60));
           }
         }
@@ -267,44 +397,35 @@ class ExportQueueService {
             await current.customRunner!();
           } else if (_runnerOverride != null) {
             if (current.prepareItem != null) {
-              try {
-                activeItem = await current.prepareItem!(activeItem);
-              } finally {
-                final c = _prepareCompleters.remove(current.item.id);
-                if (c != null && !c.isCompleted) {
-                  c.complete();
-                }
-              }
+              final prepared = await _ensureTaskPrepared(current, isTestRunner: true);
+              activeItem = prepared.item;
+              effectiveReadableOverride = prepared.readableOverride;
             }
             if (!current.skipExport) {
-              await _runnerOverride!(current);
+              final effectiveTask = identical(activeItem, current.item) &&
+                      effectiveReadableOverride == current.readableSourceOverride
+                  ? current
+                  : ExportQueueTask(
+                      item: activeItem,
+                      settings: current.settings,
+                      readableSourceOverride: effectiveReadableOverride,
+                      protectedCachePaths: current.protectedCachePaths,
+                      isFromCamera: current.isFromCamera,
+                      deleteOverrideAfterExport: current.deleteOverrideAfterExport,
+                      prepareItem: current.prepareItem,
+                      refreshThumbnailAfter: current.refreshThumbnailAfter,
+                      onItemUpdated: current.onItemUpdated,
+                      skipExport: current.skipExport,
+                      customRunner: current.customRunner,
+                      exportBinningOverride: current.exportBinningOverride,
+                    );
+              await _runnerOverride!(effectiveTask);
             }
           } else {
             if (current.prepareItem != null) {
-              try {
-                activeItem = await current.prepareItem!(activeItem);
-                // Round 149: When a non-RAW multi-frame JPEG HDR burst upgrades into a
-                // Bayer Float32 `.pmdng`, switch export & thumbnail source to the `.pmdng`.
-                if (activeItem.isRaw &&
-                    !current.item.isRaw &&
-                    effectiveReadableOverride != null &&
-                    effectiveReadableOverride.toLowerCase().endsWith('.jpg')) {
-                  final pmdngPath =
-                      '${effectiveReadableOverride.substring(0, effectiveReadableOverride.length - 4)}.pmdng';
-                  if (File(pmdngPath).existsSync()) {
-                    effectiveReadableOverride = pmdngPath;
-                  } else {
-                    effectiveReadableOverride = null;
-                  }
-                }
-                await LibraryStore.instance.updateItem(activeItem.id, (_) => activeItem);
-                current.onItemUpdated?.call(activeItem);
-              } finally {
-                final c = _prepareCompleters.remove(current.item.id);
-                if (c != null && !c.isCompleted) {
-                  c.complete();
-                }
-              }
+              final prepared = await _ensureTaskPrepared(current, isTestRunner: false);
+              activeItem = prepared.item;
+              effectiveReadableOverride = prepared.readableOverride;
             }
             String? fusedThumbPath;
             if (!current.skipExport && current.refreshThumbnailAfter) {
@@ -343,6 +464,7 @@ class ExportQueueService {
                     activeItem,
                     readableSourceOverride: effectiveReadableOverride,
                     deleteOldImmediately: false,
+                    background: true,
                   );
                 }
               } else {
@@ -350,6 +472,7 @@ class ExportQueueService {
                   activeItem,
                   readableSourceOverride: effectiveReadableOverride,
                   deleteOldImmediately: false,
+                  background: true,
                 );
               }
               if (refreshed.thumbnailPath != null &&
@@ -377,6 +500,8 @@ class ExportQueueService {
         } catch (e, st) {
           debugPrint('[ExportQueueService] export failed for ${current.item.displayName}: $e\n$st');
         } finally {
+          _queuedPrepareTasks.remove(current.item.id);
+          _prepareFutures.remove(current.item.id);
           final c = _prepareCompleters.remove(current.item.id);
           if (c != null && !c.isCompleted) {
             c.complete();
@@ -420,6 +545,9 @@ class ExportQueueService {
       _syncUiYieldMode();
       _syncPendingState();
       if (_queue.isEmpty) {
+        if (_runnerOverride == null) {
+          unawaited(PhotonExportWorker.instance.releaseExportEngine());
+        }
         await _stopNotification();
       }
     }
@@ -446,4 +574,10 @@ class ExportQueueService {
       await _serviceChannel.invokeMethod('stopNotification');
     } catch (_) {}
   }
+}
+
+class _PreparedTaskResult {
+  const _PreparedTaskResult(this.item, this.readableOverride);
+  final PhotoLibraryItem item;
+  final String? readableOverride;
 }

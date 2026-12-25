@@ -275,7 +275,7 @@ class AppLocalizationsZh extends AppLocalizations {
   String get modeSceneAverage => '平均测光';
 
   @override
-  String get modeLockOriginal => '锁定原始';
+  String get modeLockOriginal => '锁定还原';
 
   @override
   String get printExposureEv => '投影曝光 (EV)';

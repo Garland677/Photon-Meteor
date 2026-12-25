@@ -460,142 +460,6 @@ pub fn decode_ljpeg_with_dri(src: &[u8]) -> Result<(usize, usize, usize, Vec<u16
     Ok((width, height, cps, out))
 }
 
-#[derive(Clone)]
-struct DngGainMap {
-    top: usize,
-    left: usize,
-    bottom: usize,
-    right: usize,
-    plane: usize,
-    planes: usize,
-    row_pitch: usize,
-    col_pitch: usize,
-    points_v: usize,
-    points_h: usize,
-    spacing_v: f64,
-    spacing_h: f64,
-    origin_v: f64,
-    origin_h: f64,
-    map_planes: usize,
-    gains: Vec<f32>,
-}
-
-impl DngGainMap {
-    fn is_identity(&self) -> bool {
-        self.gains.iter().all(|&g| (g - 1.0).abs() < 1e-4)
-    }
-
-    fn sample_gain(&self, y: usize, x: usize, plane_idx: usize) -> f32 {
-        if self.points_v == 0 || self.points_h == 0 || self.gains.is_empty() {
-            return 1.0;
-        }
-        let h_span = self.right.saturating_sub(self.left).max(1) as f64;
-        let v_span = self.bottom.saturating_sub(self.top).max(1) as f64;
-        let y_rel = (y as f64 - self.top as f64) / v_span;
-        let x_rel = (x as f64 - self.left as f64) / h_span;
-
-        let fy = if self.spacing_v.abs() > 1e-9 && self.points_v > 1 {
-            (y_rel - self.origin_v) / self.spacing_v
-        } else {
-            0.0
-        };
-        let fx = if self.spacing_h.abs() > 1e-9 && self.points_h > 1 {
-            (x_rel - self.origin_h) / self.spacing_h
-        } else {
-            0.0
-        };
-
-        let fy_c = fy.clamp(0.0, (self.points_v - 1) as f64);
-        let fx_c = fx.clamp(0.0, (self.points_h - 1) as f64);
-        let y0 = (fy_c.floor() as usize).min(self.points_v.saturating_sub(1));
-        let x0 = (fx_c.floor() as usize).min(self.points_h.saturating_sub(1));
-        let y1 = (y0 + 1).min(self.points_v - 1);
-        let x1 = (x0 + 1).min(self.points_h - 1);
-        let wy = (fy_c - y0 as f64) as f32;
-        let wx = (fx_c - x0 as f64) as f32;
-
-        let mp = plane_idx.min(self.map_planes.saturating_sub(1));
-        let at = |r: usize, c: usize| -> f32 {
-            let idx = (r * self.points_h + c) * self.map_planes + mp;
-            self.gains.get(idx).copied().unwrap_or(1.0)
-        };
-        let g00 = at(y0, x0);
-        let g10 = at(y0, x1);
-        let g01 = at(y1, x0);
-        let g11 = at(y1, x1);
-        let top = g00 * (1.0 - wx) + g10 * wx;
-        let bot = g01 * (1.0 - wx) + g11 * wx;
-        (top * (1.0 - wy) + bot * wy).max(0.05)
-    }
-}
-
-fn parse_opcode2_gain_maps(bytes: &[u8]) -> Vec<DngGainMap> {
-    let mut maps = Vec::new();
-    if bytes.len() < 4 {
-        return maps;
-    }
-    let count = u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as usize;
-    let mut pos = 4_usize;
-    for _ in 0..count.min(32) {
-        if pos + 16 > bytes.len() {
-            break;
-        }
-        let oid = u32::from_be_bytes(bytes[pos..pos + 4].try_into().unwrap());
-        let psize = u32::from_be_bytes(bytes[pos + 12..pos + 16].try_into().unwrap()) as usize;
-        pos += 16;
-        if pos + psize > bytes.len() {
-            break;
-        }
-        let p = &bytes[pos..pos + psize];
-        pos += psize;
-        if oid == 9 && p.len() >= 76 {
-            let rd_u32 = |o: usize| u32::from_be_bytes(p[o..o + 4].try_into().unwrap()) as usize;
-            let rd_f64 = |o: usize| f64::from_be_bytes(p[o..o + 8].try_into().unwrap());
-            let top = rd_u32(0);
-            let left = rd_u32(4);
-            let bottom = rd_u32(8);
-            let right = rd_u32(12);
-            let plane = rd_u32(16);
-            let planes = rd_u32(20).max(1);
-            let row_pitch = rd_u32(24).max(1);
-            let col_pitch = rd_u32(28).max(1);
-            let points_v = rd_u32(32);
-            let points_h = rd_u32(36);
-            let spacing_v = rd_f64(40);
-            let spacing_h = rd_f64(48);
-            let origin_v = rd_f64(56);
-            let origin_h = rd_f64(64);
-            let map_planes = rd_u32(72).max(1);
-            let expected = points_v.saturating_mul(points_h).saturating_mul(map_planes);
-            if expected > 0 && p.len() >= 76 + expected * 4 {
-                let mut gains = Vec::with_capacity(expected);
-                for k in 0..expected {
-                    let off = 76 + k * 4;
-                    gains.push(f32::from_be_bytes(p[off..off + 4].try_into().unwrap()));
-                }
-                maps.push(DngGainMap {
-                    top,
-                    left,
-                    bottom,
-                    right,
-                    plane,
-                    planes,
-                    row_pitch,
-                    col_pitch,
-                    points_v,
-                    points_h,
-                    spacing_v,
-                    spacing_h,
-                    origin_v,
-                    origin_h,
-                    map_planes,
-                    gains,
-                });
-            }
-        }
-    }
-    maps
-}
 
 #[derive(Clone)]
 struct TiffTagVal {
@@ -1153,16 +1017,9 @@ pub fn try_decode_dng_with_dri(
             vec![((1_u32 << bps.min(16)) - 1) as f32]
         });
 
-    let gain_maps = find_tag(&raw_ifd, 0xC74D)
-        .and_then(|t| {
-            let off = t.val_or_off as usize;
-            let len = t.cnt as usize;
-            header_slice.get(off..off + len)
-        })
-        .map(parse_opcode2_gain_maps)
-        .unwrap_or_default();
-    let active_gain_maps: Vec<DngGainMap> =
-        gain_maps.into_iter().filter(|m| !m.is_identity()).collect();
+    let dng_cam_meta = crate::dng_opcodes::parse_dng_camera_metadata(header_slice);
+    let active_gain_maps = dng_cam_meta.gain_maps.clone();
+    let gain_soft_cap = crate::dng_opcodes::compute_gain_map_soft_cap(&dng_cam_meta.noise_profile);
 
     let baseline_exp = find_tag(&ifd0, 0xC62A)
         .and_then(|t| read_tag_f32s(header_slice, t, endian).first().copied())
@@ -1209,7 +1066,6 @@ pub fn try_decode_dng_with_dri(
         }
     };
 
-    let raw_slice = &raw_samples;
     let mut rec_pixels: Vec<[f32; 3]> = if photometric == 34892 && cpp >= 3 {
         (0..crop_h)
             .into_par_iter()
@@ -1218,29 +1074,53 @@ pub fn try_decode_dng_with_dri(
                 let black_vals = &black_vals;
                 let white_vals = &white_vals;
                 let active_gain_maps = &active_gain_maps;
+                let raw_slice = &raw_samples;
                 (0..crop_w).map(move |col| {
                     let x = crop_x + col;
                     let base = (y * width + x) * cpp;
-                    let mut rgb = [0.0_f32; 3];
+                    let mut norm_v = [0.0_f32; 3];
+                    let mut gains = [1.0_f32; 3];
+                    let aa_t = active_area.1;
+                    let aa_l = active_area.0;
+                    let aa_h = active_area.3.saturating_sub(aa_t);
+                    let aa_w = active_area.2.saturating_sub(aa_l);
                     for ch in 0..3 {
                         let b_idx = ((y % bl_h) * bl_w + (x % bl_w)) * cpp + ch;
                         let b = black_vals.get(b_idx).or_else(|| black_vals.get(ch)).copied().unwrap_or(0.0);
                         let w = white_vals.get(ch).or_else(|| white_vals.first()).copied().unwrap_or(4095.0);
-                        let mut v = (raw_slice[base + ch] as f32 - b) / (w - b).max(1.0);
+                        norm_v[ch] = (raw_slice[base + ch] as f32 - b) / (w - b).max(1.0);
+                        let mut g_ch = 1.0_f32;
                         for gm in active_gain_maps {
-                            if y >= gm.top
-                                && y < gm.bottom
-                                && x >= gm.left
-                                && x < gm.right
+                            let (ey, ex) = if (aa_t > 0 || aa_l > 0) && gm.bottom <= aa_h && gm.right <= aa_w {
+                                if y < aa_t || x < aa_l { continue; }
+                                (y - aa_t, x - aa_l)
+                            } else {
+                                (y, x)
+                            };
+                            if ey >= gm.top
+                                && ey < gm.bottom
+                                && ex >= gm.left
+                                && ex < gm.right
                                 && ch >= gm.plane
                                 && ch < gm.plane + gm.planes
-                                && ((y - gm.top) % gm.row_pitch == 0)
-                                && ((x - gm.left) % gm.col_pitch == 0)
+                                && ((ey - gm.top) % gm.row_pitch == 0)
+                                && ((ex - gm.left) % gm.col_pitch == 0)
                             {
-                                v *= gm.sample_gain(y, x, ch - gm.plane);
+                                g_ch *= gm.sample_gain(ey, ex, ch - gm.plane);
                             }
                         }
-                        rgb[ch] = v * wb[ch] * exp_scale;
+                        gains[ch] = crate::dng_opcodes::soft_cap_gain(g_ch, gain_soft_cap);
+                    }
+                    let g_min = gains[0].min(gains[1]).min(gains[2]);
+                    let mut rgb = [0.0_f32; 3];
+                    for ch in 0..3 {
+                        let v = norm_v[ch];
+                        let mut g = gains[ch];
+                        if v > 0.96 {
+                            let t = ((v - 0.96) / 0.03).clamp(0.0, 1.0);
+                            g = g * (1.0 - t) + g_min * t;
+                        }
+                        rgb[ch] = (v * g) * wb[ch] * exp_scale;
                     }
                     let rec = mul_mat3(&cam_to_rec2020, rgb);
                     crate::decode::clamp_rec2020_preserve_neutral(rec)
@@ -1249,6 +1129,9 @@ pub fn try_decode_dng_with_dri(
             .collect()
     } else {
         // CFA Bayer DNG with DRI
+        if dng_cam_meta.has_hw_bad_pixel_map() {
+            crate::dng_opcodes::apply_dng_bad_pixel_opcodes_u16(&mut raw_samples, width, height, &dng_cam_meta);
+        }
         let cfa_bytes = find_tag(&raw_ifd, 0x828E)
             .map(|t| read_tag_u32s(header_slice, t, endian))
             .unwrap_or_else(|| vec![0, 1, 1, 2]);
@@ -1258,6 +1141,37 @@ pub fn try_decode_dng_with_dri(
             .unwrap_or_else(|| vec![2, 2]);
         let ch_h = cfa_dim[0].max(1) as usize;
         let ch_w = cfa_dim[1].max(1) as usize;
+        // Round 191: Pre-normalize Bayer buffer and apply GainMap ONCE in parallel before demosaicing,
+        // eliminating 9x redundant per-neighbor GainMap interpolation while gaining ActiveArea alignment,
+        // O(1) fast Bayer lookup, NoiseProfile soft-cap, and clipped-highlight anti-magenta protection.
+        let mut norm_bayer = vec![0.0_f32; width * height];
+        norm_bayer
+            .par_chunks_mut(width)
+            .enumerate()
+            .for_each(|(cy, row_out)| {
+                let row_in = &raw_samples[cy * width..(cy + 1) * width];
+                for cx in 0..width {
+                    let c = cfa_bytes
+                        .get((cy % ch_h) * ch_w + (cx % ch_w))
+                        .copied()
+                        .unwrap_or(1)
+                        .min(2) as usize;
+                    let b_idx = (cy % bl_h) * bl_w + (cx % bl_w);
+                    let b = black_vals.get(b_idx).or_else(|| black_vals.first()).copied().unwrap_or(0.0);
+                    let w = white_vals.get(c).or_else(|| white_vals.first()).copied().unwrap_or(4095.0);
+                    row_out[cx] = (row_in[cx] as f32 - b) / (w - b).max(1.0);
+                }
+            });
+        if !active_gain_maps.is_empty() {
+            crate::dng_opcodes::apply_bayer_gain_maps(
+                &mut norm_bayer,
+                width,
+                height,
+                [0.0; 4],
+                [1.0; 4],
+                &dng_cam_meta,
+            );
+        }
         let sample_cfa = |y: isize, x: isize| -> (usize, f32) {
             let cy = y.clamp(0, height as isize - 1) as usize;
             let cx = x.clamp(0, width as isize - 1) as usize;
@@ -1266,22 +1180,7 @@ pub fn try_decode_dng_with_dri(
                 .copied()
                 .unwrap_or(1)
                 .min(2) as usize;
-            let b_idx = (cy % bl_h) * bl_w + (cx % bl_w);
-            let b = black_vals.get(b_idx).or_else(|| black_vals.first()).copied().unwrap_or(0.0);
-            let w = white_vals.get(c).or_else(|| white_vals.first()).copied().unwrap_or(4095.0);
-            let mut v = (raw_samples[cy * width + cx] as f32 - b) / (w - b).max(1.0);
-            for gm in &active_gain_maps {
-                if cy >= gm.top
-                    && cy < gm.bottom
-                    && cx >= gm.left
-                    && cx < gm.right
-                    && ((cy - gm.top) % gm.row_pitch == 0)
-                    && ((cx - gm.left) % gm.col_pitch == 0)
-                {
-                    v *= gm.sample_gain(cy, cx, 0);
-                }
-            }
-            (c, v * wb[c] * exp_scale)
+            (c, norm_bayer[cy * width + cx] * wb[c] * exp_scale)
         };
 
         (0..crop_h)

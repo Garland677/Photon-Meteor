@@ -2,9 +2,12 @@
 
 #include <flutter/method_channel.h>
 #include <flutter/standard_method_codec.h>
+#include <shellapi.h>
 #include <wincodec.h>
 #include <wrl/client.h>
 
+#include <cstdio>
+#include <fstream>
 #include <optional>
 #include <string>
 #include <utility>
@@ -210,6 +213,191 @@ bool DecodeHeicToPngWic(const std::string& src_utf8,
   return true;
 }
 
+
+std::string WideToUtf8(const std::wstring& wide) {
+  if (wide.empty()) return std::string();
+  int len = WideCharToMultiByte(CP_UTF8, 0, wide.c_str(),
+                                static_cast<int>(wide.size()), nullptr, 0,
+                                nullptr, nullptr);
+  if (len <= 0) return std::string();
+  std::string out(static_cast<size_t>(len), '\0');
+  WideCharToMultiByte(CP_UTF8, 0, wide.c_str(), static_cast<int>(wide.size()),
+                      &out[0], len, nullptr, nullptr);
+  return out;
+}
+
+std::wstring BuildClipboardPngPath(const std::wstring& dest_dir) {
+  SYSTEMTIME st;
+  GetLocalTime(&st);
+  wchar_t fname[64];
+  swprintf_s(fname, L"PM_CLIP_%04u%02u%02u_%02u%02u%02u_%03u.png",
+             st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond,
+             st.wMilliseconds);
+  std::wstring full = dest_dir;
+  if (!full.empty() && full.back() != L'\\' && full.back() != L'/') {
+    full.push_back(L'\\');
+  }
+  full.append(fname);
+  return full;
+}
+
+bool SaveHBitmapToPngWic(HBITMAP hbmp, const std::wstring& dest_w,
+                         std::string* err_out) {
+  using Microsoft::WRL::ComPtr;
+  if (!hbmp) {
+    if (err_out) *err_out = "Null HBITMAP";
+    return false;
+  }
+  HRESULT hr_init = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+  bool did_init = SUCCEEDED(hr_init);
+  if (FAILED(hr_init) && hr_init != RPC_E_CHANGED_MODE) {
+    if (err_out) *err_out = "COM initialization failed";
+    return false;
+  }
+  auto cleanup = [&]() {
+    if (did_init) CoUninitialize();
+  };
+
+  ComPtr<IWICImagingFactory> factory;
+  HRESULT hr = CoCreateInstance(CLSID_WICImagingFactory, nullptr,
+                                CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&factory));
+  if (FAILED(hr)) {
+    cleanup();
+    if (err_out) *err_out = "WIC factory creation failed";
+    return false;
+  }
+  ComPtr<IWICBitmap> wic_bmp;
+  hr = factory->CreateBitmapFromHBITMAP(hbmp, nullptr,
+                                        WICBitmapUsePremultipliedAlpha,
+                                        &wic_bmp);
+  if (FAILED(hr)) {
+    hr = factory->CreateBitmapFromHBITMAP(hbmp, nullptr, WICBitmapIgnoreAlpha,
+                                          &wic_bmp);
+  }
+  if (FAILED(hr)) {
+    cleanup();
+    if (err_out) *err_out = "WIC CreateBitmapFromHBITMAP failed";
+    return false;
+  }
+
+  ComPtr<IWICStream> stream;
+  hr = factory->CreateStream(&stream);
+  if (SUCCEEDED(hr)) {
+    hr = stream->InitializeFromFilename(dest_w.c_str(), GENERIC_WRITE);
+  }
+  ComPtr<IWICBitmapEncoder> encoder;
+  if (SUCCEEDED(hr)) {
+    hr = factory->CreateEncoder(GUID_ContainerFormatPng, nullptr, &encoder);
+  }
+  if (SUCCEEDED(hr)) {
+    hr = encoder->Initialize(stream.Get(), WICBitmapEncoderNoCache);
+  }
+  ComPtr<IWICBitmapFrameEncode> frame_enc;
+  if (SUCCEEDED(hr)) {
+    hr = encoder->CreateNewFrame(&frame_enc, nullptr);
+  }
+  if (SUCCEEDED(hr)) {
+    hr = frame_enc->Initialize(nullptr);
+  }
+  if (SUCCEEDED(hr)) {
+    hr = frame_enc->WriteSource(wic_bmp.Get(), nullptr);
+  }
+  if (SUCCEEDED(hr)) {
+    hr = frame_enc->Commit();
+  }
+  if (SUCCEEDED(hr)) {
+    hr = encoder->Commit();
+  }
+  cleanup();
+  if (FAILED(hr)) {
+    if (err_out) *err_out = "WIC PNG encode failed";
+    return false;
+  }
+  return true;
+}
+
+bool ReadClipboardImageOrFiles(HWND hwnd, const std::string& dest_dir_utf8,
+                               std::string* kind_out,
+                               std::vector<std::string>* paths_out,
+                               std::string* err_out) {
+  if (!OpenClipboard(hwnd)) {
+    return false;
+  }
+  struct ClipboardGuard {
+    ~ClipboardGuard() { CloseClipboard(); }
+  } guard;
+
+  // 1. Explorer-copied file paths (CF_HDROP) -> import directly without creating copies
+  if (IsClipboardFormatAvailable(CF_HDROP)) {
+    HANDLE hdrop_handle = GetClipboardData(CF_HDROP);
+    if (hdrop_handle) {
+      HDROP hdrop = static_cast<HDROP>(GlobalLock(hdrop_handle));
+      if (hdrop) {
+        UINT count = DragQueryFileW(hdrop, 0xFFFFFFFF, nullptr, 0);
+        for (UINT i = 0; i < count; ++i) {
+          UINT chars = DragQueryFileW(hdrop, i, nullptr, 0);
+          if (chars > 0) {
+            std::wstring wpath(chars + 1, L'\0');
+            if (DragQueryFileW(hdrop, i, &wpath[0], chars + 1) > 0) {
+              wpath.resize(chars);
+              paths_out->push_back(WideToUtf8(wpath));
+            }
+          }
+        }
+        GlobalUnlock(hdrop_handle);
+        if (!paths_out->empty()) {
+          *kind_out = "files";
+          return true;
+        }
+      }
+    }
+  }
+
+  std::wstring dest_dir_w = Utf8ToWide(dest_dir_utf8);
+  if (dest_dir_w.empty()) {
+    return false;
+  }
+  CreateDirectoryW(dest_dir_w.c_str(), nullptr);
+
+  // 2. Registered "PNG" clipboard format -> save lossless PNG bytes directly to PMCamera
+  static UINT cf_png = RegisterClipboardFormatW(L"PNG");
+  if (cf_png != 0 && IsClipboardFormatAvailable(cf_png)) {
+    HANDLE hpng = GetClipboardData(cf_png);
+    if (hpng) {
+      SIZE_T sz = GlobalSize(hpng);
+      const void* ptr = GlobalLock(hpng);
+      if (ptr && sz > 16) {
+        std::wstring dst_w = BuildClipboardPngPath(dest_dir_w);
+        std::ofstream ofs(dst_w, std::ios::binary | std::ios::trunc);
+        if (ofs.is_open()) {
+          ofs.write(static_cast<const char*>(ptr), static_cast<std::streamsize>(sz));
+          ofs.close();
+          GlobalUnlock(hpng);
+          *kind_out = "clipboard_copy";
+          paths_out->push_back(WideToUtf8(dst_w));
+          return true;
+        }
+      }
+      if (ptr) GlobalUnlock(hpng);
+    }
+  }
+
+  // 3. Pathless bitmap / screenshot (CF_BITMAP / CF_DIBV5 / CF_DIB) -> encode via WIC to PMCamera PNG
+  if (IsClipboardFormatAvailable(CF_BITMAP)) {
+    HBITMAP hbmp = static_cast<HBITMAP>(GetClipboardData(CF_BITMAP));
+    if (hbmp) {
+      std::wstring dst_w = BuildClipboardPngPath(dest_dir_w);
+      if (SaveHBitmapToPngWic(hbmp, dst_w, err_out)) {
+        *kind_out = "clipboard_copy";
+        paths_out->push_back(WideToUtf8(dst_w));
+        return true;
+      }
+    }
+  }
+
+  return false;
+}
+
 }  // namespace
 
 FlutterWindow::FlutterWindow(const flutter::DartProject& project)
@@ -235,13 +423,13 @@ bool FlutterWindow::OnCreate() {
   RegisterPlugins(flutter_controller_->engine());
 
   // Native Windows WIC HEIC/HEIF -> lossless PNG decoder channel
-  static auto storage_channel =
+  storage_channel_ =
       std::make_unique<flutter::MethodChannel<flutter::EncodableValue>>(
           flutter_controller_->engine()->messenger(),
           "com.photonmeteor/storage",
           &flutter::StandardMethodCodec::GetInstance());
-  storage_channel->SetMethodCallHandler(
-      [](const flutter::MethodCall<flutter::EncodableValue>& call,
+  storage_channel_->SetMethodCallHandler(
+      [this](const flutter::MethodCall<flutter::EncodableValue>& call,
          std::unique_ptr<flutter::MethodResult<flutter::EncodableValue>> result) {
         if (call.method_name() == "decodeHeicToPng") {
           const auto* args =
@@ -270,18 +458,57 @@ bool FlutterWindow::OnCreate() {
           }
           return;
         }
+        if (call.method_name() == "readClipboardImage") {
+          const auto* args =
+              std::get_if<flutter::EncodableMap>(call.arguments());
+          if (!args) {
+            result->Error("ARG_ERROR", "Expected map arguments");
+            return;
+          }
+          auto dir_it = args->find(flutter::EncodableValue("destDir"));
+          if (dir_it == args->end()) {
+            result->Error("ARG_ERROR", "Missing destDir");
+            return;
+          }
+          const auto* dir_str = std::get_if<std::string>(&dir_it->second);
+          if (!dir_str) {
+            result->Error("ARG_ERROR", "destDir must be string");
+            return;
+          }
+          std::string kind;
+          std::vector<std::string> paths;
+          std::string err;
+          if (ReadClipboardImageOrFiles(GetHandle(), *dir_str, &kind, &paths, &err)) {
+            flutter::EncodableList path_list;
+            for (const auto& p : paths) {
+              path_list.push_back(flutter::EncodableValue(p));
+            }
+            flutter::EncodableMap resp;
+            resp[flutter::EncodableValue("kind")] = flutter::EncodableValue(kind);
+            resp[flutter::EncodableValue("paths")] = flutter::EncodableValue(path_list);
+            result->Success(flutter::EncodableValue(resp));
+          } else {
+            result->Success(flutter::EncodableValue());
+          }
+          return;
+        }
         result->NotImplemented();
       });
 
 
-  // Native Windows custom immersive titlebar control channel
-  static auto window_channel =
+  // Native Windows custom immersive titlebar & drag-and-drop control channel
+  window_channel_ =
       std::make_unique<flutter::MethodChannel<flutter::EncodableValue>>(
           flutter_controller_->engine()->messenger(),
           "com.photonmeteor/window",
           &flutter::StandardMethodCodec::GetInstance());
   HWND host_hwnd = GetHandle();
-  window_channel->SetMethodCallHandler(
+  if (host_hwnd && IsWindow(host_hwnd)) {
+    DragAcceptFiles(host_hwnd, TRUE);
+    ChangeWindowMessageFilterEx(host_hwnd, WM_DROPFILES, MSGFLT_ALLOW, nullptr);
+    ChangeWindowMessageFilterEx(host_hwnd, 0x0049 /* WM_COPYGLOBALDATA */, MSGFLT_ALLOW, nullptr);
+  }
+  window_channel_->SetMethodCallHandler(
       [host_hwnd](const flutter::MethodCall<flutter::EncodableValue>& call,
                   std::unique_ptr<flutter::MethodResult<flutter::EncodableValue>> result) {
         if (!host_hwnd || !IsWindow(host_hwnd)) {
@@ -320,7 +547,7 @@ bool FlutterWindow::OnCreate() {
 
   SetChildContent(flutter_controller_->view()->GetNativeWindow());
 
-  flutter_controller_->engine()->SetNextFrameCallback([&]() {
+  flutter_controller_->engine()->SetNextFrameCallback([this]() {
     this->Show();
   });
 
@@ -333,6 +560,14 @@ bool FlutterWindow::OnCreate() {
 }
 
 void FlutterWindow::OnDestroy() {
+  if (storage_channel_) {
+    storage_channel_->SetMethodCallHandler(nullptr);
+    storage_channel_.reset();
+  }
+  if (window_channel_) {
+    window_channel_->SetMethodCallHandler(nullptr);
+    window_channel_.reset();
+  }
   if (flutter_controller_) {
     flutter_controller_ = nullptr;
   }
@@ -364,6 +599,30 @@ FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
     case WM_FONTCHANGE:
       flutter_controller_->engine()->ReloadSystemFonts();
       break;
+    case WM_DROPFILES: {
+      HDROP hdrop = reinterpret_cast<HDROP>(wparam);
+      if (hdrop) {
+        flutter::EncodableList dropped_paths;
+        UINT count = DragQueryFileW(hdrop, 0xFFFFFFFF, nullptr, 0);
+        for (UINT i = 0; i < count; ++i) {
+          UINT chars = DragQueryFileW(hdrop, i, nullptr, 0);
+          if (chars > 0) {
+            std::wstring wpath(chars + 1, L'\0');
+            if (DragQueryFileW(hdrop, i, &wpath[0], chars + 1) > 0) {
+              wpath.resize(chars);
+              dropped_paths.push_back(flutter::EncodableValue(WideToUtf8(wpath)));
+            }
+          }
+        }
+        DragFinish(hdrop);
+        if (!dropped_paths.empty() && window_channel_) {
+          window_channel_->InvokeMethod(
+              "onFilesDropped",
+              std::make_unique<flutter::EncodableValue>(dropped_paths));
+        }
+      }
+      return 0;
+    }
   }
 
   return Win32Window::MessageHandler(hwnd, message, wparam, lparam);

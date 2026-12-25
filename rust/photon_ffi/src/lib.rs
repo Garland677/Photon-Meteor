@@ -287,6 +287,32 @@ fn ensure_engine(state: &mut SessionState) -> Result<&SpectralGpuEngine, String>
     Ok(state.engine.as_ref().expect("engine initialized"))
 }
 
+static EXPORT_ENGINE: OnceLock<Mutex<Option<SpectralGpuEngine>>> = OnceLock::new();
+
+fn export_engine_mutex() -> &'static Mutex<Option<SpectralGpuEngine>> {
+    EXPORT_ENGINE.get_or_init(|| Mutex::new(None))
+}
+
+fn ensure_export_engine(slot: &mut Option<SpectralGpuEngine>) -> Result<&SpectralGpuEngine, String> {
+    if slot.as_ref().is_some_and(|e| e.is_faulted()) {
+        *slot = None;
+    }
+    if slot.is_none() {
+        let eng = SpectralGpuEngine::new().map_err(|e| e.to_string())?;
+        *slot = Some(eng);
+    }
+    Ok(slot.as_ref().expect("export engine initialized"))
+}
+
+/// Releases the dedicated background export GPU engine when the export queue drains empty
+/// so mobile devices carry zero permanent VRAM overhead between export sessions.
+#[no_mangle]
+pub extern "C" fn photon_release_export_engine() {
+    if let Ok(mut guard) = export_engine_mutex().lock() {
+        *guard = None;
+    }
+}
+
 fn into_raw_c_string(s: String) -> *mut c_char {
     match CString::new(s) {
         Ok(cstr) => cstr.into_raw(),
@@ -728,6 +754,8 @@ unsafe fn render_viewport_quality_impl(
         return std::ptr::null_mut();
     };
 
+    let _interactive_gpu_slot = photon_core::acquire_interactive_gpu_slot();
+
     let scene_avg_override =
         if (zoom_roi || fullscreen_upgrade) && doc.print.auto_exposure_mode == AutoExposureMode::SceneAverage {
             match cached_scene_avg {
@@ -1052,6 +1080,7 @@ pub unsafe extern "C" fn photon_render_layer_incident_rgba(
     let Ok(engine) = ensure_engine(&mut guard) else {
         return std::ptr::null_mut();
     };
+    let _interactive_gpu_slot = photon_core::acquire_interactive_gpu_slot();
     match engine.render_incident_before_layer(&img, &doc, target_layer_idx as usize) {
         Ok((preview, incident_decoded)) => {
             guard.active_layer_incident = Some(incident_decoded);
@@ -1166,6 +1195,7 @@ pub unsafe extern "C" fn photon_render_layer_incident_viewport_rgba(
     let Ok(engine) = ensure_engine(&mut guard) else {
         return std::ptr::null_mut();
     };
+    let _interactive_gpu_slot = photon_core::acquire_interactive_gpu_slot();
     let short_px = if viewport_short_px == 0 {
         base_img.width.min(base_img.height)
     } else {
@@ -1457,7 +1487,7 @@ unsafe fn photon_export_photo_json_inner(
     let target_luma_override = match doc.print.auto_exposure_mode {
         photon_core::schema::AutoExposureMode::SceneAverage => {
             Some(photon_core::run_export_pool(|| {
-                photon_gpu::pipeline::compute_original_meter_luma(&decoded)
+                photon_gpu::pipeline::compute_print_lock_restore_target_luma(&decoded, &doc)
             }))
         }
         photon_core::schema::AutoExposureMode::FollowRestore => None,
@@ -1475,13 +1505,49 @@ unsafe fn photon_export_photo_json_inner(
 
     let mut gpu_spectral_ms = 0_u64;
     let sensor_finalize_ms: u64;
-    let rendered = {
-        let Ok(mut guard) = session().lock() else {
-            return into_raw_c_string(r#"{"ok":false,"error":"session lock poisoned"}"#.to_string());
+    let rendered = if let Some(emitted_full) = cached_emitted {
+        drop(decoded);
+        let Ok(mut exp_guard) = export_engine_mutex().lock() else {
+            return into_raw_c_string(r#"{"ok":false,"error":"export engine lock poisoned"}"#.to_string());
         };
-        if let Some(emitted_full) = cached_emitted {
-            drop(decoded);
-            let engine = match ensure_engine(&mut guard) {
+        let engine = match ensure_export_engine(&mut exp_guard) {
+            Ok(e) => e,
+            Err(err) => {
+                return into_raw_c_string(format!(
+                    r#"{{"ok":false,"error":{}}}"#,
+                    serde_json::json!(err)
+                ))
+            }
+        };
+        let t_sen = std::time::Instant::now();
+        let r = match photon_core::run_export_pool(|| {
+            engine.finalize_ideal_sensor_for_export_with_target_luma(
+                &decoded_meta,
+                &doc,
+                &emitted_full,
+                need_rgba16,
+                need_hdr_linear,
+                need_gain_map_grid,
+                target_luma_override,
+            )
+        }) {
+            Ok(r) => r,
+            Err(err) => {
+                return into_raw_c_string(format!(
+                    r#"{{"ok":false,"error":{}}}"#,
+                    serde_json::json!(err.to_string())
+                ))
+            }
+        };
+        sensor_finalize_ms = t_sen.elapsed().as_millis() as u64;
+        r
+    } else {
+        let t_gpu = std::time::Instant::now();
+        let emitted_full = {
+            let Ok(mut exp_guard) = export_engine_mutex().lock() else {
+                return into_raw_c_string(r#"{"ok":false,"error":"export engine lock poisoned"}"#.to_string());
+            };
+            let engine = match ensure_export_engine(&mut exp_guard) {
                 Ok(e) => e,
                 Err(err) => {
                     return into_raw_c_string(format!(
@@ -1490,95 +1556,66 @@ unsafe fn photon_export_photo_json_inner(
                     ))
                 }
             };
-            let t_sen = std::time::Instant::now();
-            let r = match photon_core::run_export_pool(|| {
-                engine.finalize_ideal_sensor_for_export_with_target_luma(
-                    &decoded_meta,
-                    &doc,
-                    &emitted_full,
-                    need_rgba16,
-                    need_hdr_linear,
-                    need_gain_map_grid,
-                    target_luma_override,
-                )
-            }) {
-                Ok(r) => r,
+            match photon_core::run_export_pool(|| engine.render_emitted_full(&decoded, &doc)) {
+                Ok(v) => v,
                 Err(err) => {
                     return into_raw_c_string(format!(
                         r#"{{"ok":false,"error":{}}}"#,
                         serde_json::json!(err.to_string())
                     ))
                 }
-            };
-            sensor_finalize_ms = t_sen.elapsed().as_millis() as u64;
-            r
-        } else {
-            let t_gpu = std::time::Instant::now();
-            let emitted_full = {
-                let engine = match ensure_engine(&mut guard) {
-                    Ok(e) => e,
-                    Err(err) => {
-                        return into_raw_c_string(format!(
-                            r#"{{"ok":false,"error":{}}}"#,
-                            serde_json::json!(err)
-                        ))
-                    }
-                };
-                match photon_core::run_export_pool(|| engine.render_emitted_full(&decoded, &doc)) {
-                    Ok(v) => v,
-                    Err(err) => {
-                        return into_raw_c_string(format!(
-                            r#"{{"ok":false,"error":{}}}"#,
-                            serde_json::json!(err.to_string())
-                        ))
-                    }
-                }
-            };
-            gpu_spectral_ms = t_gpu.elapsed().as_millis() as u64;
-            // Drop full-res decoded linear buffer IMMEDIATELY after spectral GPU pass
-            // so `decoded` and `rgba8`/`rgba16` are NEVER simultaneously resident in RAM.
-            drop(decoded);
-            if !skip_export_caches {
-                if let Some(cur_fp) = fp {
-                    guard.export_emitted_cache =
-                        Some(save_emitted_cache_entry(cur_fp, emitted_hash, &emitted_full));
+            }
+        };
+        gpu_spectral_ms = t_gpu.elapsed().as_millis() as u64;
+        // Drop full-res decoded linear buffer IMMEDIATELY after spectral GPU pass
+        // so `decoded` and `rgba8`/`rgba16` are NEVER simultaneously resident in RAM.
+        drop(decoded);
+        // Save emitted cache with a microsecond-scoped SESSION lock while NOT holding EXPORT_ENGINE.
+        if !skip_export_caches {
+            if let Some(cur_fp) = fp {
+                let entry = save_emitted_cache_entry(cur_fp, emitted_hash, &emitted_full);
+                if let Ok(mut guard) = session().lock() {
+                    guard.export_emitted_cache = Some(entry);
                 }
             }
-            if photon_core::has_subpreview_waiter() {
-                std::thread::sleep(std::time::Duration::from_millis(2));
-            }
-            let engine = match ensure_engine(&mut guard) {
-                Ok(e) => e,
-                Err(err) => {
-                    return into_raw_c_string(format!(
-                        r#"{{"ok":false,"error":{}}}"#,
-                        serde_json::json!(err)
-                    ))
-                }
-            };
-            let t_sen = std::time::Instant::now();
-            let r = match photon_core::run_export_pool(|| {
-                engine.finalize_ideal_sensor_for_export_with_target_luma(
-                    &decoded_meta,
-                    &doc,
-                    &emitted_full,
-                    need_rgba16,
-                    need_hdr_linear,
-                    need_gain_map_grid,
-                    target_luma_override,
-                )
-            }) {
-                Ok(r) => r,
-                Err(err) => {
-                    return into_raw_c_string(format!(
-                        r#"{{"ok":false,"error":{}}}"#,
-                        serde_json::json!(err.to_string())
-                    ))
-                }
-            };
-            sensor_finalize_ms = t_sen.elapsed().as_millis() as u64;
-            r
         }
+        if photon_core::has_subpreview_waiter() {
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        let Ok(mut exp_guard) = export_engine_mutex().lock() else {
+            return into_raw_c_string(r#"{"ok":false,"error":"export engine lock poisoned"}"#.to_string());
+        };
+        let engine = match ensure_export_engine(&mut exp_guard) {
+            Ok(e) => e,
+            Err(err) => {
+                return into_raw_c_string(format!(
+                    r#"{{"ok":false,"error":{}}}"#,
+                    serde_json::json!(err)
+                ))
+            }
+        };
+        let t_sen = std::time::Instant::now();
+        let r = match photon_core::run_export_pool(|| {
+            engine.finalize_ideal_sensor_for_export_with_target_luma(
+                &decoded_meta,
+                &doc,
+                &emitted_full,
+                need_rgba16,
+                need_hdr_linear,
+                need_gain_map_grid,
+                target_luma_override,
+            )
+        }) {
+            Ok(r) => r,
+            Err(err) => {
+                return into_raw_c_string(format!(
+                    r#"{{"ok":false,"error":{}}}"#,
+                    serde_json::json!(err.to_string())
+                ))
+            }
+        };
+        sensor_finalize_ms = t_sen.elapsed().as_millis() as u64;
+        r
     };
 
     match photon_core::run_export_pool(|| {
@@ -1625,7 +1662,43 @@ pub unsafe extern "C" fn photon_render_thumbnail_png(
     out_png_path_utf8: *const c_char,
 ) -> *mut c_char {
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        photon_render_thumbnail_png_inner(src_path_utf8, doc_json_utf8, max_edge, out_png_path_utf8)
+        photon_render_thumbnail_png_inner(
+            src_path_utf8,
+            doc_json_utf8,
+            max_edge,
+            out_png_path_utf8,
+            false,
+        )
+    }));
+    match result {
+        Ok(ptr) => ptr,
+        Err(payload) => into_raw_c_string(format!(
+            r#"{{"ok":false,"error":{}}}"#,
+            serde_json::json!(format!("thumbnail panic: {}", panic_payload_message(payload)))
+        )),
+    }
+}
+
+/// Renders a low-priority background thumbnail using `EXPORT_ENGINE` and `acquire_export_gpu_slot`
+/// so export-queue thumbnail refreshes never contend with interactive `SESSION` locks.
+///
+/// # Safety
+/// All C string pointers must be valid null-terminated UTF-8 strings.
+#[no_mangle]
+pub unsafe extern "C" fn photon_render_export_thumbnail_png(
+    src_path_utf8: *const c_char,
+    doc_json_utf8: *const c_char,
+    max_edge: u32,
+    out_png_path_utf8: *const c_char,
+) -> *mut c_char {
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        photon_render_thumbnail_png_inner(
+            src_path_utf8,
+            doc_json_utf8,
+            max_edge,
+            out_png_path_utf8,
+            true,
+        )
     }));
     match result {
         Ok(ptr) => ptr,
@@ -1641,6 +1714,7 @@ unsafe fn photon_render_thumbnail_png_inner(
     doc_json_utf8: *const c_char,
     max_edge: u32,
     out_png_path_utf8: *const c_char,
+    use_export_engine: bool,
 ) -> *mut c_char {
     let (Some(src), Some(doc_s), Some(out_s)) = (
         unsafe { from_c_str(src_path_utf8) },
@@ -1673,7 +1747,30 @@ unsafe fn photon_render_thumbnail_png_inner(
         return into_raw_c_string(r#"{"ok":false,"error":"decoded empty image"}"#.to_string());
     }
 
-    let rendered = {
+    let rendered = if use_export_engine {
+        let Ok(mut exp_guard) = export_engine_mutex().lock() else {
+            return into_raw_c_string(r#"{"ok":false,"error":"export engine lock poisoned"}"#.to_string());
+        };
+        let engine = match ensure_export_engine(&mut exp_guard) {
+            Ok(e) => e,
+            Err(err) => {
+                return into_raw_c_string(format!(
+                    r#"{{"ok":false,"error":{}}}"#,
+                    serde_json::json!(err)
+                ))
+            }
+        };
+        let _gpu_slot = photon_core::acquire_export_gpu_slot();
+        match engine.render_preview_cached(&decoded, 0, &doc, None, None, None, None) {
+            Ok(r) => r,
+            Err(err) => {
+                return into_raw_c_string(format!(
+                    r#"{{"ok":false,"error":{}}}"#,
+                    serde_json::json!(err.to_string())
+                ))
+            }
+        }
+    } else {
         let Ok(mut guard) = session().lock() else {
             return into_raw_c_string(r#"{"ok":false,"error":"session lock poisoned"}"#.to_string());
         };
@@ -1686,6 +1783,7 @@ unsafe fn photon_render_thumbnail_png_inner(
                 ))
             }
         };
+        let _gpu_slot = photon_core::acquire_interactive_gpu_slot();
         match engine.render_preview_cached(&decoded, 0, &doc, None, None, None, None) {
             Ok(r) => r,
             Err(err) => {
@@ -1979,11 +2077,33 @@ fn photon_merge_hdr_dng_burst_inner(
         paths: Vec<String>,
         #[serde(default)]
         exposure_products: Option<Vec<f32>>,
+        #[serde(default)]
+        dynamic_white_levels: Option<Vec<Option<u32>>>,
+        #[serde(default)]
+        noise_profiles: Option<Vec<Option<Vec<[f64; 2]>>>>,
+        #[serde(default)]
+        ois_shifts_px: Option<Vec<Option<[f32; 2]>>>,
+        #[serde(default)]
+        rolling_shutter_skew_ns: Option<Vec<Option<i64>>>,
     }
-    let (path_strings, exp_products) = if let Ok(v) = serde_json::from_str::<Vec<String>>(&paths_json) {
-        (v, None)
+    let (path_strings, exp_products, extra_meta) = if let Ok(v) = serde_json::from_str::<Vec<String>>(&paths_json) {
+        (v, None, None)
     } else if let Ok(p) = serde_json::from_str::<HdrBurstPayload>(&paths_json) {
-        (p.paths, p.exposure_products)
+        let has_extra = p.dynamic_white_levels.is_some()
+            || p.noise_profiles.is_some()
+            || p.ois_shifts_px.is_some()
+            || p.rolling_shutter_skew_ns.is_some();
+        let meta = if has_extra {
+            Some(photon_core::hdr_merge::HdrBurstExtraMeta {
+                dynamic_white_levels: p.dynamic_white_levels,
+                noise_profiles: p.noise_profiles,
+                ois_shifts_px: p.ois_shifts_px,
+                rolling_shutter_skew_ns: p.rolling_shutter_skew_ns,
+            })
+        } else {
+            None
+        };
+        (p.paths, p.exposure_products, meta)
     } else {
         return into_raw_c_string(
             r#"{"ok":false,"input_frames":0,"merged_frames":0,"dropped_frames":0,"headroom_stops":0.0,"error":"invalid frame_paths json"}"#.to_string(),
@@ -1992,9 +2112,10 @@ fn photon_merge_hdr_dng_burst_inner(
 
     let paths: Vec<&Path> = path_strings.iter().map(|s| Path::new(s.as_str())).collect();
     let report = photon_core::run_throttled_if_enabled(|| {
-        photon_core::hdr_merge::merge_raw_dng_burst_with_exposures(
+        photon_core::hdr_merge::merge_raw_dng_burst_with_meta(
             &paths,
             exp_products.as_deref(),
+            extra_meta.as_ref(),
             Path::new(&out_path_s),
             max_extend_stops,
         )
@@ -3363,5 +3484,17 @@ mod tests {
         assert!(thumb_img.width.max(thumb_img.height) <= 64);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod export_engine_tests {
+    use super::*;
+
+    #[test]
+    fn release_export_engine_clears_slot_safely() {
+        photon_release_export_engine();
+        let guard = export_engine_mutex().lock().expect("lock export engine");
+        assert!(guard.is_none());
     }
 }

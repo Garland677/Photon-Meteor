@@ -88,7 +88,7 @@
   "autoExposureMode": "Auto Exposure Calibration",
   "modeFollowRestore": "Follow Restore",
   "modeSceneAverage": "Average Metering",
-  "modeLockOriginal": "Lock Original",
+  "modeLockOriginal": "Lock Restore",
   "printExposureEv": "Projection Exposure (EV)",
   "dynamicRangeStops": "Dynamic Range (EV)",
   "resolutionScale": "Resolution",

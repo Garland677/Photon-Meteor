@@ -626,7 +626,7 @@ abstract class AppLocalizations {
   /// No description provided for @modeLockOriginal.
   ///
   /// In en, this message translates to:
-  /// **'Lock Original'**
+  /// **'Lock Restore'**
   String get modeLockOriginal;
 
   /// No description provided for @printExposureEv.

@@ -14,6 +14,7 @@ import '../models/raw_engineer_project.dart';
 import '../models/spectral_init.dart';
 import '../models/style_stack.dart';
 import '../services/app_settings_store.dart';
+import '../services/export_queue_service.dart';
 import '../services/library_store.dart';
 import '../services/photon_bridge.dart';
 import '../services/preset_store.dart';
@@ -237,6 +238,9 @@ class _EditorPageState extends State<EditorPage>
   void initState() {
     super.initState();
     EditorPage._activeEditorCount += 1;
+    if (widget.enableNativeBridge) {
+      ExportQueueService.instance.enterInteractiveSession();
+    }
     _presetPanelAnimCtrl = AnimationController(
       vsync: this,
       duration: const Duration(milliseconds: 240),
@@ -282,6 +286,9 @@ class _EditorPageState extends State<EditorPage>
 
   @override
   void dispose() {
+    if (widget.enableNativeBridge) {
+      ExportQueueService.instance.leaveInteractiveSession();
+    }
     if (EditorPage._activeEditorCount > 0) {
       EditorPage._activeEditorCount -= 1;
     }
@@ -650,6 +657,7 @@ class _EditorPageState extends State<EditorPage>
 
   void _schedulePreviewRender({bool interactive = false}) {
     if (!widget.enableNativeBridge || _photoInfo?.ok != true) return;
+    ExportQueueService.instance.notifyInteractiveActivity();
     if (_isViewportDragging) {
       _needsPostDragRender = true;
       return;

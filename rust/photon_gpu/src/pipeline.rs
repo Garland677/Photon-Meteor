@@ -1902,7 +1902,11 @@ impl SpectralGpuEngine {
             l.visible && matches!(&l.kind, LayerKind::Filter(fl) if fl.scattering > 1e-4)
         });
         let mut cache = self.preview_cache.lock().unwrap();
-        let target_y = cache.get_or_compute_orig_meter_y(image_id, img);
+        let target_y = if doc.input.auto_exposure_mode == InputMeteringMode::SceneAverage {
+            0.184
+        } else {
+            cache.get_or_compute_orig_meter_y(image_id, img)
+        };
         cache.ensure_src_buf(&self.device, &self.queue, image_id, w, h, &img.linear_rec2020);
         cache.ensure_work_buffers(&self.device, w, h, visible_chromo_count, reflect_count);
         cache.ensure_scatter_pool(&self.device, w, h, doc_has_scatter, doc_has_scatter && !bypass_imaging);
@@ -2229,7 +2233,11 @@ impl SpectralGpuEngine {
         let gpu_scene_avg_target_y = if sensor_auto_gain_override.is_none()
             && doc.print.auto_exposure_mode == AutoExposureMode::SceneAverage
         {
-            cache.get_or_compute_orig_meter_y(image_id, img)
+            if doc.input.auto_exposure_mode == InputMeteringMode::SceneAverage {
+                0.184
+            } else {
+                cache.get_or_compute_orig_meter_y(image_id, img)
+            }
         } else {
             0.0
         };
@@ -7191,7 +7199,7 @@ impl SpectralGpuEngine {
         let auto_gain = match doc.print.auto_exposure_mode {
             AutoExposureMode::FollowRestore => 1.0,
             AutoExposureMode::SceneAverage => {
-                let target_y = target_luma_override.unwrap_or_else(|| compute_original_meter_luma(img));
+                let target_y = target_luma_override.unwrap_or_else(|| compute_print_lock_restore_target_luma(img, doc));
                 let mean_y = compute_winsorized_power_mean_luma_rec2020(emitted_full);
                 if mean_y > 1e-9 && mean_y.is_finite() {
                     (target_y / mean_y).clamp(1e-6, 1e6)
@@ -8384,6 +8392,17 @@ pub fn compute_original_meter_luma(img: &DecodedImage) -> f32 {
         mean_y.clamp(1e-6, 1e6)
     } else {
         0.184
+    }
+}
+
+/// Target Rec.2020 luminance for Print "Lock Restore" (`AutoExposureMode::SceneAverage`):
+/// - When Restore uses `InputMeteringMode::SceneAverage`, locks to Scene Average 0 EV (0.184).
+/// - When Restore uses `InputMeteringMode::Manual`, locks to Original Exposure 0 EV.
+pub fn compute_print_lock_restore_target_luma(img: &DecodedImage, doc: &EditDocument) -> f32 {
+    if doc.input.auto_exposure_mode == InputMeteringMode::SceneAverage {
+        0.184
+    } else {
+        compute_original_meter_luma(img)
     }
 }
 

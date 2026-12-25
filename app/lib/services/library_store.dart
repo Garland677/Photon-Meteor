@@ -649,6 +649,7 @@ class LibraryStore {
     PhotoLibraryItem item, {
     String? readableSourceOverride,
     bool deleteOldImmediately = true,
+    bool background = false,
   }) async {
     try {
       final hasOverride = readableSourceOverride != null &&
@@ -662,12 +663,19 @@ class LibraryStore {
       final docJson = item.document.toJsonString();
       final Map<String, dynamic> res;
       try {
-        res = await PhotonWorker.instance.renderThumbnailPng(
-          srcPath: readable,
-          docJson: docJson,
-          maxEdge: 380,
-          outPngPath: outPng,
-        );
+        res = background
+            ? await PhotonExportWorker.instance.renderExportThumbnailPng(
+                srcPath: readable,
+                docJson: docJson,
+                maxEdge: 380,
+                outPngPath: outPng,
+              )
+            : await PhotonWorker.instance.renderThumbnailPng(
+                srcPath: readable,
+                docJson: docJson,
+                maxEdge: 380,
+                outPngPath: outPng,
+              );
       } finally {
         if (!hasOverride) {
           await StorageService.instance.releaseReadablePath(readable);

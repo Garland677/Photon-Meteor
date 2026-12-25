@@ -6,6 +6,7 @@ pub mod curve;
 pub mod decode;
 pub mod distortion;
 pub mod dng_ljpeg;
+pub mod dng_opcodes;
 pub mod double_exposure;
 pub mod export;
 pub mod hdr_merge;
@@ -240,6 +241,15 @@ pub fn acquire_subpreview_gpu_slot() -> GpuSlotGuard {
     st.subpreview_waiters = st.subpreview_waiters.saturating_sub(1);
     st.busy = true;
     GpuSlotGuard { _private: () }
+}
+
+/// Acquires the GPU slot with highest priority for interactive UI rendering
+/// (photo editor viewport/preview, layer incident preview, and foreground thumbnails).
+/// Shares the same high-priority turnstile queue as camera sub-preview so background
+/// export tiles always yield immediately after finishing their current tile.
+#[inline]
+pub fn acquire_interactive_gpu_slot() -> GpuSlotGuard {
+    acquire_subpreview_gpu_slot()
 }
 
 /// Acquires the GPU slot for a single background export tile.
@@ -2350,5 +2360,46 @@ mod tests {
             vec!["subpreview", "export_tile_1"],
             "subpreview must preempt queued export tiles"
         );
+    }
+
+    #[test]
+    fn interactive_gpu_slot_preempts_export_waiter() {
+        use std::sync::{Arc, Mutex};
+        use std::time::Duration;
+
+        let order = Arc::new(Mutex::new(Vec::<&'static str>::new()));
+        // Hold the slot initially (simulating an in-flight export tile).
+        let initial_guard = acquire_export_gpu_slot();
+
+        let order_exp = Arc::clone(&order);
+        let t_exp = std::thread::spawn(move || {
+            let _g = acquire_export_gpu_slot();
+            order_exp.lock().unwrap().push("export");
+        });
+
+        // Give the export thread time to block on the turnstile.
+        std::thread::sleep(Duration::from_millis(25));
+
+        let order_int = Arc::clone(&order);
+        let t_int = std::thread::spawn(move || {
+            let _g = acquire_interactive_gpu_slot();
+            order_int.lock().unwrap().push("interactive");
+        });
+
+        // Wait until interactive waiter is registered.
+        for _ in 0..40 {
+            if has_subpreview_waiter() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(has_subpreview_waiter());
+
+        drop(initial_guard);
+        t_int.join().unwrap();
+        t_exp.join().unwrap();
+
+        let seq = order.lock().unwrap().clone();
+        assert_eq!(seq, vec!["interactive", "export"]);
     }
 }

@@ -40,6 +40,31 @@ class _CopiedClipboard {
 }
 
 class HomePage extends StatefulWidget {
+  /// Round 189: Filters external dropped or clipboard-pasted paths to supported
+  /// image / RAW / `.pmre` extensions while ignoring unsupported files and directories.
+  @visibleForTesting
+  static List<String> filterSupportedExternalImportPaths(Iterable<String> rawPaths) {
+    final supported = <String>{
+      ..._HomePageState._supportedImportExtensions,
+      'pmre',
+    };
+    final out = <String>[];
+    final seen = <String>{};
+    for (final raw in rawPaths) {
+      final p = raw.trim();
+      if (p.isEmpty) continue;
+      final norm = p.toLowerCase();
+      if (!seen.add(norm)) continue;
+      final dot = norm.lastIndexOf('.');
+      if (dot < 0 || dot == norm.length - 1) continue;
+      final ext = norm.substring(dot + 1);
+      if (!supported.contains(ext)) continue;
+      if (FileSystemEntity.typeSync(p) == FileSystemEntityType.directory) continue;
+      out.add(p);
+    }
+    return out;
+  }
+
   /// Exact hit-test math matching SliverGridDelegateWithMaxCrossAxisExtent (childAspectRatio = 0.88).
   @visibleForTesting
   static int? computeGridHitIndex({
@@ -174,8 +199,13 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
   Timer? _slideAutoScrollTimer;
   Offset? _lastSlideGlobalPos;
 
+  static const MethodChannel _windowChannel = MethodChannel('com.photonmeteor/window');
+  bool _externalImportBusy = false;
+
   @override
   void dispose() {
+    HardwareKeyboard.instance.removeHandler(_handleHomeKeyEvent);
+    _windowChannel.setMethodCallHandler(null);
     WidgetsBinding.instance.removeObserver(this);
     _slideAutoScrollTimer?.cancel();
     _selectionVersion.dispose();
@@ -187,7 +217,77 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
+    HardwareKeyboard.instance.addHandler(_handleHomeKeyEvent);
+    _windowChannel.setMethodCallHandler(_handleWindowChannelCall);
     _init();
+  }
+
+  Future<dynamic> _handleWindowChannelCall(MethodCall call) async {
+    if (call.method == 'onFilesDropped') {
+      if (!mounted || !(ModalRoute.of(context)?.isCurrent ?? true)) return null;
+      final raw = (call.arguments as List<dynamic>?)
+              ?.map((e) => e.toString())
+              .toList() ??
+          const <String>[];
+      unawaited(_importExternalDroppedOrClipboardPaths(raw, markAsPmCamera: false));
+    }
+    return null;
+  }
+
+  bool _handleHomeKeyEvent(KeyEvent event) {
+    if (event is! KeyDownEvent) return false;
+    if (event.logicalKey != LogicalKeyboardKey.keyV) return false;
+    final hw = HardwareKeyboard.instance;
+    if (!hw.isControlPressed || hw.isAltPressed || hw.isMetaPressed) return false;
+    if (!mounted || !(ModalRoute.of(context)?.isCurrent ?? true)) return false;
+    final focusedCtx = FocusManager.instance.primaryFocus?.context;
+    if (focusedCtx != null) {
+      if (focusedCtx.widget is EditableText ||
+          focusedCtx.findAncestorWidgetOfExactType<EditableText>() != null) {
+        return false;
+      }
+    }
+    if (_selectionMode && _clipboard != null && _hasSelectedImage()) {
+      unawaited(_pasteToSelected());
+      return true;
+    }
+    if (!Platform.isWindows && widget.enableNativeBridge) return false;
+    unawaited(_importFromWindowsClipboard());
+    return true;
+  }
+
+  Future<void> _importFromWindowsClipboard() async {
+    if (_externalImportBusy) return;
+    _externalImportBusy = true;
+    try {
+      final clip = await StorageService.instance.readWindowsClipboardImageToPmCamera();
+      if (clip == null || clip.paths.isEmpty || !mounted) return;
+      await _importExternalDroppedOrClipboardPaths(
+        clip.paths,
+        markAsPmCamera: clip.kind == 'clipboard_copy',
+      );
+    } catch (e) {
+      debugPrint('[HomePage] Windows clipboard import failed: $e');
+    } finally {
+      _externalImportBusy = false;
+    }
+  }
+
+  Future<void> _importExternalDroppedOrClipboardPaths(
+    List<String> rawPaths, {
+    required bool markAsPmCamera,
+  }) async {
+    final valid = HomePage.filterSupportedExternalImportPaths(rawPaths);
+    if (valid.isEmpty || !mounted) return;
+    final updated = await _importPathsWithProgress(
+      valid,
+      binningPreference: _defaultBinning,
+      markAsPmCamera: markAsPmCamera,
+    );
+    if (!mounted) return;
+    setState(() {
+      _items = updated;
+    });
   }
 
   @override

@@ -1306,11 +1306,22 @@ fn try_decode_uncompressed_dng_fast_to_rec2020(
         None
     };
 
+    let dng_cam_meta = crate::dng_opcodes::parse_dng_camera_metadata_from_path(path);
+
     let (dem_w, dem_h, mut rgb_pixels) = if let Some(proxy) = seek_proxy_res {
         proxy
     } else if is_f32_norm {
         // Direct zero-conversion f32 path for Round 117 DNG 1.4 32-bit Float HDR DNGs
-        let raw_f32 = crate::hdr_merge::read_uncompressed_dng_pixels_f32(path, &meta)?;
+        let mut raw_f32 = crate::hdr_merge::read_uncompressed_dng_pixels_f32(path, &meta)?;
+        if dng_cam_meta.has_active_gain_maps() {
+            crate::dng_opcodes::apply_bayer_gain_maps_linear_hdr(
+                &mut raw_f32,
+                w_full,
+                h_full,
+                &dng_cam_meta,
+                1.0,
+            );
+        }
         if let Some(limit) = max_long_edge {
             if limit > 0 && limit <= 640 && (crop_w / 2).max(crop_h / 2) >= (limit as usize) * 2 {
                 let raw_data = RawImageData::Float(raw_f32);
@@ -1365,7 +1376,7 @@ fn try_decode_uncompressed_dng_fast_to_rec2020(
                 } else {
                     RawImageData::Integer(pixels_u16)
                 };
-                decode_bayer_strided_box_proxy(
+                decode_bayer_strided_box_proxy_with_meta(
                     &raw_data,
                     w_full,
                     h_full,
@@ -1379,6 +1390,7 @@ fn try_decode_uncompressed_dng_fast_to_rec2020(
                     wb,
                     &cam_to_rec2020_hdr,
                     limit as usize,
+                    if !is_merged_hdr { Some(&dng_cam_meta) } else { None },
                 )
             } else {
                 let mut raw_f32: Vec<f32> = if is_f16_legacy {
@@ -1390,7 +1402,13 @@ fn try_decode_uncompressed_dng_fast_to_rec2020(
                 if !is_merged_hdr {
                     let blk_avg = (black[0] + black[1] + black[2] + black[3]) * 0.25;
                     let wht_avg = (white[0] + white[1] + white[2] + white[3]) * 0.25;
-                    suppress_bayer_hot_pixels(
+                    crate::dng_opcodes::apply_dng_bad_pixel_opcodes(
+                        &mut raw_f32,
+                        w_full,
+                        h_full,
+                        &dng_cam_meta,
+                    );
+                    suppress_bayer_hot_pixels_with_hints(
                         &mut raw_f32,
                         w_full,
                         h_full,
@@ -1400,6 +1418,19 @@ fn try_decode_uncompressed_dng_fast_to_rec2020(
                         crop_h,
                         blk_avg,
                         wht_avg,
+                        f32::INFINITY,
+                        dng_cam_meta.has_hw_bad_pixel_map(),
+                        dng_cam_meta.max_read_noise_std(),
+                    );
+                }
+                if dng_cam_meta.has_active_gain_maps() {
+                    crate::dng_opcodes::apply_bayer_gain_maps(
+                        &mut raw_f32,
+                        w_full,
+                        h_full,
+                        eff_black,
+                        eff_white,
+                        &dng_cam_meta,
                     );
                 }
                 if bin >= 2 {
@@ -1435,7 +1466,13 @@ fn try_decode_uncompressed_dng_fast_to_rec2020(
             if !is_merged_hdr {
                 let blk_avg = (black[0] + black[1] + black[2] + black[3]) * 0.25;
                 let wht_avg = (white[0] + white[1] + white[2] + white[3]) * 0.25;
-                suppress_bayer_hot_pixels(
+                crate::dng_opcodes::apply_dng_bad_pixel_opcodes(
+                    &mut raw_f32,
+                    w_full,
+                    h_full,
+                    &dng_cam_meta,
+                );
+                suppress_bayer_hot_pixels_with_hints(
                     &mut raw_f32,
                     w_full,
                     h_full,
@@ -1445,6 +1482,19 @@ fn try_decode_uncompressed_dng_fast_to_rec2020(
                     crop_h,
                     blk_avg,
                     wht_avg,
+                    f32::INFINITY,
+                    dng_cam_meta.has_hw_bad_pixel_map(),
+                    dng_cam_meta.max_read_noise_std(),
+                );
+            }
+            if dng_cam_meta.has_active_gain_maps() {
+                crate::dng_opcodes::apply_bayer_gain_maps(
+                    &mut raw_f32,
+                    w_full,
+                    h_full,
+                    eff_black,
+                    eff_white,
+                    &dng_cam_meta,
                 );
             }
             if bin >= 2 {
@@ -1637,22 +1687,44 @@ fn decode_raw_to_rec2020(
         match &raw.photometric {
             RawPhotometricInterpretation::Cfa(cfg) if raw.cpp == 1 => {
                 let is_2x2 = cfg.cfa.width == 2 && cfg.cfa.height == 2;
-                if is_2x2 && hdr_stops_opt.is_none() {
+                if is_2x2 {
+                    let dng_cam_meta = crate::dng_opcodes::parse_dng_camera_metadata_from_path(path);
                     let black = raw.blacklevel.as_bayer_array();
                     let white = raw.whitelevel.as_bayer_array();
-                    let blk_avg = (black[0] + black[1] + black[2] + black[3]) * 0.25;
-                    let wht_avg = (white[0] + white[1] + white[2] + white[3]) * 0.25;
-                    suppress_bayer_hot_pixels(
-                        &mut raw_f32,
-                        raw.width,
-                        raw.height,
-                        crop_x,
-                        crop_y,
-                        crop_w,
-                        crop_h,
-                        blk_avg,
-                        wht_avg,
-                    );
+                    if hdr_stops_opt.is_none() {
+                        let blk_avg = (black[0] + black[1] + black[2] + black[3]) * 0.25;
+                        let wht_avg = (white[0] + white[1] + white[2] + white[3]) * 0.25;
+                        crate::dng_opcodes::apply_dng_bad_pixel_opcodes(
+                            &mut raw_f32,
+                            raw.width,
+                            raw.height,
+                            &dng_cam_meta,
+                        );
+                        suppress_bayer_hot_pixels_with_hints(
+                            &mut raw_f32,
+                            raw.width,
+                            raw.height,
+                            crop_x,
+                            crop_y,
+                            crop_w,
+                            crop_h,
+                            blk_avg,
+                            wht_avg,
+                            f32::INFINITY,
+                            dng_cam_meta.has_hw_bad_pixel_map(),
+                            dng_cam_meta.max_read_noise_std(),
+                        );
+                    }
+                    if dng_cam_meta.has_active_gain_maps() {
+                        crate::dng_opcodes::apply_bayer_gain_maps(
+                            &mut raw_f32,
+                            raw.width,
+                            raw.height,
+                            black,
+                            white,
+                            &dng_cam_meta,
+                        );
+                    }
                 }
                 if bin >= 2 {
                     if is_2x2 {
@@ -2332,6 +2404,32 @@ fn decode_bayer_strided_box_proxy(
     cam_to_rec2020: &[[f32; 3]; 3],
     target_long_edge: usize,
 ) -> (u32, u32, Vec<[f32; 3]>) {
+    decode_bayer_strided_box_proxy_with_meta(
+        raw_data, stride, full_h, crop_x, crop_y, crop_w, crop_h,
+        cfa, black, white, wb, cam_to_rec2020, target_long_edge, None,
+    )
+}
+
+fn decode_bayer_strided_box_proxy_with_meta(
+    raw_data: &RawImageData,
+    stride: usize,
+    full_h: usize,
+    crop_x: usize,
+    crop_y: usize,
+    crop_w: usize,
+    crop_h: usize,
+    cfa: &rawler::CFA,
+    black: [f32; 4],
+    white: [f32; 4],
+    wb: [f32; 4],
+    cam_to_rec2020: &[[f32; 3]; 3],
+    target_long_edge: usize,
+    dng_cam_meta: Option<&crate::dng_opcodes::DngCameraMetadata>,
+) -> (u32, u32, Vec<[f32; 3]>) {
+    let active_gm = dng_cam_meta.filter(|m| m.has_active_gain_maps());
+    let gm_cap = active_gm
+        .map(|m| crate::dng_opcodes::compute_gain_map_soft_cap(&m.noise_profile))
+        .unwrap_or(1.0);
     let long = crop_w.max(crop_h).max(1);
     let inter_long = (target_long_edge * 2).min(long / 2).max(16);
     let scale = inter_long as f32 / long as f32;
@@ -2378,10 +2476,16 @@ fn decode_bayer_strided_box_proxy(
                     let mut cx_rel = cx_start;
                     while cx_rel < cx_end {
                         let x0 = ((crop_x / 2 + cx_rel).min(max_cx)) * 2;
-                        let v00 = (sample_raw(r0 + x0) - black[0]) * s00;
-                        let v01 = (sample_raw(r0 + x0 + 1) - black[1]) * s01;
-                        let v10 = (sample_raw(r1 + x0) - black[2]) * s10;
-                        let v11 = (sample_raw(r1 + x0 + 1) - black[3]) * s11;
+                        let mut v00 = (sample_raw(r0 + x0) - black[0]) * s00;
+                        let mut v01 = (sample_raw(r0 + x0 + 1) - black[1]) * s01;
+                        let mut v10 = (sample_raw(r1 + x0) - black[2]) * s10;
+                        let mut v11 = (sample_raw(r1 + x0 + 1) - black[3]) * s11;
+                        if let Some(gm_meta) = active_gm {
+                            if v00 > 0.0 { v00 *= crate::dng_opcodes::eval_bayer_pixel_gain_capped(gm_meta, y0, x0, gm_cap); }
+                            if v01 > 0.0 { v01 *= crate::dng_opcodes::eval_bayer_pixel_gain_capped(gm_meta, y0, x0 + 1, gm_cap); }
+                            if v10 > 0.0 { v10 *= crate::dng_opcodes::eval_bayer_pixel_gain_capped(gm_meta, y0 + 1, x0, gm_cap); }
+                            if v11 > 0.0 { v11 *= crate::dng_opcodes::eval_bayer_pixel_gain_capped(gm_meta, y0 + 1, x0 + 1, gm_cap); }
+                        }
                         sum[c00] += v00;
                         sum[c01] += v01;
                         sum[c10] += v10;
@@ -4240,6 +4344,7 @@ pub(crate) fn resize_linear_bilinear_pub(
 /// Fast parallel pre-demosaic Bayer hot-pixel suppression.
 /// Detects isolated single-photosite impulse spikes that exceed all 8 same-CFA-color neighbors
 /// by a conservative ratio + noise floor, replacing them with the 4-neighbor orthogonal median.
+#[allow(dead_code)]
 pub(crate) fn suppress_bayer_hot_pixels(
     raw: &mut [f32],
     width: usize,
@@ -4278,14 +4383,53 @@ pub(crate) fn suppress_bayer_hot_pixels_capped(
     white_level: f32,
     max_v_rel: f32,
 ) -> usize {
+    suppress_bayer_hot_pixels_with_hints(
+        raw,
+        width,
+        height,
+        crop_x,
+        crop_y,
+        crop_w,
+        crop_h,
+        black_level,
+        white_level,
+        max_v_rel,
+        false,
+        None,
+    )
+}
+
+/// Round 189: Metadata-aware Bayer hot-pixel suppression.
+/// - When hardware `OpcodeList1` bad-pixel map is present, relaxes heuristic thresholds to avoid
+///   false positives on sharp 1-pixel highlights / stars.
+/// - When `NoiseProfile` provides read-noise std `max_read_noise_std`, raises `min_spike_floor`
+///   above `5.5 * sigma_read` so normal high-ISO read noise is never mistaken for hot pixels.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn suppress_bayer_hot_pixels_with_hints(
+    raw: &mut [f32],
+    width: usize,
+    height: usize,
+    crop_x: usize,
+    crop_y: usize,
+    crop_w: usize,
+    crop_h: usize,
+    black_level: f32,
+    white_level: f32,
+    max_v_rel: f32,
+    has_hw_bad_pixel_map: bool,
+    max_read_noise_std: Option<f32>,
+) -> usize {
     if width < 5 || height < 5 || crop_w < 5 || crop_h < 5 {
         return 0;
     }
     let dyn_range = (white_level - black_level).max(1.0);
-    // Sensitive enough to clear ultrawide high-ISO shadow hotspots while staying above read noise.
-    let min_spike_floor = dyn_range * 0.0045;
-    let additive_margin = dyn_range * 0.0060;
-    let ratio_thresh = 1.65_f32;
+    let base_floor = dyn_range * 0.0045;
+    let min_spike_floor = match max_read_noise_std {
+        Some(s) if s.is_finite() && s > 0.0 => base_floor.max(5.5 * s * dyn_range),
+        _ => base_floor,
+    };
+    let additive_margin = dyn_range * if has_hw_bad_pixel_map { 0.0090 } else { 0.0060 };
+    let ratio_thresh = if has_hw_bad_pixel_map { 2.20_f32 } else { 1.65_f32 };
     let inv_ratio = 1.0 / ratio_thresh;
 
     let y_start = (crop_y + 2).min(height.saturating_sub(2));

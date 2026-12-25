@@ -140,6 +140,31 @@ pub struct HdrMergeReport {
     /// Round 111 diagnostic: max estimated per-channel dynamic black-level drift (in DN) across -EV frames.
     #[serde(default)]
     pub alt_black_offset_max_dn: f32,
+    /// Round 190 diagnostics: resolution, GainMap application status, and fine-grained stage timing.
+    #[serde(default)]
+    pub width: usize,
+    #[serde(default)]
+    pub height: usize,
+    #[serde(default)]
+    pub tile_size: usize,
+    #[serde(default)]
+    pub use_smooth: bool,
+    #[serde(default)]
+    pub stream_mode: bool,
+    #[serde(default)]
+    pub lucky_ref_ms: u64,
+    #[serde(default)]
+    pub gain_map_applied: bool,
+    #[serde(default)]
+    pub gain_map_max: f32,
+    #[serde(default)]
+    pub gain_map_cap: f32,
+    #[serde(default)]
+    pub gain_map_ms: u64,
+    #[serde(default)]
+    pub hl_roi_count: usize,
+    #[serde(default)]
+    pub hl_roi_ms: u64,
     pub error: Option<String>,
 }
 
@@ -170,6 +195,18 @@ impl HdrMergeReport {
             highlight_magenta_cells: 0,
             hot_pixel_suppressed_total: 0,
             alt_black_offset_max_dn: 0.0,
+            width: 0,
+            height: 0,
+            tile_size: 0,
+            use_smooth: false,
+            stream_mode: false,
+            lucky_ref_ms: 0,
+            gain_map_applied: false,
+            gain_map_max: 1.0,
+            gain_map_cap: 1.0,
+            gain_map_ms: 0,
+            hl_roi_count: 0,
+            hl_roi_ms: 0,
             error: Some(error.into()),
         }
     }
@@ -911,6 +948,224 @@ impl RawFramePixels for CompactRawFrame {
 /// In-place pre-merge Bayer hot-pixel suppression for raw burst frames (zero full-frame copy).
 /// Removes both isolated 1-pixel hot defects and 2-pixel paired clusters before pyramid alignment
 /// and 8x8 DCT fusion so fixed-pattern ultrawide sensor defects never stack across burst frames.
+/// Optional per-frame Camera2 hardware metadata forwarded into HDR burst merge (Round 189).
+#[derive(Debug, Clone, Default)]
+pub struct HdrBurstExtraMeta {
+    pub dynamic_white_levels: Option<Vec<Option<u32>>>,
+    pub noise_profiles: Option<Vec<Option<Vec<[f64; 2]>>>>,
+    pub ois_shifts_px: Option<Vec<Option<[f32; 2]>>>,
+    pub rolling_shutter_skew_ns: Option<Vec<Option<i64>>>,
+}
+
+impl HdrBurstExtraMeta {
+    pub fn dynamic_white_level(&self, idx: usize) -> Option<f32> {
+        self.dynamic_white_levels
+            .as_ref()
+            .and_then(|v| v.get(idx))
+            .and_then(|o| *o)
+            .filter(|&wl| wl > 255 && wl <= 65535)
+            .map(|wl| wl as f32)
+    }
+
+    pub fn noise_profile_pairs(&self, idx: usize) -> Option<Vec<(f64, f64)>> {
+        let pairs = self
+            .noise_profiles
+            .as_ref()
+            .and_then(|v| v.get(idx))
+            .and_then(|o| o.as_ref())?;
+        let out: Vec<(f64, f64)> = pairs
+            .iter()
+            .filter(|p| p[0].is_finite() && p[1].is_finite() && p[0] >= 0.0 && p[1] >= 0.0)
+            .map(|p| (p[0], p[1]))
+            .collect();
+        if out.is_empty() { None } else { Some(out) }
+    }
+
+    pub fn ois_shift_px(&self, idx: usize) -> Option<[f32; 2]> {
+        self.ois_shifts_px
+            .as_ref()
+            .and_then(|v| v.get(idx))
+            .and_then(|o| *o)
+            .filter(|s| s[0].is_finite() && s[1].is_finite() && s[0].abs() <= 64.0 && s[1].abs() <= 64.0)
+    }
+
+    pub fn is_slow_rolling_shutter(&self, idx: usize) -> bool {
+        self.rolling_shutter_skew_ns
+            .as_ref()
+            .and_then(|v| v.get(idx))
+            .and_then(|o| *o)
+            .is_some_and(|ns| ns > 15_000_000)
+    }
+}
+
+/// Round 191: Unified alternate-frame read-noise estimator across all HDR alignment/fusion branches.
+/// Prefers Camera2 `SENSOR_NOISE_PROFILE` (skipping redundant full-frame Bayer noise scans on `-EV`
+/// frames) and falls back cleanly to `fallback_est` when unavailable. Strictly for noise estimation
+/// / fusion gating — NEVER for pixel denoising.
+#[inline]
+fn resolve_alt_noise_std<F: FnOnce() -> f32>(
+    extra_meta: Option<&HdrBurstExtraMeta>,
+    idx: usize,
+    effective_gain_to_ref: f32,
+    fallback_est: F,
+) -> f32 {
+    if effective_gain_to_ref <= 1.05 {
+        return 0.0;
+    }
+    extra_meta
+        .and_then(|em| em.noise_profile_pairs(idx))
+        .and_then(|np| {
+            let m = crate::dng_opcodes::DngCameraMetadata {
+                noise_profile: np,
+                ..Default::default()
+            };
+            m.max_read_noise_std()
+        })
+        .unwrap_or_else(fallback_est)
+}
+
+/// Round 191: Applies rolling-shutter confidence tightening (`skew > 15 ms`) consistently across
+/// all HDR fusion branches (fusion weight gating only; zero blurring or denoising).
+#[inline]
+fn apply_rolling_shutter_confidence_gate(
+    fusion_confs: &mut [f32],
+    extra_meta: Option<&HdrBurstExtraMeta>,
+    idx: usize,
+) {
+    if extra_meta.is_some_and(|em| em.is_slow_rolling_shutter(idx)) {
+        for c in fusion_confs.iter_mut() {
+            if *c < 0.99 {
+                *c *= 0.88;
+            }
+        }
+    }
+}
+
+fn preprocess_compact_frame_camera_api(
+    frame: &mut CompactRawFrame,
+    path: &Path,
+    idx: usize,
+    extra_meta: Option<&HdrBurstExtraMeta>,
+    run_heuristic_hp: bool,
+    apply_gain_map: bool,
+) -> (usize, bool, crate::dng_opcodes::DngCameraMetadata) {
+    let mut dng_meta = crate::dng_opcodes::parse_dng_camera_metadata_from_path(path);
+    if let Some(em) = extra_meta {
+        if let Some(dyn_wl) = em.dynamic_white_level(idx) {
+            frame.white = [dyn_wl; 4];
+        }
+        if let Some(np) = em.noise_profile_pairs(idx) {
+            dng_meta.noise_profile = np;
+        }
+    }
+    let hw_fixed = match &mut frame.data {
+        CompactRawData::F32(v) => crate::dng_opcodes::apply_dng_bad_pixel_opcodes(v, frame.width, frame.height, &dng_meta),
+        CompactRawData::U16(v) => crate::dng_opcodes::apply_dng_bad_pixel_opcodes_u16(v, frame.width, frame.height, &dng_meta),
+    };
+    let heur_fixed = if run_heuristic_hp {
+        suppress_compact_frame_hot_pixels_with_hints(
+            frame,
+            dng_meta.has_hw_bad_pixel_map(),
+            dng_meta.max_read_noise_std(),
+        )
+    } else {
+        0
+    };
+    let applied_gm = if apply_gain_map && dng_meta.has_active_gain_maps() {
+        match &mut frame.data {
+            CompactRawData::F32(v) => crate::dng_opcodes::apply_bayer_gain_maps(
+                v,
+                frame.width,
+                frame.height,
+                frame.black,
+                frame.white,
+                &dng_meta,
+            ),
+            CompactRawData::U16(v) => crate::dng_opcodes::apply_bayer_gain_maps_u16(
+                v,
+                frame.width,
+                frame.height,
+                frame.black,
+                frame.white,
+                &dng_meta,
+            ),
+        }
+    } else {
+        false
+    };
+    (hw_fixed + heur_fixed, applied_gm, dng_meta)
+}
+
+/// Round 190: Applies dynamic white level, shared Frame-0 hardware bad-pixel opcodes, and
+/// noise-aware hot-pixel suppression to a `.pmraw` sidecar frame without applying `GainMap`
+/// (which is applied once post-merge in Float32 HDR space so all burst frames stay in identical domain).
+fn preprocess_pmraw_frame_camera_api(
+    frame: &mut CompactRawFrame,
+    idx: usize,
+    base_dng_meta: &crate::dng_opcodes::DngCameraMetadata,
+    extra_meta: Option<&HdrBurstExtraMeta>,
+    run_heuristic_hp: bool,
+) -> usize {
+    if let Some(em) = extra_meta {
+        if let Some(dyn_wl) = em.dynamic_white_level(idx) {
+            frame.white = [dyn_wl; 4];
+        }
+    }
+    let hw_fixed = if base_dng_meta.has_hw_bad_pixel_map() {
+        match &mut frame.data {
+            CompactRawData::F32(v) => crate::dng_opcodes::apply_dng_bad_pixel_opcodes(v, frame.width, frame.height, base_dng_meta),
+            CompactRawData::U16(v) => crate::dng_opcodes::apply_dng_bad_pixel_opcodes_u16(v, frame.width, frame.height, base_dng_meta),
+        }
+    } else {
+        0
+    };
+    let heur_fixed = if run_heuristic_hp {
+        suppress_compact_frame_hot_pixels_with_hints(
+            frame,
+            base_dng_meta.has_hw_bad_pixel_map(),
+            base_dng_meta.max_read_noise_std(),
+        )
+    } else {
+        0
+    };
+    hw_fixed + heur_fixed
+}
+
+fn suppress_compact_frame_hot_pixels_with_hints(
+    frame: &mut CompactRawFrame,
+    has_hw_bad_pixel_map: bool,
+    max_read_noise_std: Option<f32>,
+) -> usize {
+    let w = frame.width;
+    let h = frame.height;
+    if w < 5 || h < 5 {
+        return 0;
+    }
+    let blk_avg = (frame.black[0] + frame.black[1] + frame.black[2] + frame.black[3]) * 0.25;
+    let wht_avg = (frame.white[0] + frame.white[1] + frame.white[2] + frame.white[3]) * 0.25;
+    match &mut frame.data {
+        CompactRawData::F32(v) => {
+            let dyn_range = (wht_avg - blk_avg).max(1.0);
+            crate::decode::suppress_bayer_hot_pixels_with_hints(
+                v,
+                w,
+                h,
+                0,
+                0,
+                w,
+                h,
+                blk_avg,
+                wht_avg,
+                dyn_range * 0.85,
+                has_hw_bad_pixel_map,
+                max_read_noise_std,
+            )
+        }
+        CompactRawData::U16(v) => suppress_u16_hot_pixels_band(v, w, h, frame.black, frame.white),
+    }
+}
+
+#[allow(dead_code)]
 fn suppress_compact_frame_hot_pixels(frame: &mut CompactRawFrame) -> usize {
     let w = frame.width;
     let h = frame.height;
@@ -1087,17 +1342,29 @@ fn downsample_2x_box(src: &[f32], w: usize, h: usize) -> (usize, usize, Vec<f32>
     let nw = (w / 2).max(1);
     let nh = (h / 2).max(1);
     let mut dst = vec![0.0_f32; nw * nh];
-    for y in 0..nh {
-        let sy0 = (y * 2).min(h - 1);
-        let sy1 = (y * 2 + 1).min(h - 1);
-        for x in 0..nw {
-            let sx0 = (x * 2).min(w - 1);
-            let sx1 = (x * 2 + 1).min(w - 1);
-            dst[y * nw + x] = 0.25
-                * (src[sy0 * w + sx0]
-                    + src[sy0 * w + sx1]
-                    + src[sy1 * w + sx0]
-                    + src[sy1 * w + sx1]);
+    if w * h >= 262_144 {
+        dst.par_chunks_mut(nw).enumerate().for_each(|(y, row)| {
+            let sy0 = (y * 2).min(h - 1);
+            let sy1 = (y * 2 + 1).min(h - 1);
+            let r0 = sy0 * w;
+            let r1 = sy1 * w;
+            for x in 0..nw {
+                let sx0 = (x * 2).min(w - 1);
+                let sx1 = (x * 2 + 1).min(w - 1);
+                row[x] = 0.25 * (src[r0 + sx0] + src[r0 + sx1] + src[r1 + sx0] + src[r1 + sx1]);
+            }
+        });
+    } else {
+        for y in 0..nh {
+            let sy0 = (y * 2).min(h - 1);
+            let sy1 = (y * 2 + 1).min(h - 1);
+            let r0 = sy0 * w;
+            let r1 = sy1 * w;
+            for x in 0..nw {
+                let sx0 = (x * 2).min(w - 1);
+                let sx1 = (x * 2 + 1).min(w - 1);
+                dst[y * nw + x] = 0.25 * (src[r0 + sx0] + src[r0 + sx1] + src[r1 + sx0] + src[r1 + sx1]);
+            }
         }
     }
     (nw, nh, dst)
@@ -1107,17 +1374,37 @@ fn downsample_2x_mask(src: &[u8], w: usize, h: usize) -> (usize, usize, Vec<u8>)
     let nw = (w / 2).max(1);
     let nh = (h / 2).max(1);
     let mut dst = vec![0u8; nw * nh];
-    for y in 0..nh {
-        let sy0 = (y * 2).min(h - 1);
-        let sy1 = (y * 2 + 1).min(h - 1);
-        for x in 0..nw {
-            let sx0 = (x * 2).min(w - 1);
-            let sx1 = (x * 2 + 1).min(w - 1);
-            let sum = src[sy0 * w + sx0] as u32
-                + src[sy0 * w + sx1] as u32
-                + src[sy1 * w + sx0] as u32
-                + src[sy1 * w + sx1] as u32;
-            dst[y * nw + x] = if sum >= 2 { 1 } else { 0 };
+    if w * h >= 262_144 {
+        dst.par_chunks_mut(nw).enumerate().for_each(|(y, row)| {
+            let sy0 = (y * 2).min(h - 1);
+            let sy1 = (y * 2 + 1).min(h - 1);
+            let r0 = sy0 * w;
+            let r1 = sy1 * w;
+            for x in 0..nw {
+                let sx0 = (x * 2).min(w - 1);
+                let sx1 = (x * 2 + 1).min(w - 1);
+                let sum = src[r0 + sx0] as u32
+                    + src[r0 + sx1] as u32
+                    + src[r1 + sx0] as u32
+                    + src[r1 + sx1] as u32;
+                row[x] = if sum >= 2 { 1 } else { 0 };
+            }
+        });
+    } else {
+        for y in 0..nh {
+            let sy0 = (y * 2).min(h - 1);
+            let sy1 = (y * 2 + 1).min(h - 1);
+            let r0 = sy0 * w;
+            let r1 = sy1 * w;
+            for x in 0..nw {
+                let sx0 = (x * 2).min(w - 1);
+                let sx1 = (x * 2 + 1).min(w - 1);
+                let sum = src[r0 + sx0] as u32
+                    + src[r0 + sx1] as u32
+                    + src[r1 + sx0] as u32
+                    + src[r1 + sx1] as u32;
+                dst[y * nw + x] = if sum >= 2 { 1 } else { 0 };
+            }
         }
     }
     (nw, nh, dst)
@@ -1462,6 +1749,18 @@ pub(crate) fn align_half_luma_pyramid(
     sigma_read_sq: f32,
     shot_slope: f32,
 ) -> TileAlignment {
+    align_half_luma_pyramid_with_prior(ref_pyr, alt_l0, alt_s0, gain_to_ref, sigma_read_sq, shot_slope, None)
+}
+
+pub(crate) fn align_half_luma_pyramid_with_prior(
+    ref_pyr: &RefAlignPyramid,
+    alt_l0: &[f32],
+    alt_s0: &[u8],
+    gain_to_ref: f32,
+    sigma_read_sq: f32,
+    shot_slope: f32,
+    ois_shift_prior_px: Option<[f32; 2]>,
+) -> TileAlignment {
     let hw = ref_pyr.hw;
     let hh = ref_pyr.hh;
     let ref_l0 = ref_pyr.ref_l0.as_slice();
@@ -1642,6 +1941,49 @@ pub(crate) fn align_half_luma_pyramid(
         } else {
             (0, 0, 8_isize.min((w2 / 4) as isize).min((h2 / 4) as isize))
         };
+
+    // Round 189: Safe OIS shift prior evaluation at Level 2 (1/8 full-sensor px per Level-2 step).
+    let (init_g2_dy, init_g2_dx) = if let Some([ois_dx_px, ois_dy_px]) = ois_shift_prior_px {
+        let ois_dx = (ois_dx_px / 8.0).round() as isize;
+        let ois_dy = (ois_dy_px / 8.0).round() as isize;
+        if (ois_dx != init_g2_dx || ois_dy != init_g2_dy)
+            && ois_dx.abs() <= 10
+            && ois_dy.abs() <= 10
+            && w2 >= 8
+            && h2 >= 8
+        {
+            let m2y = (h2 / 16).clamp(1, 8);
+            let m2x = (w2 / 16).clamp(1, 8);
+            let eval_l2 = |dy: isize, dx: isize| -> f32 {
+                let mut sum = 0.0_f32;
+                let mut cnt = 0_usize;
+                for y in m2y..h2.saturating_sub(m2y) {
+                    let ay = y as isize + dy;
+                    if ay < 0 || ay >= h2 as isize { continue; }
+                    for x in m2x..w2.saturating_sub(m2x) {
+                        let ax = x as isize + dx;
+                        if ax < 0 || ax >= w2 as isize { continue; }
+                        let rv = ref_l2[y * w2 + x];
+                        let av = alt_l2[ay as usize * w2 + ax as usize] * coarse_gain_corr;
+                        sum += (rv - av).abs().min(coarse_robust_cap);
+                        cnt += 1;
+                    }
+                }
+                if cnt >= 8 { sum / cnt as f32 } else { f32::MAX }
+            };
+            let cur_err = eval_l2(init_g2_dy, init_g2_dx);
+            let ois_err = eval_l2(ois_dy, ois_dx);
+            if ois_err < cur_err * 0.98 {
+                (ois_dy, ois_dx)
+            } else {
+                (init_g2_dy, init_g2_dx)
+            }
+        } else {
+            (init_g2_dy, init_g2_dx)
+        }
+    } else {
+        (init_g2_dy, init_g2_dx)
+    };
 
     // Level 2: global coarse shift search (±2 around Level 3, or ±8 when Level 3 inactive).
     let mut best_gdy = init_g2_dy;
@@ -1894,7 +2236,7 @@ pub(crate) fn align_half_luma_pyramid(
         let mut best_err = f32::MAX;
         let mut best_cnt = 0_usize;
 
-        let eval_shift = |dy: isize, dx: isize, px_step: usize| -> (f32, usize) {
+        let eval_shift_cutoff = |dy: isize, dx: isize, px_step: usize, sum_cutoff: f32| -> (f32, usize) {
             let mut sum = 0.0_f32;
             let mut cnt = 0_usize;
             if is_minus_ev {
@@ -1914,6 +2256,9 @@ pub(crate) fn align_half_luma_pyramid(
                             }
                             x += px_step;
                         }
+                    }
+                    if sum > sum_cutoff {
+                        return (sum, cnt);
                     }
                     y += px_step;
                 }
@@ -1938,16 +2283,24 @@ pub(crate) fn align_half_luma_pyramid(
                             x += px_step;
                         }
                     }
+                    if sum > sum_cutoff {
+                        return (sum, cnt);
+                    }
                     y += px_step;
                 }
             }
             (sum, cnt)
         };
+        let eval_shift = |dy: isize, dx: isize, px_step: usize| -> (f32, usize) {
+            eval_shift_cutoff(dy, dx, px_step, f32::MAX)
+        };
 
         if radius >= 3 {
-            // Coarse-to-fine 2-stage search (~6x-8x faster than brute-force 9x9 full-pixel L1):
-            // Stage 1: stride-2 shifts with stride-2 pixels.
-            let coarse_offsets: &[isize] = if radius >= 4 {
+            // Coarse-to-fine 2-stage search (~6x-8x faster than brute-force full-pixel L1):
+            // Stage 1: stride-2 shifts with stride-2 pixels + exact SAD early-exit cutoff.
+            let coarse_offsets: &[isize] = if radius >= 6 {
+                &[-6, -4, -2, 0, 2, 4, 6]
+            } else if radius >= 4 {
                 &[-4, -2, 0, 2, 4]
             } else {
                 &[-2, 0, 2]
@@ -1956,9 +2309,15 @@ pub(crate) fn align_half_luma_pyramid(
             let mut coarse_best_ddy = 0_isize;
             let mut coarse_best_ddx = 0_isize;
             let mut coarse_best_cost = f32::MAX;
+            let max_coarse_px = (((y1 - y0 + 1) / 2) * ((x1 - x0 + 1) / 2)).max(1) as f32;
             for &ddy in coarse_offsets {
                 for &ddx in coarse_offsets {
-                    let (sum, cnt) = eval_shift(prior_dy + ddy, prior_dx + ddx, 2);
+                    let cutoff = if coarse_best_cost < 1e9 {
+                        coarse_best_cost * 1.35 * max_coarse_px
+                    } else {
+                        f32::MAX
+                    };
+                    let (sum, cnt) = eval_shift_cutoff(prior_dy + ddy, prior_dx + ddx, 2, cutoff);
                     if cnt >= min_cnt_coarse {
                         let err = sum / cnt as f32;
                         let cost = err + 0.00005 * ((ddy.abs() + ddx.abs()) as f32);
@@ -3368,7 +3727,7 @@ fn prepare_tile_fusion_confs(align: &TileAlignment, role: FrameRole) -> Vec<f32>
 }
 
 #[allow(clippy::too_many_arguments)]
-fn run_streaming_wola_slab<R: RawFramePixels>(
+fn run_streaming_wola_slab<R: RawFramePixels + Sync>(
     ref_f: &R,
     active_views: &[ActiveSlabView<'_>],
     out_slab: &mut [f32],
@@ -3383,7 +3742,7 @@ fn run_streaming_wola_slab<R: RawFramePixels>(
     effective_headroom: f32,
     true_clip_ceil: f32,
     win1d: &[f32; 8],
-) {
+) -> (usize, u64) {
     const STRIP_SENSOR_ROWS: usize = 128; // 64 Bayer sub-channel rows per Rayon task (cuts halo + alloc overhead)
     let ref_black_arr = ref_f.black();
     let ref_white_arr = ref_f.white();
@@ -4979,7 +5338,7 @@ fn run_streaming_wola_slab<R: RawFramePixels>(
         hw,
         hh,
         effective_headroom,
-    );
+    )
 }
 
 /// Round 170 (Stage 2): In-place separable 5-tap `[1, 4, 6, 4, 1] / 16` Gaussian blur
@@ -5123,7 +5482,7 @@ fn pyr_upsample_to(src: &[f32], sw: usize, sh: usize, dw: usize, dh: usize) -> V
 /// Burt & Adelson pyramid on 4 Bayer-coupled subplanes + saturated-region infill + object-level
 /// PWM-OFF rejection, eliminating V-shaped black trenches, 16.0 grey donuts, and purple rims.
 #[allow(clippy::too_many_arguments)]
-fn fuse_highlight_rois_laplacian<R: RawFramePixels>(
+fn fuse_highlight_rois_laplacian<R: RawFramePixels + Sync>(
     ref_f: &R,
     active_views: &[ActiveSlabView<'_>],
     out_slab: &mut [f32],
@@ -5134,10 +5493,11 @@ fn fuse_highlight_rois_laplacian<R: RawFramePixels>(
     hw: usize,
     hh: usize,
     effective_headroom: f32,
-) {
+) -> (usize, u64) {
     if hw < 16 || hh < 16 || slab_y1 <= slab_y0 {
-        return;
+        return (0, 0);
     }
+    let t_roi = Instant::now();
     // Collect active -EV frames sorted by ascending gain_to_ref (e.g. -4 EV, -8 EV, -12 EV)
     let mut minus_idxs: Vec<usize> = active_views
         .iter()
@@ -5146,7 +5506,7 @@ fn fuse_highlight_rois_laplacian<R: RawFramePixels>(
         .map(|(i, _)| i)
         .collect();
     if minus_idxs.is_empty() {
-        return;
+        return (0, 0);
     }
     minus_idxs.sort_by(|&a, &b| {
         active_views[a]
@@ -5178,7 +5538,7 @@ fn fuse_highlight_rois_laplacian<R: RawFramePixels>(
         }
     }
     if rois.is_empty() {
-        return;
+        return (0, 0);
     }
 
     let ref_black = ref_f.black();
@@ -5196,19 +5556,33 @@ fn fuse_highlight_rois_laplacian<R: RawFramePixels>(
     const FEATHER_CELLS: f32 = 6.0; // 12 full-res px outer blend back into out_slab
     const LOG_EPS: f32 = 0.05;
 
-    for &(by0, by1, bx0, bx1) in &rois {
-        let ry0 = by0.saturating_sub(ROI_PAD);
-        let ry1 = (by1 + ROI_PAD).min(hh);
-        let rx0 = bx0.saturating_sub(ROI_PAD);
-        let rx1 = (bx1 + ROI_PAD).min(hw);
-        if ry1 <= slab_hy0 || ry0 >= slab_hy1 {
-            continue;
-        }
-        let rw = rx1.saturating_sub(rx0);
-        let rh = ry1.saturating_sub(ry0);
-        if rw < 8 || rh < 8 || rw * rh > max_roi_cells {
-            continue;
-        }
+    let valid_rois: Vec<(usize, usize, usize, usize)> = rois
+        .iter()
+        .filter_map(|&(by0, by1, bx0, bx1)| {
+            let ry0 = by0.saturating_sub(ROI_PAD);
+            let ry1 = (by1 + ROI_PAD).min(hh);
+            let rx0 = bx0.saturating_sub(ROI_PAD);
+            let rx1 = (bx1 + ROI_PAD).min(hw);
+            if ry1 <= slab_hy0 || ry0 >= slab_hy1 {
+                return None;
+            }
+            let rw = rx1.saturating_sub(rx0);
+            let rh = ry1.saturating_sub(ry0);
+            if rw < 8 || rh < 8 || rw * rh > max_roi_cells {
+                return None;
+            }
+            Some((ry0, ry1, rx0, rx1))
+        })
+        .collect();
+    if valid_rois.is_empty() {
+        return (0, 0);
+    }
+    let valid_roi_count = valid_rois.len();
+    let out_slab_ro: &[f32] = out_slab;
+
+    let compute_roi = |&(ry0, ry1, rx0, rx1): &(usize, usize, usize, usize)| -> Option<(usize, usize, usize, usize, [Vec<f32>; 4], Vec<f32>)> {
+        let rw = rx1 - rx0;
+        let rh = ry1 - ry0;
         let rlen = rw * rh;
 
         // Build Tier 0 (0-EV base, using out_slab where unsaturated & inside current slab
@@ -5250,7 +5624,7 @@ fn fuse_highlight_rois_laplacian<R: RawFramePixels>(
                     let v = if in_slab && cmax < 0.72 {
                         let fy = y0_full + sub / 2;
                         let fx = x0_full + sub % 2;
-                        out_slab[(fy - slab_y0) * w + fx].max(0.0)
+                        out_slab_ro[(fy - slab_y0) * w + fx].max(0.0)
                     } else {
                         raw0[sub]
                     };
@@ -5375,7 +5749,7 @@ fn fuse_highlight_rois_laplacian<R: RawFramePixels>(
 
         let k_cnt = tier_vals.len();
         if k_cnt < 2 {
-            continue;
+            return None;
         }
 
         // Precompute per-tier SNR confidence so saturated pixels NEVER fall through into
@@ -5691,8 +6065,20 @@ fn fuse_highlight_rois_laplacian<R: RawFramePixels>(
             }
         }
 
-        // Write fused ROI back to out_slab (only rows inside [slab_y0..slab_y1]) with smooth
-        // 12-full-res-px outer cosine feather so non-ROI WOLA pixels stay bit-for-bit untouched.
+        let t0_gate = tier_max_vn.swap_remove(0);
+        Some((ry0, rx0, rh, rw, fused_planes, t0_gate))
+    };
+
+    let roi_results: Vec<(usize, usize, usize, usize, [Vec<f32>; 4], Vec<f32>)> =
+        if valid_rois.len() >= 2 {
+            valid_rois.par_iter().filter_map(compute_roi).collect()
+        } else {
+            valid_rois.iter().filter_map(compute_roi).collect()
+        };
+
+    // Write fused ROIs back to out_slab in deterministic order with smooth 12-full-res-px
+    // outer cosine feather so non-ROI WOLA pixels stay bit-for-bit untouched.
+    for (ry0, rx0, rh, rw, fused_planes, t0_gate) in roi_results {
         for ly in 0..rh {
             let hy = ry0 + ly;
             let y0_full = hy * 2;
@@ -5716,7 +6102,7 @@ fn fuse_highlight_rois_laplacian<R: RawFramePixels>(
                 // Keep pitch-dark background (< 0.08 in 0-EV) 100% untouched so +4 EV shadow
                 // fusion / WOLA denoising is preserved and coarse pyramid bands cannot ring
                 // into the dark ceiling surrounding an isolated night lamp.
-                let hl_gate = smoothstep(0.08, 0.22, tier_max_vn[0][row_off + lx]);
+                let hl_gate = smoothstep(0.08, 0.22, t0_gate[row_off + lx]);
                 let alpha = wy * wx * hl_gate;
                 if alpha <= 1e-4 {
                     continue;
@@ -5735,6 +6121,7 @@ fn fuse_highlight_rois_laplacian<R: RawFramePixels>(
             }
         }
     }
+    (valid_roi_count, t_roi.elapsed().as_millis() as u64)
 }
 
 fn finalize_merged_bayer_result(
@@ -7289,12 +7676,62 @@ fn compact_dead_raw_region_if_safe(
 /// Pixel values are normalized to `[neg_floor, 1.0]` where `1.0 == 2^headroom_ev` (`true_clip_ceil`),
 /// matching Adobe Photoshop Camera Raw / Lightroom HDR Merge & Android SkRawCodec (`dng_sdk`) while
 /// preserving full 24+ EV (+10 EV highlights, -14+ EV shadows) at full 23-bit f32 precision.
+fn strip_gain_maps_from_ifd_entries(
+    base_bytes: &mut Vec<u8>,
+    entries: &mut Vec<(u16, [u8; 12])>,
+    le: bool,
+) {
+    let mut i = 0_usize;
+    while i < entries.len() {
+        let (tag, raw) = entries[i];
+        if tag == 0xC74D || tag == 0xC74E {
+            let cnt = read_u32_e(&raw, 4, le) as usize;
+            let off = read_u32_e(&raw, 8, le) as usize;
+            if cnt >= 4 && off + cnt <= base_bytes.len() {
+                let blob = base_bytes[off..off + cnt].to_vec();
+                match crate::dng_opcodes::strip_gain_maps_from_opcode_list(&blob) {
+                    None => {
+                        entries.remove(i);
+                        continue;
+                    }
+                    Some(stripped) if stripped.len() != blob.len() => {
+                        while base_bytes.len() % 4 != 0 {
+                            base_bytes.push(0);
+                        }
+                        if let (Ok(new_off), Ok(new_cnt)) = (
+                            u32::try_from(base_bytes.len()),
+                            u32::try_from(stripped.len()),
+                        ) {
+                            base_bytes.extend_from_slice(&stripped);
+                            entries[i] = (tag, make_tiff_ifd_entry(tag, 7, new_cnt, new_off, le));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        i += 1;
+    }
+}
+
+#[allow(dead_code)]
 fn write_float32_hdr_dng(
     base_bytes: &mut Vec<u8>,
     expected_w: usize,
     expected_h: usize,
     linear_bayer: &[f32],
     headroom_ev: f32,
+) -> Option<(u32, f32)> {
+    write_float32_hdr_dng_with_opts(base_bytes, expected_w, expected_h, linear_bayer, headroom_ev, false)
+}
+
+fn write_float32_hdr_dng_with_opts(
+    base_bytes: &mut Vec<u8>,
+    expected_w: usize,
+    expected_h: usize,
+    linear_bayer: &[f32],
+    headroom_ev: f32,
+    strip_consumed_gain_maps: bool,
 ) -> Option<(u32, f32)> {
     if base_bytes.len() < 16 || linear_bayer.len() < expected_w.checked_mul(expected_h)? {
         return None;
@@ -7480,6 +7917,9 @@ fn write_float32_hdr_dng(
             .collect();
         sub_entries.push((0x00FE, make_tiff_ifd_entry(0x00FE, 4, 1, 0, le))); // Full-res RAW
         push_f32_raw_tags(&mut sub_entries);
+        if strip_consumed_gain_maps {
+            strip_gain_maps_from_ifd_entries(base_bytes, &mut sub_entries, le);
+        }
         let sub_ifd_off = write_rebuilt_tiff_ifd(base_bytes, sub_entries, 0, usize::MAX, le)?;
 
         // Rebuild IFD0 as 8-bit RGB preview (NewSubfileType = 1) + DNG metadata + SubIFDs (0x014A)
@@ -7511,6 +7951,9 @@ fn write_float32_hdr_dng(
         ifd0_entries.push((0xC612, make_tiff_byte4_entry(0xC612, dng_ver, le)));
         ifd0_entries.push((0xC613, make_tiff_byte4_entry(0xC613, [1, 4, 0, 0], le)));
         ifd0_entries.push((0xC62A, make_tiff_ifd_entry(0xC62A, 10, 1, be_off, le)));
+        if strip_consumed_gain_maps {
+            strip_gain_maps_from_ifd_entries(base_bytes, &mut ifd0_entries, le);
+        }
         write_rebuilt_tiff_ifd(base_bytes, ifd0_entries, orig_next_ifd, 4, le)?;
         Some((1, new_ev))
     } else {
@@ -7528,6 +7971,9 @@ fn write_float32_hdr_dng(
             })
             .collect();
         push_f32_raw_tags(&mut raw_entries);
+        if strip_consumed_gain_maps {
+            strip_gain_maps_from_ifd_entries(base_bytes, &mut raw_entries, le);
+        }
         write_rebuilt_tiff_ifd(base_bytes, raw_entries, orig_raw_next, raw_ifd_ptr_loc, le)?;
 
         // Step B: Rebuild IFD0 with DNGVersion >= 1.4, DNGBackwardVersion = 1.4, BaselineExposure
@@ -7553,6 +7999,9 @@ fn write_float32_hdr_dng(
         ifd0_entries.push((0xC612, make_tiff_byte4_entry(0xC612, dng_ver, le)));
         ifd0_entries.push((0xC613, make_tiff_byte4_entry(0xC613, [1, 4, 0, 0], le)));
         ifd0_entries.push((0xC62A, make_tiff_ifd_entry(0xC62A, 10, 1, be_off, le)));
+        if strip_consumed_gain_maps {
+            strip_gain_maps_from_ifd_entries(base_bytes, &mut ifd0_entries, le);
+        }
         write_rebuilt_tiff_ifd(base_bytes, ifd0_entries, orig_ifd0_next, 4, le)?;
         Some((1, new_ev))
     }
@@ -9091,6 +9540,16 @@ pub fn merge_raw_dng_burst_with_exposures(
     out_dng_path: &Path,
     max_extend_stops: f32,
 ) -> HdrMergeReport {
+    merge_raw_dng_burst_with_meta(frame_paths, exposure_products, None, out_dng_path, max_extend_stops)
+}
+
+pub fn merge_raw_dng_burst_with_meta(
+    frame_paths: &[&Path],
+    exposure_products: Option<&[f32]>,
+    extra_meta: Option<&HdrBurstExtraMeta>,
+    out_dng_path: &Path,
+    max_extend_stops: f32,
+) -> HdrMergeReport {
     let t_total = Instant::now();
     let input_frames = frame_paths.len();
     if input_frames == 0 {
@@ -9130,6 +9589,18 @@ pub fn merge_raw_dng_burst_with_exposures(
             highlight_magenta_cells: 0,
             hot_pixel_suppressed_total: 0,
             alt_black_offset_max_dn: 0.0,
+            width: 0,
+            height: 0,
+            tile_size: 0,
+            use_smooth: false,
+            stream_mode: false,
+            lucky_ref_ms: 0,
+            gain_map_applied: false,
+            gain_map_max: 1.0,
+            gain_map_cap: 1.0,
+            gain_map_ms: 0,
+            hl_roi_count: 0,
+            hl_roi_ms: 0,
             error: None,
         };
     }
@@ -9182,7 +9653,13 @@ pub fn merge_raw_dng_burst_with_exposures(
         Ok(r) => r,
         Err(msg) => return HdrMergeReport::failure(input_frames, format!("failed decoding base RAW: {msg}")),
     };
-    let mut hot_pixel_suppressed_total = suppress_compact_frame_hot_pixels(&mut ref_frame);
+    // Round 190: Never apply GainMap per-frame before merge (prevents Frame-0 `.dng` vs `.pmraw`
+    // sidecar corner mismatch, Lucky Ref GainMap loss, and u16 highlight clipping). Keep `base_dng_meta`
+    // intact and apply GainMap ONCE post-merge on the linear Float32 HDR buffer.
+    let (ref_hp_fixed, _, base_dng_meta) =
+        preprocess_compact_frame_camera_api(&mut ref_frame, base_path, 0, extra_meta, true, false);
+    let mut ref_dng_meta = base_dng_meta.clone();
+    let mut hot_pixel_suppressed_total = ref_hp_fixed;
     let mut decode_ms = t_decode.elapsed().as_millis() as u64;
 
     let w = ref_frame.width;
@@ -9202,6 +9679,7 @@ pub fn merge_raw_dng_burst_with_exposures(
     let mut preloaded_aux: Vec<Option<(CompactRawFrame, Option<(Vec<f32>, Vec<u8>)>)>> =
         (0..input_frames).map(|_| None).collect();
     let mut chosen_ref_idx = 0_usize;
+    let t_lucky = Instant::now();
     if !stream_pmraw_from_disk && input_frames >= 2 {
         let mut base_cands: Vec<usize> = Vec::new();
         for (idx, &p) in frame_paths.iter().enumerate().skip(1) {
@@ -9233,7 +9711,8 @@ pub fn merge_raw_dng_burst_with_exposures(
                     }
                     if hdr.width == w && hdr.height == h {
                         read_pmraw_into_compact(p, &hdr).ok().map(|mut f| {
-                            suppress_compact_frame_hot_pixels(&mut f);
+                            hot_pixel_suppressed_total +=
+                                preprocess_pmraw_frame_camera_api(&mut f, cidx, &base_dng_meta, extra_meta, true);
                             f
                         })
                     } else {
@@ -9241,7 +9720,8 @@ pub fn merge_raw_dng_burst_with_exposures(
                     }
                 } else {
                     decode_dng_compact(p, cidx).ok().filter(|f| f.width == w && f.height == h).map(|mut f| {
-                        suppress_compact_frame_hot_pixels(&mut f);
+                        let (hp, _, _) = preprocess_compact_frame_camera_api(&mut f, p, cidx, extra_meta, true, false);
+                        hot_pixel_suppressed_total += hp;
                         f
                     })
                 };
@@ -9263,7 +9743,23 @@ pub fn merge_raw_dng_burst_with_exposures(
         }
     }
 
-    let (sigma_read_sq, shot_slope) = estimate_bayer_noise_model(&ref_frame);
+    let lucky_ref_ms = t_lucky.elapsed().as_millis() as u64;
+    // Round 189 + Round 190: Prefer hardware NoiseProfile (S_c, O_c) for physical noise estimation
+    // (NEVER denoising), while preserving Frame 0's `base_dng_meta` when Lucky Ref picks a `.pmraw`.
+    if chosen_ref_idx != 0 {
+        let cand_meta = crate::dng_opcodes::parse_dng_camera_metadata_from_path(frame_paths[chosen_ref_idx]);
+        if !cand_meta.noise_profile.is_empty() {
+            ref_dng_meta.noise_profile = cand_meta.noise_profile;
+        }
+        if let Some(np) = extra_meta.and_then(|em| em.noise_profile_pairs(chosen_ref_idx)) {
+            ref_dng_meta.noise_profile = np;
+        }
+    }
+    let (sigma_read_sq, shot_slope) = if let Some((mean_s, mean_o)) = ref_dng_meta.mean_noise_profile() {
+        (mean_o.clamp(1e-8, 0.05), mean_s.clamp(1e-7, 0.1))
+    } else {
+        estimate_bayer_noise_model(&ref_frame)
+    };
     let ref_noise_std = sigma_read_sq.sqrt();
     let ref_ev = ref_frame.exposure_product.max(1e-9);
     let ref_pyr = RefAlignPyramid::build(ref_l0, ref_s0, hw, hh);
@@ -9370,6 +9866,7 @@ pub fn merge_raw_dng_burst_with_exposures(
                     }
                 }
             }
+            let ois_prior = extra_meta.and_then(|em| em.ois_shift_px(idx));
             let align = match align_opt {
                 Some(a) => a,
                 None => {
@@ -9380,13 +9877,14 @@ pub fn merge_raw_dng_burst_with_exposures(
                             (l0, s0)
                         }
                     };
-                    align_half_luma_pyramid(
+                    align_half_luma_pyramid_with_prior(
                         &ref_pyr,
                         &alt_l0,
                         &alt_s0,
                         gain_to_ref,
                         sigma_read_sq,
                         shot_slope,
+                        ois_prior,
                     )
                 }
             };
@@ -9445,11 +9943,11 @@ pub fn merge_raw_dng_burst_with_exposures(
                         .max(alt_black_offset[c].abs() * (frame.white[c] - frame.black[c]).max(1.0));
                 }
             }
-            let alt_noise_std = if effective_gain_to_ref > 1.05 {
+            let alt_noise_std = resolve_alt_noise_std(extra_meta, idx, effective_gain_to_ref, || {
                 estimate_bayer_noise_model(&frame).0.sqrt()
-            } else {
-                0.0
-            };
+            });
+            let mut fusion_confs = fusion_confs;
+            apply_rolling_shutter_confidence_gate(&mut fusion_confs, extra_meta, idx);
             if role == FrameRole::HighlightMinusEv && gain_to_ref >= 2.0 && has_deeper_after(gain_to_ref) {
                 let (_, _, nat_l0, nat_s0) = build_bayer_half_luma(&frame, 1.0);
                 let (w_l0, w_s0) = warp_half_luma_to_ref(&nat_l0, &nat_s0, hw, hh, &align);
@@ -9495,9 +9993,13 @@ pub fn merge_raw_dng_burst_with_exposures(
                     empirical_gain_ratios.push(1.0);
                     continue;
                 };
-                if gain_to_ref <= 1.05 {
-                    hot_pixel_suppressed_total += suppress_compact_frame_hot_pixels(&mut frame);
-                }
+                hot_pixel_suppressed_total += preprocess_pmraw_frame_camera_api(
+                    &mut frame,
+                    idx,
+                    &base_dng_meta,
+                    extra_meta,
+                    gain_to_ref <= 1.05,
+                );
                 decode_ms += t_d.elapsed().as_millis() as u64;
 
                 let t_a = Instant::now();
@@ -9521,17 +10023,19 @@ pub fn merge_raw_dng_burst_with_exposures(
                         }
                     }
                 }
+                let ois_prior = extra_meta.and_then(|em| em.ois_shift_px(idx));
                 let align = match align_opt {
                     Some(a) => a,
                     None => {
                         let (_, _, alt_l0, alt_s0) = build_bayer_half_luma(&frame, gain_to_ref);
-                        align_half_luma_pyramid(
+                        align_half_luma_pyramid_with_prior(
                             &ref_pyr,
                             &alt_l0,
                             &alt_s0,
                             gain_to_ref,
                             sigma_read_sq,
                             shot_slope,
+                            ois_prior,
                         )
                     }
                 };
@@ -9566,7 +10070,8 @@ pub fn merge_raw_dng_burst_with_exposures(
                 if role == FrameRole::Base0Ev && align.aligned_ratio < 0.95 {
                     base_partial_frames += 1;
                 }
-                let fusion_confs = prepare_tile_fusion_confs(&align, role);
+                let mut fusion_confs = prepare_tile_fusion_confs(&align, role);
+                apply_rolling_shutter_confidence_gate(&mut fusion_confs, extra_meta, idx);
                 let (empirical_gains, alt_black_offset) =
                     calibrate_empirical_channel_gains(&ref_frame, &frame, &align, gain_to_ref, hw, hh);
                 let avg_emp =
@@ -9592,11 +10097,9 @@ pub fn merge_raw_dng_burst_with_exposures(
                             .max(alt_black_offset[c].abs() * (frame.white[c] - frame.black[c]).max(1.0));
                     }
                 }
-                let alt_noise_std = if effective_gain_to_ref > 1.05 {
+                let alt_noise_std = resolve_alt_noise_std(extra_meta, idx, effective_gain_to_ref, || {
                     estimate_bayer_noise_model(&frame).0.sqrt()
-                } else {
-                    0.0
-                };
+                });
                 if role == FrameRole::HighlightMinusEv && gain_to_ref >= 2.0 && has_deeper_after(gain_to_ref) {
                     let (_, _, nat_l0, nat_s0) = build_bayer_half_luma(&frame, 1.0);
                     let (w_l0, w_s0) = warp_half_luma_to_ref(&nat_l0, &nat_s0, hw, hh, &align);
@@ -9649,13 +10152,15 @@ pub fn merge_raw_dng_burst_with_exposures(
                         empirical_gain_ratios.push(1.0);
                         continue;
                     };
-                    align_half_luma_pyramid(
+                    let ois_prior = extra_meta.and_then(|em| em.ois_shift_px(idx));
+                    align_half_luma_pyramid_with_prior(
                         &ref_pyr,
                         &alt_l0,
                         &alt_s0,
                         gain_to_ref,
                         sigma_read_sq,
                         shot_slope,
+                        ois_prior,
                     )
                 }
             };
@@ -9689,7 +10194,8 @@ pub fn merge_raw_dng_burst_with_exposures(
             if role == FrameRole::Base0Ev && align.aligned_ratio < 0.95 {
                 base_partial_frames += 1;
             }
-            let fusion_confs = prepare_tile_fusion_confs(&align, role);
+            let mut fusion_confs = prepare_tile_fusion_confs(&align, role);
+            apply_rolling_shutter_confidence_gate(&mut fusion_confs, extra_meta, idx);
             let (empirical_gains, alt_black_offset) = calibrate_empirical_channel_gains_pmraw(
                 &ref_frame,
                 p,
@@ -9722,16 +10228,14 @@ pub fn merge_raw_dng_burst_with_exposures(
                         .max(alt_black_offset[c].abs() * (hdr.white[c] - hdr.black[c]).max(1.0));
                 }
             }
-            let alt_noise_std = if effective_gain_to_ref > 1.05 {
+            let alt_noise_std = resolve_alt_noise_std(extra_meta, idx, effective_gain_to_ref, || {
                 let min_span = (hdr.white[0] - hdr.black[0])
                     .min(hdr.white[1] - hdr.black[1])
                     .min(hdr.white[2] - hdr.black[2])
                     .min(hdr.white[3] - hdr.black[3])
                     .max(1.0);
                 (ref_noise_std * 0.85).max(1.5 / min_span)
-            } else {
-                0.0
-            };
+            });
             if role == FrameRole::HighlightMinusEv && gain_to_ref >= 2.0 && has_deeper_after(gain_to_ref) {
                 if let Ok((_, _, nat_l0, nat_s0)) = build_pmraw_half_luma_streaming(p, &hdr, 1.0) {
                     let (w_l0, w_s0) = warp_half_luma_to_ref(&nat_l0, &nat_s0, hw, hh, &align);
@@ -9769,9 +10273,15 @@ pub fn merge_raw_dng_burst_with_exposures(
         }
         let f_ev = frame.exposure_product.max(1e-9);
         let gain_to_ref = (ref_ev / f_ev).clamp(1.0 / max_headroom, max_headroom);
-        if gain_to_ref <= 1.05 {
-            hot_pixel_suppressed_total += suppress_compact_frame_hot_pixels(&mut frame);
-        }
+        let (hp_n, _, _) = preprocess_compact_frame_camera_api(
+            &mut frame,
+            p,
+            idx,
+            extra_meta,
+            gain_to_ref <= 1.05,
+            false,
+        );
+        hot_pixel_suppressed_total += hp_n;
 
         let t_a = Instant::now();
         let role = FrameRole::from_gain_to_ref(gain_to_ref);
@@ -9795,17 +10305,19 @@ pub fn merge_raw_dng_burst_with_exposures(
                 }
             }
         }
+        let ois_prior = extra_meta.and_then(|em| em.ois_shift_px(idx));
         let align = match align_opt {
             Some(a) => a,
             None => {
                 let (_, _, alt_l0, alt_s0) = build_bayer_half_luma(&frame, gain_to_ref);
-                align_half_luma_pyramid(
+                align_half_luma_pyramid_with_prior(
                     &ref_pyr,
                     &alt_l0,
                     &alt_s0,
                     gain_to_ref,
                     sigma_read_sq,
                     shot_slope,
+                    ois_prior,
                 )
             }
         };
@@ -9840,7 +10352,8 @@ pub fn merge_raw_dng_burst_with_exposures(
         if role == FrameRole::Base0Ev && align.aligned_ratio < 0.95 {
             base_partial_frames += 1;
         }
-        let fusion_confs = prepare_tile_fusion_confs(&align, role);
+        let mut fusion_confs = prepare_tile_fusion_confs(&align, role);
+        apply_rolling_shutter_confidence_gate(&mut fusion_confs, extra_meta, idx);
         let (empirical_gains, alt_black_offset) =
             calibrate_empirical_channel_gains(&ref_frame, &frame, &align, gain_to_ref, hw, hh);
         let avg_emp =
@@ -9866,11 +10379,9 @@ pub fn merge_raw_dng_burst_with_exposures(
                     .max(alt_black_offset[c].abs() * (frame.white[c] - frame.black[c]).max(1.0));
             }
         }
-        let alt_noise_std = if effective_gain_to_ref > 1.05 {
+        let alt_noise_std = resolve_alt_noise_std(extra_meta, idx, effective_gain_to_ref, || {
             estimate_bayer_noise_model(&frame).0.sqrt()
-        } else {
-            0.0
-        };
+        });
         if role == FrameRole::HighlightMinusEv && gain_to_ref >= 2.0 && has_deeper_after(gain_to_ref) {
             let (_, _, nat_l0, nat_s0) = build_bayer_half_luma(&frame, 1.0);
             let (w_l0, w_s0) = warp_half_luma_to_ref(&nat_l0, &nat_s0, hw, hh, &align);
@@ -9925,6 +10436,18 @@ pub fn merge_raw_dng_burst_with_exposures(
             highlight_magenta_cells: 0,
             hot_pixel_suppressed_total,
             alt_black_offset_max_dn: 0.0,
+            width: w,
+            height: h,
+            tile_size: 0,
+            use_smooth: ref_noise_std >= 0.010,
+            stream_mode: stream_pmraw_from_disk,
+            lucky_ref_ms,
+            gain_map_applied: false,
+            gain_map_max: 1.0,
+            gain_map_cap: 1.0,
+            gain_map_ms: 0,
+            hl_roi_count: 0,
+            hl_roi_ms: 0,
             error: None,
         };
     }
@@ -9936,6 +10459,16 @@ pub fn merge_raw_dng_burst_with_exposures(
         let s = (std::f32::consts::PI * (u as f32 + 0.5) / 8.0).sin();
         win1d[u] = s * s;
     }
+
+    let diag_tile_size = active_frames
+        .first()
+        .map(|af| match af {
+            ActiveDiskOrMem::Mem { meta, .. } | ActiveDiskOrMem::PmRaw { meta, .. } => meta.align.tile_size,
+        })
+        .unwrap_or(0);
+    let diag_use_smooth = ref_noise_std >= 0.010;
+    let mut hl_roi_count = 0_usize;
+    let mut hl_roi_ms = 0_u64;
 
     let mut merged = vec![0.0_f32; w * h];
     let has_disk_pmraw = active_frames
@@ -9953,7 +10486,7 @@ pub fn merge_raw_dng_burst_with_exposures(
                 ActiveDiskOrMem::PmRaw { .. } => None,
             })
             .collect();
-        run_streaming_wola_slab(
+        let (rc, rms) = run_streaming_wola_slab(
             &ref_frame,
             &active_views,
             &mut merged,
@@ -9969,6 +10502,8 @@ pub fn merge_raw_dng_burst_with_exposures(
             true_clip_ceil,
             &win1d,
         );
+        hl_roi_count += rc;
+        hl_roi_ms += rms;
     } else {
         // Large 1024-row macro-slabs for >18MP sensors with persistent open File handles &
         // reused slab buffers (only ~6 slabs @ 50MP instead of 24, cutting halo I/O by 4x).
@@ -10025,7 +10560,7 @@ pub fn merge_raw_dng_burst_with_exposures(
                 }
             }
             let out_slice = &mut merged[slab_y0 * w..slab_y1 * w];
-            run_streaming_wola_slab(
+            let (rc, rms) = run_streaming_wola_slab(
                 &ref_frame,
                 &active_views,
                 out_slice,
@@ -10041,6 +10576,8 @@ pub fn merge_raw_dng_burst_with_exposures(
                 true_clip_ceil,
                 &win1d,
             );
+            hl_roi_count += rc;
+            hl_roi_ms += rms;
             slab_y0 = slab_y1;
         }
     }
@@ -10049,7 +10586,7 @@ pub fn merge_raw_dng_burst_with_exposures(
     drop(active_frames);
     drop(ref_frame);
 
-    let merged = finalize_merged_bayer_result(
+    let mut merged = finalize_merged_bayer_result(
         merged,
         w,
         h,
@@ -10067,6 +10604,32 @@ pub fn merge_raw_dng_burst_with_exposures(
         alt_black_offset_max_dn,
     );
     let fusion_ms = t_fusion.elapsed().as_millis() as u64;
+
+    // Round 190: Apply DNG GainMap ONCE post-merge on linear Float32 HDR pixels so all burst frames
+    // (Frame 0 `.dng` + `.pmraw` sidecars, regardless of Lucky Ref) receive identical vignetting
+    // compensation with full HDR headroom and zero u16 clipping.
+    let mut gain_map_applied = false;
+    let mut gain_map_max = 1.0_f32;
+    let mut gain_map_cap = 1.0_f32;
+    let mut gain_map_ms = 0_u64;
+    if merged.merged_frames > 1 && base_dng_meta.has_active_gain_maps() {
+        let t_gm = Instant::now();
+        let mut gm_meta = base_dng_meta.clone();
+        if !ref_dng_meta.noise_profile.is_empty() {
+            gm_meta.noise_profile = ref_dng_meta.noise_profile.clone();
+        }
+        let (applied, g_raw_max, g_cap) = crate::dng_opcodes::apply_bayer_gain_maps_linear_hdr(
+            &mut merged.linear_bayer,
+            w,
+            h,
+            &gm_meta,
+            true_clip_ceil,
+        );
+        gain_map_applied = applied;
+        gain_map_max = g_raw_max;
+        gain_map_cap = g_cap;
+        gain_map_ms = t_gm.elapsed().as_millis() as u64;
+    }
 
     // Round 113: If all secondary frames were dropped (merged_frames <= 1), never rewrite or
     // overwrite the intact single-frame base DNG.
@@ -10101,6 +10664,18 @@ pub fn merge_raw_dng_burst_with_exposures(
             highlight_magenta_cells: merged.highlight_magenta_cells,
             hot_pixel_suppressed_total: hot_pixel_suppressed_total + merged.hot_pixel_suppressed_final,
             alt_black_offset_max_dn: merged.alt_black_offset_max_dn,
+            width: w,
+            height: h,
+            tile_size: diag_tile_size,
+            use_smooth: diag_use_smooth,
+            stream_mode: stream_pmraw_from_disk,
+            lucky_ref_ms,
+            gain_map_applied,
+            gain_map_max,
+            gain_map_cap,
+            gain_map_ms,
+            hl_roi_count,
+            hl_roi_ms,
             error: Some("all secondary frames dropped; preserved intact single-frame base DNG".to_string()),
         };
     }
@@ -10121,12 +10696,13 @@ pub fn merge_raw_dng_burst_with_exposures(
     // - IFD0: DNGVersion>=1.4.0.0, DNGBackwardVersion=1.4.0.0, BaselineExposure=orig_ev + headroom.
     // - Reclaims dead 16-bit strip before writing f32 strip; appends 16-byte PMHDRv3 footer for
     //   exact headroom recovery independent of orig_ev.
-    let (patched_white_level, patched_baseline_ev) = match write_float32_hdr_dng(
+    let (patched_white_level, patched_baseline_ev) = match write_float32_hdr_dng_with_opts(
         &mut base_bytes,
         w,
         h,
         &merged.linear_bayer,
         dng_headroom_stops,
+        gain_map_applied,
     ) {
         Some(res) => res,
         None => {
@@ -10158,6 +10734,18 @@ pub fn merge_raw_dng_burst_with_exposures(
                 highlight_magenta_cells: merged.highlight_magenta_cells,
                 hot_pixel_suppressed_total: hot_pixel_suppressed_total + merged.hot_pixel_suppressed_final,
                 alt_black_offset_max_dn: merged.alt_black_offset_max_dn,
+                width: w,
+                height: h,
+                tile_size: diag_tile_size,
+                use_smooth: diag_use_smooth,
+                stream_mode: stream_pmraw_from_disk,
+                lucky_ref_ms,
+                gain_map_applied,
+                gain_map_max,
+                gain_map_cap,
+                gain_map_ms,
+                hl_roi_count,
+                hl_roi_ms,
                 error: Some("failed writing DNG 1.4 float32 HDR output; preserved base frame".to_string()),
             };
         }
@@ -10208,6 +10796,18 @@ pub fn merge_raw_dng_burst_with_exposures(
             highlight_magenta_cells: merged.highlight_magenta_cells,
             hot_pixel_suppressed_total: hot_pixel_suppressed_total + merged.hot_pixel_suppressed_final,
             alt_black_offset_max_dn: merged.alt_black_offset_max_dn,
+            width: w,
+            height: h,
+            tile_size: diag_tile_size,
+            use_smooth: diag_use_smooth,
+            stream_mode: stream_pmraw_from_disk,
+            lucky_ref_ms,
+            gain_map_applied,
+            gain_map_max,
+            gain_map_cap,
+            gain_map_ms,
+            hl_roi_count,
+            hl_roi_ms,
             error: None,
         },
         Err(e) => HdrMergeReport::failure(input_frames, format!("failed writing merged DNG: {e}")),
@@ -15047,5 +15647,36 @@ mod tests {
             red_peak >= 80.0,
             "monochromatic red highlight was rejected by wsnr_min: got R={red_peak:.2}"
         );
+    }
+
+    #[test]
+    fn round191_unified_noise_profile_and_rolling_shutter_helpers() {
+        let extra = HdrBurstExtraMeta {
+            noise_profiles: Some(vec![
+                None,
+                Some(vec![[1e-4, 4e-6], [1e-4, 9e-6], [1e-4, 4e-6], [1e-4, 4e-6]]),
+            ]),
+            rolling_shutter_skew_ns: Some(vec![Some(8_000_000), Some(22_000_000)]),
+            ..Default::default()
+        };
+        let mut fallback_called = false;
+        let std1 = resolve_alt_noise_std(Some(&extra), 1, 4.0, || {
+            fallback_called = true;
+            0.123
+        });
+        assert!(!fallback_called, "NoiseProfile must bypass redundant full-frame fallback scan");
+        assert!((std1 - 0.003).abs() < 1e-5, "unexpected std1={std1}");
+
+        let std0 = resolve_alt_noise_std(Some(&extra), 0, 4.0, || 0.05);
+        assert!((std0 - 0.05).abs() < 1e-6);
+
+        let mut confs_fast = vec![0.5_f32, 1.0];
+        apply_rolling_shutter_confidence_gate(&mut confs_fast, Some(&extra), 0);
+        assert_eq!(confs_fast, vec![0.5, 1.0]);
+
+        let mut confs_slow = vec![0.5_f32, 1.0];
+        apply_rolling_shutter_confidence_gate(&mut confs_slow, Some(&extra), 1);
+        assert!((confs_slow[0] - 0.44).abs() < 1e-6);
+        assert_eq!(confs_slow[1], 1.0);
     }
 }

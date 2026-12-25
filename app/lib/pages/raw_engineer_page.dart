@@ -162,6 +162,9 @@ class _RawEngineerPageState extends State<RawEngineerPage> with SingleTickerProv
   @override
   void initState() {
     super.initState();
+    if (!widget.onOpenForTest) {
+      ExportQueueService.instance.enterInteractiveSession();
+    }
     _soloFadeController = AnimationController(
       vsync: this,
       duration: const Duration(milliseconds: 180),
@@ -186,6 +189,9 @@ class _RawEngineerPageState extends State<RawEngineerPage> with SingleTickerProv
 
   @override
   void dispose() {
+    if (!widget.onOpenForTest) {
+      ExportQueueService.instance.leaveInteractiveSession();
+    }
     _soloHoldTimer?.cancel();
     _soloFadeController.dispose();
     _soloPreviewImage?.dispose();

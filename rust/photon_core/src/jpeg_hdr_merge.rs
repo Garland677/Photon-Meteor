@@ -1022,33 +1022,41 @@ pub fn merge_jpeg_burst_to_pmdng(
 
     // 1. Decode all JPEG frames to Linear Rec.2020 (EXIF-rotated, ICC-aware) + read EXIF
     let t_dec = Instant::now();
+    // Round 190: Decode JPEG burst frames in parallel across CPU cores.
+    let raw_decoded: Vec<Option<(usize, usize, Vec<[f32; 3]>, f32, crate::double_exposure::PmdngExifMeta)>> =
+        frame_paths
+            .par_iter()
+            .enumerate()
+            .map(|(idx, path)| {
+                let (exif_meta, exif_exp_prod) = parse_jpeg_exif_meta(path);
+                let dec = crate::decode::decode_image_file(path, None).ok()?;
+                let fw = dec.width as usize;
+                let fh = dec.height as usize;
+                if fw < 8 || fh < 8 {
+                    return None;
+                }
+                let exp_prod = exposure_products
+                    .and_then(|v| v.get(idx).copied())
+                    .filter(|v| v.is_finite() && *v > 0.0)
+                    .or(exif_exp_prod)
+                    .unwrap_or(1.0);
+                Some((fw, fh, dec.linear_rec2020, exp_prod, exif_meta))
+            })
+            .collect();
+
     let mut decoded_frames: Vec<(Vec<[f32; 3]>, f32, crate::double_exposure::PmdngExifMeta)> =
         Vec::with_capacity(frame_paths.len());
     let mut ref_w = 0_usize;
     let mut ref_h = 0_usize;
-
-    for (idx, path) in frame_paths.iter().enumerate() {
-        let (exif_meta, exif_exp_prod) = parse_jpeg_exif_meta(path);
-        let Ok(dec) = crate::decode::decode_image_file(path, None) else {
-            continue;
-        };
-        let fw = dec.width as usize;
-        let fh = dec.height as usize;
-        if fw < 8 || fh < 8 {
-            continue;
-        }
+    for item in raw_decoded.into_iter().flatten() {
+        let (fw, fh, pix, exp_prod, exif_meta) = item;
         if ref_w == 0 {
             ref_w = fw;
             ref_h = fh;
         } else if fw != ref_w || fh != ref_h {
             continue;
         }
-        let exp_prod = exposure_products
-            .and_then(|v| v.get(idx).copied())
-            .filter(|v| v.is_finite() && *v > 0.0)
-            .or(exif_exp_prod)
-            .unwrap_or(1.0);
-        decoded_frames.push((dec.linear_rec2020, exp_prod, exif_meta));
+        decoded_frames.push((pix, exp_prod, exif_meta));
     }
     let decode_ms = t_dec.elapsed().as_millis() as u64;
 
@@ -1765,6 +1773,18 @@ pub fn merge_jpeg_burst_to_pmdng(
         highlight_magenta_cells: 0,
         hot_pixel_suppressed_total: 0,
         alt_black_offset_max_dn: 0.0,
+        width: ref_w,
+        height: ref_h,
+        tile_size: 0,
+        use_smooth: false,
+        stream_mode: false,
+        lucky_ref_ms: 0,
+        gain_map_applied: false,
+        gain_map_max: 1.0,
+        gain_map_cap: 1.0,
+        gain_map_ms: 0,
+        hl_roi_count: 0,
+        hl_roi_ms: 0,
         error: None,
     }
 }

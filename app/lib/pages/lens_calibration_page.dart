@@ -593,6 +593,15 @@ class _LensCalibrationPageState extends State<LensCalibrationPage> with WidgetsB
                             'Sh ${slot.shadowsBias >= 0 ? "+" : ""}${slot.shadowsBias.toStringAsFixed(2)}',
                             style: const TextStyle(color: Colors.white70, fontSize: 10.5),
                           ),
+                          if (CameraAutoCalibrator.formatCamera2ApiBadges(row, isZh: _isZh).isNotEmpty) ...[
+                            const SizedBox(height: 2),
+                            Text(
+                              CameraAutoCalibrator.formatCamera2ApiBadges(row, isZh: _isZh),
+                              style: const TextStyle(color: Color(0xFF93C5FD), fontSize: 10),
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                            ),
+                          ],
                         ],
                       ),
                     );

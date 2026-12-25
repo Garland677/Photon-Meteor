@@ -247,7 +247,7 @@ class ExportService {
         final tmpPath =
             '${tmpDir.path}${Platform.pathSeparator}exp_${DateTime.now().microsecondsSinceEpoch}.$ext';
         try {
-          final res = await PhotonWorker.instance.exportPhoto(
+          final res = await PhotonExportWorker.instance.exportPhoto(
             srcPath: readableSrc,
             docJson: docJson,
             exportOptionsJson: optsJson,
@@ -282,7 +282,7 @@ class ExportService {
             );
         final outFileName = resolveUniqueFileName(dir, baseName, ext);
         final outPath = '$dir${Platform.pathSeparator}$outFileName';
-        final res = await PhotonWorker.instance.exportPhoto(
+        final res = await PhotonExportWorker.instance.exportPhoto(
           srcPath: readableSrc,
           docJson: docJson,
           exportOptionsJson: optsJson,

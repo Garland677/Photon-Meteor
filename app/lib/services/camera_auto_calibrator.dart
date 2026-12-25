@@ -29,6 +29,41 @@ class CameraAutoCalibrationResult {
 /// Shared 3-stage hardware auto-calibration engine used by both
 /// [LensCalibrationPage] and [CameraPage]'s first-launch in-place calibration flow.
 class CameraAutoCalibrator {
+
+  /// Formats a compact hardware Camera2 API metadata summary badge line for calibration cards (Round 189).
+  static String formatCamera2ApiBadges(Map<String, dynamic> row, {bool isZh = true}) {
+    final parts = <String>[];
+    final lscAvail = row['lscAvailable'] == true;
+    final lscId = row['lscIsIdentity'] != false;
+    final lscMax = (row['lscMaxGain'] as num?)?.toDouble() ?? 1.0;
+    if (lscAvail && !lscId) {
+      parts.add('LSC ${lscMax.toStringAsFixed(2)}x');
+    } else if (lscAvail) {
+      parts.add(isZh ? 'LSC=空(1.0x)' : 'LSC=1.0x');
+    } else if (row['supportsRaw'] == true) {
+      parts.add(isZh ? 'LSC=无' : 'LSC=none');
+    }
+    if (row['noiseProfileAvailable'] == true) {
+      parts.add('NoiseProfile');
+    }
+    if (row['dynWhiteLevel'] != null) {
+      parts.add('DynWL ${row['dynWhiteLevel']}');
+    }
+    final hpCnt = (row['hotPixelMapCount'] as num?)?.toInt() ?? 0;
+    if (hpCnt > 0) {
+      parts.add('BadPx $hpCnt');
+    }
+    if (row['oisModeActive'] == true) {
+      final sc = (row['oisSampleCount'] as num?)?.toInt() ?? 0;
+      parts.add(sc > 0 ? 'OIS($sc)' : 'OIS');
+    }
+    final rsMs = (row['rollingShutterMs'] as num?)?.toDouble() ?? -1.0;
+    if (rsMs > 0) {
+      parts.add('RS ${rsMs.toStringAsFixed(1)}ms');
+    }
+    return parts.join(' · ');
+  }
+
   CameraAutoCalibrator._();
 
   static const List<String> bucketOrder = [
@@ -288,6 +323,16 @@ class CameraAutoCalibrator {
         final warnings = (probe?['warnings'] as List<dynamic>? ?? const [])
             .map((e) => e.toString())
             .toList();
+        final lscAvailable = probe?['lscAvailable'] == true;
+        final lscIsIdentity = probe?['lscIsIdentity'] != false;
+        final lscMaxGain = (probe?['lscMaxGain'] as num?)?.toDouble() ?? 1.0;
+        final noiseProfileAvailable = probe?['noiseProfileAvailable'] == true;
+        final dynWhiteLevel = (probe?['dynWhiteLevel'] as num?)?.toInt();
+        final staticWhiteLevel = (probe?['staticWhiteLevel'] as num?)?.toInt();
+        final hotPixelMapCount = (probe?['hotPixelMapCount'] as num?)?.toInt() ?? 0;
+        final oisModeActive = probe?['oisModeActive'] == true;
+        final oisSampleCount = (probe?['oisSampleCount'] as num?)?.toInt() ?? 0;
+        final rollingShutterMs = (probe?['rollingShutterMs'] as num?)?.toDouble() ?? -1.0;
         final lensReport = probe?['report']?.toString() ?? 'No report';
         reportBuf.writeln(lensReport);
         reportBuf.writeln();
@@ -323,6 +368,16 @@ class CameraAutoCalibrator {
           'halLagMs': halLagMs,
           'flashSource': flashSource,
           'orientSensor': orientSensor,
+          'lscAvailable': lscAvailable,
+          'lscIsIdentity': lscIsIdentity,
+          'lscMaxGain': lscMaxGain,
+          'noiseProfileAvailable': noiseProfileAvailable,
+          'dynWhiteLevel': dynWhiteLevel,
+          'staticWhiteLevel': staticWhiteLevel,
+          'hotPixelMapCount': hotPixelMapCount,
+          'oisModeActive': oisModeActive,
+          'oisSampleCount': oisSampleCount,
+          'rollingShutterMs': rollingShutterMs,
           'warnings': warnings,
           'slot': calibrated,
         });

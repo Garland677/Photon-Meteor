@@ -186,7 +186,7 @@ bool Win32Window::Create(const std::wstring& title,
 }
 
 bool Win32Window::Show() {
-  const bool shown = ShowWindow(window_handle_, SW_SHOWNORMAL) != FALSE;
+  const bool shown = ShowWindow(window_handle_, SW_SHOWMAXIMIZED) != FALSE;
   SyncChildContent(true);
   StartChildVisibilityWatchdog(30);
   return shown;

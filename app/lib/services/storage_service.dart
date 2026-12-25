@@ -737,6 +737,37 @@ class StorageService {
     return dst.path;
   }
 
+  /// Round 189 (v1.3.5): Reads an image or Explorer-copied image file list from the
+  /// Windows clipboard. Pathless screenshots/bitmaps are losslessly written as PNG copies
+  /// into `<PMCamera>` so they have a durable file path managed by Photon Meteor.
+  Future<({String kind, List<String> paths})?> readWindowsClipboardImageToPmCamera({
+    String? overridePmCameraDir,
+  }) async {
+    final String pmCamPath;
+    if (overridePmCameraDir != null && overridePmCameraDir.isNotEmpty) {
+      pmCamPath = overridePmCameraDir;
+    } else {
+      final baseDir = await resolveConfiguredWindowsExportDir();
+      pmCamPath = '$baseDir${Platform.pathSeparator}PMCamera';
+    }
+    final pmCamDir = Directory(pmCamPath);
+    if (!await pmCamDir.exists()) {
+      await pmCamDir.create(recursive: true);
+    }
+    final raw = await _channel.invokeMethod<dynamic>('readClipboardImage', {
+      'destDir': pmCamDir.path,
+    });
+    if (raw is! Map) return null;
+    final kind = raw['kind']?.toString() ?? '';
+    final paths = (raw['paths'] as List<dynamic>?)
+            ?.map((e) => e.toString())
+            .where((e) => e.isNotEmpty)
+            .toList() ??
+        const <String>[];
+    if (paths.isEmpty) return null;
+    return (kind: kind, paths: paths);
+  }
+
   /// Auto-saves a legacy `.pm` packaged lightplate to Android `Download/Photon Meteor/Lightplates/`.
   Future<String> savePresetToAndroidDownloads({
     required String fileName,

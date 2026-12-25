@@ -20,6 +20,7 @@ import '../services/library_store.dart';
 import '../services/photon_bridge.dart';
 import '../services/preset_store.dart';
 import '../services/storage_service.dart';
+import '../utils/camera_level_controller.dart';
 import '../widgets/camera_spectral_ribbon.dart';
 import '../widgets/glow_assets.dart';
 import '../widgets/lightplate_preview_card.dart';
@@ -66,6 +67,32 @@ enum _AfAeLockState {
 }
 
 class CameraPage extends StatefulWidget {
+  @visibleForTesting
+  static bool shouldShowPreviewBlackGate({
+    required bool enableNativeCamera,
+    required bool opening,
+    required int readyGeneration,
+    required int sessionGeneration,
+  }) =>
+      _CameraPageState.shouldShowPreviewBlackGate(
+        enableNativeCamera: enableNativeCamera,
+        opening: opening,
+        readyGeneration: readyGeneration,
+        sessionGeneration: sessionGeneration,
+      );
+
+  @visibleForTesting
+  static bool shouldAllowTelemetryFallback({
+    required bool opening,
+    required int readyGeneration,
+    required int sessionGeneration,
+  }) =>
+      _CameraPageState.shouldAllowTelemetryFallback(
+        opening: opening,
+        readyGeneration: readyGeneration,
+        sessionGeneration: sessionGeneration,
+      );
+
   const CameraPage({
     super.key,
     required this.latestItem,
@@ -143,6 +170,34 @@ class CameraPage extends StatefulWidget {
     return state == AppLifecycleState.paused || state == AppLifecycleState.hidden;
   }
 
+  /// Resolves Restore-stage input metering mode for a camera-captured photo.
+  /// Defaults to `InputMeteringMode.sceneAverage`, except when flash is enabled
+  /// while point/spot metering is active (tap/lock/split-AE), in which case it
+  /// preserves `InputMeteringMode.manual` (original exposure intensity).
+  /// Short-edge radius fraction for tap/lock AE metering (matches native `0.150`).
+  static const double kSpotAeRadiusFrac = 0.150;
+
+  /// Fixed logical-pixel radius for the AF focus indicator ring (unchanged).
+  static const double kAfRingRadius = 26.0;
+
+  /// Computes the UI metering range ring radius matching the native 0.150 short-edge radius.
+  @visibleForTesting
+  static double computeSpotAeRingRadius(Size previewSize) {
+    final shortSide = math.min(previewSize.width, previewSize.height);
+    return (shortSide * kSpotAeRadiusFrac).clamp(32.0, 120.0);
+  }
+
+  @visibleForTesting
+  static InputMeteringMode resolveCameraCaptureInputMeteringMode({
+    required bool capturedWithFlash,
+    required bool pointMeteringActive,
+  }) {
+    if (capturedWithFlash && pointMeteringActive) {
+      return InputMeteringMode.manual;
+    }
+    return InputMeteringMode.sceneAverage;
+  }
+
   @override
   State<CameraPage> createState() => _CameraPageState();
 }
@@ -199,6 +254,12 @@ class _CameraPageState extends State<CameraPage> with WidgetsBindingObserver, Ti
   Offset? _afNorm; // normalized [0..1, 0..1] inside preview
   Offset? _aeNorm; // normalized [0..1, 0..1] when split from AF
   bool _draggingAeRing = false;
+  bool _draggingAfRing = false;
+  final CameraLevelController _levelController = CameraLevelController();
+  final ValueNotifier<CameraLevelSnapshot> _levelNotifier =
+      ValueNotifier<CameraLevelSnapshot>(CameraLevelSnapshot.initial);
+  DateTime? _lastRecordAngleTapAt;
+  int _readyPreviewGeneration = -1;
   DateTime _lastSplitAeSend = DateTime.fromMillisecondsSinceEpoch(0);
 
   // Configurable sub-preview state (5-15 fps)
@@ -298,6 +359,8 @@ class _CameraPageState extends State<CameraPage> with WidgetsBindingObserver, Ti
     CameraBridge.instance.onAfAeUnlocked = _handleNativeAfAeUnlocked;
     CameraBridge.instance.onCaptureExposed = _handleNativeCaptureExposed;
     CameraBridge.instance.onOrientationChanged = _handleNativeOrientationChanged;
+    CameraBridge.instance.onGravityChanged = _handleNativeGravityChanged;
+    CameraBridge.instance.onPreviewFirstFrame = _handleNativePreviewFirstFrame;
     CameraBridge.instance.onExposureTelemetry = _handleNativeExposureTelemetry;
     CameraBridge.instance.onVolumeShutterRelease = _handleVolumeShutterRelease;
     CameraBridge.instance.onFlashStateChanged = _handleFlashStateChanged;
@@ -366,7 +429,12 @@ class _CameraPageState extends State<CameraPage> with WidgetsBindingObserver, Ti
     final mySeq = ++_openSeq;
     CameraBridge.instance.onExposureTelemetry = _handleNativeExposureTelemetry;
     final prevLensId = _session?.activeLensId;
-    setState(() => _opening = true);
+    _subPreviewImage?.dispose();
+    setState(() {
+      _opening = true;
+      _readyPreviewGeneration = -1;
+      _subPreviewImage = null;
+    });
     try {
       final customLenses = await CameraLensCalibrationStore.instance.load();
       await CameraBridge.instance.setCustomLenses(customLenses);
@@ -424,6 +492,7 @@ class _CameraPageState extends State<CameraPage> with WidgetsBindingObserver, Ti
     }
     _lightplateScrollCtrl.dispose();
     _handedAnim.dispose();
+    _levelNotifier.dispose();
     _screenFillAnim.removeListener(_onScreenFillAnimTick);
     _screenFillAnim.dispose();
     WidgetsBinding.instance.removeObserver(this);
@@ -437,6 +506,12 @@ class _CameraPageState extends State<CameraPage> with WidgetsBindingObserver, Ti
     }
     if (CameraBridge.instance.onOrientationChanged == _handleNativeOrientationChanged) {
       CameraBridge.instance.onOrientationChanged = null;
+    }
+    if (CameraBridge.instance.onGravityChanged == _handleNativeGravityChanged) {
+      CameraBridge.instance.onGravityChanged = null;
+    }
+    if (CameraBridge.instance.onPreviewFirstFrame == _handleNativePreviewFirstFrame) {
+      CameraBridge.instance.onPreviewFirstFrame = null;
     }
     if (CameraBridge.instance.onExposureTelemetry == _handleNativeExposureTelemetry) {
       CameraBridge.instance.onExposureTelemetry = null;
@@ -480,8 +555,38 @@ class _CameraPageState extends State<CameraPage> with WidgetsBindingObserver, Ti
     });
   }
 
+  /// Pure gate helper: keep black veil active whenever a camera open/lens-switch
+  /// transition is in progress OR the new session generation has not produced its first frame.
+  static bool shouldShowPreviewBlackGate({
+    required bool enableNativeCamera,
+    required bool opening,
+    required int readyGeneration,
+    required int sessionGeneration,
+  }) {
+    if (!enableNativeCamera) return false;
+    return opening || readyGeneration < sessionGeneration;
+  }
+
+  /// Pure helper: telemetry fallback must NEVER lift the black gate while `_opening` is true,
+  /// otherwise in-flight telemetry from the outgoing lens flashes the old frame during lens switch.
+  static bool shouldAllowTelemetryFallback({
+    required bool opening,
+    required int readyGeneration,
+    required int sessionGeneration,
+  }) {
+    return !opening && sessionGeneration > 0 && readyGeneration < sessionGeneration;
+  }
+
   void _handleNativeExposureTelemetry(int exposureNs, int iso) {
     if (!mounted) return;
+    final sessGen = _session?.sessionGeneration ?? 0;
+    if (shouldAllowTelemetryFallback(
+      opening: _opening,
+      readyGeneration: _readyPreviewGeneration,
+      sessionGeneration: sessGen,
+    )) {
+      setState(() => _readyPreviewGeneration = sessGen);
+    }
     // In single-manual mode, Shutter <-> ISO are mathematically locked from entry anchor;
     // ignore delayed in-flight native AE telemetry so UI updates at 0ms without jitter.
     if (_manualShutterNs != null || _manualIso != null) return;
@@ -1005,6 +1110,7 @@ class _CameraPageState extends State<CameraPage> with WidgetsBindingObserver, Ti
     int? deviceOrientationDeg,
     PixelBinningMode? pixelBinning,
     OutputColorSpace? outputColorSpace,
+    InputMeteringMode? inputMeteringMode,
   }) {
     var doc = EditDocument.defaults(
       pixelBinning: pixelBinning ?? PixelBinningMode.original,
@@ -1025,6 +1131,11 @@ class _CameraPageState extends State<CameraPage> with WidgetsBindingObserver, Ti
         print: preset.dynamicRangeStops != null
             ? doc.print.copyWith(dynamicRangeStops: preset.dynamicRangeStops)
             : doc.print,
+      );
+    }
+    if (inputMeteringMode != null) {
+      doc = doc.copyWith(
+        input: doc.input.copyWith(autoExposureMode: inputMeteringMode),
       );
     }
     // Apply aspect ratio crop relative to sensor orientation + physical device orientation
@@ -1070,7 +1181,12 @@ class _CameraPageState extends State<CameraPage> with WidgetsBindingObserver, Ti
     if (_screenFillLightActive || _screenFillAnim.value > 0.0) {
       unawaited(_endScreenFillLightIllumination(immediate: true));
     }
-    setState(() => _opening = true);
+    _subPreviewImage?.dispose();
+    setState(() {
+      _opening = true;
+      _readyPreviewGeneration = -1;
+      _subPreviewImage = null;
+    });
     try {
       final info = await CameraBridge.instance.switchLens(lens.id);
       if (!mounted) return;
@@ -1080,8 +1196,11 @@ class _CameraPageState extends State<CameraPage> with WidgetsBindingObserver, Ti
         _afAeState = _AfAeLockState.auto;
         _afNorm = null;
         _aeNorm = null;
+        _draggingAeRing = false;
+        _draggingAfRing = false;
         _flashState = CameraFlashState.off;
       });
+      _syncLevelContext();
       unawaited(_refreshActiveCalibSlot());
     } catch (_) {
       if (mounted) setState(() => _opening = false);
@@ -1238,6 +1357,7 @@ class _CameraPageState extends State<CameraPage> with WidgetsBindingObserver, Ti
         _afNorm = null;
         _aeNorm = null;
         _draggingAeRing = false;
+        _draggingAfRing = false;
       }
     });
     if ((state == CameraFlashState.ready || state == CameraFlashState.off) &&
@@ -1256,6 +1376,7 @@ class _CameraPageState extends State<CameraPage> with WidgetsBindingObserver, Ti
         _afNorm = null;
         _aeNorm = null;
         _draggingAeRing = false;
+        _draggingAfRing = false;
       });
       if (_screenFillLightActive || _screenFillAnim.value > 0.001) {
         unawaited(_endScreenFillLightIllumination());
@@ -1334,6 +1455,7 @@ class _CameraPageState extends State<CameraPage> with WidgetsBindingObserver, Ti
       _afNorm = Offset(nx, ny);
       _aeNorm = null;
       _draggingAeRing = false;
+      _draggingAfRing = false;
     });
     if (_useScreenFillLight) {
       unawaited(
@@ -1378,6 +1500,7 @@ class _CameraPageState extends State<CameraPage> with WidgetsBindingObserver, Ti
         _afNorm = null;
         _aeNorm = null;
         _draggingAeRing = false;
+        _draggingAfRing = false;
       });
       if (widget.enableNativeCamera && Platform.isAndroid) {
         unawaited(CameraBridge.instance.unlockAfAe());
@@ -1411,6 +1534,7 @@ class _CameraPageState extends State<CameraPage> with WidgetsBindingObserver, Ti
       _afNorm = Offset(nx, ny);
       _aeNorm = null;
       _draggingAeRing = false;
+      _draggingAfRing = false;
     });
     if (widget.enableNativeCamera && Platform.isAndroid) {
       final mapped = _boxNormToNativePoint(Offset(nx, ny), boxSize);
@@ -1418,45 +1542,155 @@ class _CameraPageState extends State<CameraPage> with WidgetsBindingObserver, Ti
     }
   }
 
+  void _syncLevelContext() {
+    final next = _levelController.updateContext(
+      isFrontCamera: _isFrontCamera,
+      previewAspect: _aspect.ratio,
+    );
+    _levelNotifier.value = next;
+  }
+
+  void _handleNativePreviewFirstFrame(int generation) {
+    if (!mounted) return;
+    if (generation > _readyPreviewGeneration) {
+      setState(() => _readyPreviewGeneration = generation);
+    }
+  }
+
+  void _handleNativeGravityChanged(double gx, double gy, double gz) {
+    if (!mounted) return;
+    _levelController.updateContext(
+      isFrontCamera: _isFrontCamera,
+      previewAspect: _aspect.ratio,
+    );
+    final next = _levelController.updateGravity(gx, gy, gz);
+    _levelNotifier.value = next;
+    if (next.shouldVibrate) {
+      HapticFeedback.selectionClick();
+    }
+  }
+
+  void _handleRecordAngleTap() {
+    final now = DateTime.now();
+    final isDoubleTap = _lastRecordAngleTapAt != null &&
+        now.difference(_lastRecordAngleTapAt!).inMilliseconds <= 320;
+    if (isDoubleTap && _levelController.hasRecordedAngle) {
+      _lastRecordAngleTapAt = null;
+      HapticFeedback.selectionClick();
+      _levelNotifier.value = _levelController.clearRecordedAngle();
+      return;
+    }
+    _lastRecordAngleTapAt = now;
+    _levelController.updateContext(
+      isFrontCamera: _isFrontCamera,
+      previewAspect: _aspect.ratio,
+    );
+    HapticFeedback.selectionClick();
+    _levelNotifier.value = _levelController.recordCurrentAngle();
+  }
+
   void _onPreviewPanStart(DragStartDetails details, Size boxSize) {
-    if (_manualShutterNs != null || _manualIso != null) return;
     if (_afAeState != _AfAeLockState.permanent || _afNorm == null) return;
-    final anchor = _aeNorm ?? _afNorm!;
-    final anchorPx = Offset(anchor.dx * boxSize.width, anchor.dy * boxSize.height);
-    if ((details.localPosition - anchorPx).distance <= 44.0) {
+    final hasAeRing = _manualShutterNs == null && _manualIso == null;
+    // Prioritize AE ring when AF and AE overlap at the tapped point.
+    if (hasAeRing) {
+      final aeAnchor = _aeNorm ?? _afNorm!;
+      final aeAnchorPx = Offset(aeAnchor.dx * boxSize.width, aeAnchor.dy * boxSize.height);
+      final aeDist = (details.localPosition - aeAnchorPx).distance;
+      final aeRangeRadius = CameraPage.computeSpotAeRingRadius(boxSize);
+      if (aeDist <= 44.0 || (aeDist - aeRangeRadius).abs() <= 20.0) {
+        HapticFeedback.selectionClick();
+        setState(() {
+          _draggingAeRing = true;
+          _draggingAfRing = false;
+          _aeNorm = aeAnchor;
+        });
+        return;
+      }
+    }
+    // Otherwise allow dragging the locked AF ring.
+    final afAnchor = _afNorm!;
+    final afAnchorPx = Offset(afAnchor.dx * boxSize.width, afAnchor.dy * boxSize.height);
+    final afDist = (details.localPosition - afAnchorPx).distance;
+    if (afDist <= 44.0) {
       HapticFeedback.selectionClick();
       setState(() {
-        _draggingAeRing = true;
-        _aeNorm = anchor;
+        _draggingAfRing = true;
+        _draggingAeRing = false;
       });
     }
   }
 
   void _onPreviewPanUpdate(DragUpdateDetails details, Size boxSize) {
-    if (!_draggingAeRing || _afAeState != _AfAeLockState.permanent) return;
+    if (_afAeState != _AfAeLockState.permanent) return;
     final nx = (details.localPosition.dx / boxSize.width).clamp(0.02, 0.98);
     final ny = (details.localPosition.dy / boxSize.height).clamp(0.02, 0.98);
+    if (_draggingAfRing) {
+      setState(() => _afNorm = Offset(nx, ny));
+      return;
+    }
+    if (!_draggingAeRing) return;
     setState(() => _aeNorm = Offset(nx, ny));
     if (_flashState != CameraFlashState.off) {
       // Defer split AF/AE flash measurement until drag finishes so torch doesn't strobe continuously.
       return;
     }
     final now = DateTime.now();
-    if (now.difference(_lastSplitAeSend).inMilliseconds >= 160) {
+    if (now.difference(_lastSplitAeSend).inMilliseconds >= 80) {
       _lastSplitAeSend = now;
       if (widget.enableNativeCamera && Platform.isAndroid) {
         final mapped = _boxNormToNativePoint(Offset(nx, ny), boxSize);
-        unawaited(CameraBridge.instance.setSplitAeRegion(mapped.dx, mapped.dy));
+        unawaited(CameraBridge.instance.setSplitAeRegion(mapped.dx, mapped.dy, dragging: true));
       }
     }
   }
 
   void _onPreviewPanEnd(DragEndDetails details, Size boxSize) {
-    if (!_draggingAeRing) return;
+    if (!_draggingAeRing && !_draggingAfRing) return;
     _lastPreviewBoxSize = boxSize;
+    final wasDraggingAf = _draggingAfRing;
     final ae = _aeNorm;
     final af = _afNorm;
-    setState(() => _draggingAeRing = false);
+    setState(() {
+      _draggingAeRing = false;
+      _draggingAfRing = false;
+    });
+    if (wasDraggingAf) {
+      if (af == null) return;
+      final mappedAf = _boxNormToNativePoint(af, boxSize);
+      if (_flashState != CameraFlashState.off) {
+        final mappedAe = ae != null ? _boxNormToNativePoint(ae, boxSize) : mappedAf;
+        if (_useScreenFillLight) {
+          unawaited(
+            _startScreenFillPrepare(
+              afNx: mappedAf.dx,
+              afNy: mappedAf.dy,
+              aeNx: mappedAe.dx,
+              aeNy: mappedAe.dy,
+              triggerAf: true,
+            ),
+          );
+          return;
+        }
+        setState(() => _flashState = CameraFlashState.preparing);
+        if (widget.enableNativeCamera && Platform.isAndroid) {
+          unawaited(
+            CameraBridge.instance.startFlashPrepare(
+              afNx: mappedAf.dx,
+              afNy: mappedAf.dy,
+              aeNx: mappedAe.dx,
+              aeNy: mappedAe.dy,
+              triggerAf: true,
+            ),
+          );
+        }
+        return;
+      }
+      if (widget.enableNativeCamera && Platform.isAndroid) {
+        unawaited(CameraBridge.instance.setSplitAfRegion(mappedAf.dx, mappedAf.dy));
+      }
+      return;
+    }
     if (_flashState != CameraFlashState.off && ae != null) {
       final mappedAe = _boxNormToNativePoint(ae, boxSize);
       final mappedAf = af != null ? _boxNormToNativePoint(af, boxSize) : null;
@@ -1488,7 +1722,7 @@ class _CameraPageState extends State<CameraPage> with WidgetsBindingObserver, Ti
     }
     if (ae != null && widget.enableNativeCamera && Platform.isAndroid) {
       final mappedAe = _boxNormToNativePoint(ae, boxSize);
-      unawaited(CameraBridge.instance.setSplitAeRegion(mappedAe.dx, mappedAe.dy));
+      unawaited(CameraBridge.instance.setSplitAeRegion(mappedAe.dx, mappedAe.dy, dragging: false));
     }
   }
 
@@ -1540,6 +1774,7 @@ class _CameraPageState extends State<CameraPage> with WidgetsBindingObserver, Ti
       final snapHdrEnabled = _hdrEnabled;
       final snapHdrStops = _hdrExtendStops.clamp(1, 10);
       final snapCapturedWithFlash = _flashState != CameraFlashState.off;
+      final snapPointMeteringActive = _afAeState != _AfAeLockState.auto;
 
       final cap = await CameraBridge.instance.capturePhoto(
         includeGps: snapExportSettings.keepGps,
@@ -1552,8 +1787,13 @@ class _CameraPageState extends State<CameraPage> with WidgetsBindingObserver, Ti
       ExportQueueService.instance.setCaptureInProgress(false);
       if (mounted) setState(() => _capturing = false);
 
+      final snapInputMeteringMode = CameraPage.resolveCameraCaptureInputMeteringMode(
+        capturedWithFlash: snapCapturedWithFlash,
+        pointMeteringActive: snapPointMeteringActive,
+      );
       final snapBaseDoc = _buildDocumentForCurrentSelection(
         deviceOrientationDeg: cap.deviceOrientation,
+        inputMeteringMode: snapInputMeteringMode,
       );
 
       // Finalize RAW inspection, preview-matching calibration, library save, and export asynchronously
@@ -1650,13 +1890,28 @@ class _CameraPageState extends State<CameraPage> with WidgetsBindingObserver, Ti
               exposureProducts: cap.hdrFrameExposureProducts.length == cap.hdrFramePaths.length
                   ? cap.hdrFrameExposureProducts
                   : null,
+              dynamicWhiteLevels: cap.hdrDynamicWhiteLevels.length == cap.hdrFramePaths.length
+                  ? cap.hdrDynamicWhiteLevels
+                  : null,
+              noiseProfiles: cap.hdrNoiseProfiles.length == cap.hdrFramePaths.length
+                  ? cap.hdrNoiseProfiles
+                  : null,
+              oisShiftsPx: cap.hdrOisShiftsPx.length == cap.hdrFramePaths.length
+                  ? cap.hdrOisShiftsPx
+                  : null,
+              rollingShutterSkewNs: cap.hdrRollingShutterSkewNs.length == cap.hdrFramePaths.length
+                  ? cap.hdrRollingShutterSkewNs
+                  : null,
             );
             final mergedFrames = (mergeRes['merged_frames'] as num?)?.toInt() ?? 0;
             mergedMultiFrameOk = mergeRes['ok'] == true && mergedFrames > 1;
             debugPrint(
-              '[PhotonHDR] merge ok=${mergeRes['ok']} merged=$mergedFrames/${mergeRes['input_frames']} '
+              '[PhotonHDR] lens=$activeLensId ${mergeRes['width']}x${mergeRes['height']} '
+              'ok=${mergeRes['ok']} merged=$mergedFrames/${mergeRes['input_frames']} '
               'dropped=${mergeRes['dropped_frames']} headroom=${mergeRes['headroom_stops']} '
-              'timing=${mergeRes['elapsed_ms']}ms(dec=${mergeRes['decode_ms']},aln=${mergeRes['align_ms']},fus=${mergeRes['fusion_ms']},enc=${mergeRes['encode_ms']}) '
+              'gm=${mergeRes['gain_map_applied']}(max=${mergeRes['gain_map_max']},cap=${mergeRes['gain_map_cap']},${mergeRes['gain_map_ms']}ms) '
+              'timing=${mergeRes['elapsed_ms']}ms(dec=${mergeRes['decode_ms']},lky=${mergeRes['lucky_ref_ms']},aln=${mergeRes['align_ms']},fus=${mergeRes['fusion_ms']},roi=${mergeRes['hl_roi_count']}/${mergeRes['hl_roi_ms']}ms,enc=${mergeRes['encode_ms']}) '
+              'tile=${mergeRes['tile_size']} smooth=${mergeRes['use_smooth']} stream=${mergeRes['stream_mode']} '
               'err=${mergeRes['error']}',
             );
           } catch (e) {
@@ -1666,11 +1921,14 @@ class _CameraPageState extends State<CameraPage> with WidgetsBindingObserver, Ti
             // Upgrade MediaStore ONLY when multi-frame merge genuinely succeeded (>1 frame).
             if (cap.uri.isNotEmpty && cap.uri != cap.readablePath) {
               if (mergedMultiFrameOk) {
+                final syncSw = Stopwatch()..start();
                 final synced = await CameraBridge.instance.syncMergedDngToMediaStore(
                   uri: cap.uri,
                   srcPath: cap.readablePath,
                   captureTimestampMs: nowMs,
                 );
+                syncSw.stop();
+                debugPrint('[PhotonHDR] lens=$activeLensId mediaSync=$synced sync_ms=${syncSw.elapsedMilliseconds}');
                 if (synced) {
                   await StorageService.instance.invalidateCachedUri(cap.uri);
                   queuedItem = queuedItem.copyWith(sourcePath: cap.uri);
@@ -1712,7 +1970,8 @@ class _CameraPageState extends State<CameraPage> with WidgetsBindingObserver, Ti
             final mergedFrames = (mergeRes['merged_frames'] as num?)?.toInt() ?? 0;
             mergedJpegHdrOk = mergeRes['ok'] == true && mergedFrames > 1;
             debugPrint(
-              '[PhotonHDR-JPEG] merge ok=${mergeRes['ok']} merged=$mergedFrames/${mergeRes['input_frames']} '
+              '[PhotonHDR-JPEG] lens=$activeLensId ${mergeRes['width']}x${mergeRes['height']} '
+              'ok=${mergeRes['ok']} merged=$mergedFrames/${mergeRes['input_frames']} '
               'dropped=${mergeRes['dropped_frames']} headroom=${mergeRes['headroom_stops']} '
               'timing=${mergeRes['elapsed_ms']}ms(dec=${mergeRes['decode_ms']},aln=${mergeRes['align_ms']},fus=${mergeRes['fusion_ms']},enc=${mergeRes['encode_ms']}) '
               'err=${mergeRes['error']}',
@@ -2693,16 +2952,31 @@ class _CameraPageState extends State<CameraPage> with WidgetsBindingObserver, Ti
                                 )
                               : const ColoredBox(color: Colors.black)))
                       : (_session != null && _session!.textureId >= 0
-                          ? FittedBox(
-                              fit: BoxFit.cover,
-                              clipBehavior: Clip.hardEdge,
-                              child: SizedBox(
-                                width: _session!.previewWidth.toDouble(),
-                                height: _session!.previewHeight.toDouble(),
-                                // Android Camera2 HAL SurfaceTexture already mirrors LENS_FACING_FRONT natively;
-                                // do not double-flip Texture in Flutter.
-                                child: Texture(textureId: _session!.textureId),
-                              ),
+                          ? Stack(
+                              fit: StackFit.expand,
+                              children: [
+                                FittedBox(
+                                  fit: BoxFit.cover,
+                                  clipBehavior: Clip.hardEdge,
+                                  child: SizedBox(
+                                    width: _session!.previewWidth.toDouble(),
+                                    height: _session!.previewHeight.toDouble(),
+                                    // Android Camera2 HAL SurfaceTexture already mirrors LENS_FACING_FRONT natively;
+                                    // do not double-flip Texture in Flutter.
+                                    child: Texture(textureId: _session!.textureId),
+                                  ),
+                                ),
+                                if (shouldShowPreviewBlackGate(
+                                  enableNativeCamera: widget.enableNativeCamera,
+                                  opening: _opening,
+                                  readyGeneration: _readyPreviewGeneration,
+                                  sessionGeneration: _session!.sessionGeneration,
+                                ))
+                                  const ColoredBox(
+                                    key: ValueKey<String>('camera_preview_black_gate'),
+                                    color: Colors.black,
+                                  ),
+                              ],
                             )
                           : (_cameraError != null
                               ? Center(
@@ -2733,6 +3007,21 @@ class _CameraPageState extends State<CameraPage> with WidgetsBindingObserver, Ti
                       ),
                     ),
                   ),
+                // Horizon level line (clipped to outer 20% left/right strips outside central 60% rectangle)
+                IgnorePointer(
+                  child: ValueListenableBuilder<CameraLevelSnapshot>(
+                    valueListenable: _levelNotifier,
+                    builder: (context, levelSnap, _) => CustomPaint(
+                      key: const ValueKey<String>('camera_horizon_level_overlay'),
+                      painter: _CameraHorizonLevelPainter(
+                        snapshot: levelSnap,
+                        defaultLineColor: theme.scaffoldBackgroundColor,
+                        isDark: theme.brightness == Brightness.dark,
+                      ),
+                    ),
+                  ),
+                ),
+
                 GestureDetector(
                   key: const ValueKey<String>('camera_preview_gesture_layer'),
                   behavior: HitTestBehavior.translucent,
@@ -2750,6 +3039,8 @@ class _CameraPageState extends State<CameraPage> with WidgetsBindingObserver, Ti
                       afNorm: _afNorm,
                       aeNorm: _aeNorm,
                       draggingAe: _draggingAeRing,
+                      draggingAf: _draggingAfRing,
+                      showAeRing: _manualShutterNs == null && _manualIso == null,
                     ),
                   ),
                 ),
@@ -2759,6 +3050,18 @@ class _CameraPageState extends State<CameraPage> with WidgetsBindingObserver, Ti
                   IgnorePointer(
                     child: ColoredBox(color: Colors.black.withValues(alpha: 0.45)),
                   ),
+
+                // Bottom-left & bottom-right Record Angle (+) tabs strictly underneath lens dock
+                // (front camera tab occludes one side when present; both show if no front camera).
+                ValueListenableBuilder<CameraLevelSnapshot>(
+                  valueListenable: _levelNotifier,
+                  builder: (context, levelSnap, _) => CameraRecordAngleDockOverlay(
+                    lenses: lenses,
+                    previewWidth: boxW,
+                    active: levelSnap.hasRecordedAngle,
+                    onTap: _handleRecordAngleTap,
+                  ),
+                ),
 
                 // Edge-docked solid lens zoom tabs along bottom preview edge
                 // (rear lenses centered; front lens/group slides between bottom-right & bottom-left with handedness)
@@ -2832,13 +3135,73 @@ class _CameraPageState extends State<CameraPage> with WidgetsBindingObserver, Ti
             return Column(
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
-                // 1. Main preview pinned near top edge inside fixed 3:4 height slot
+                // 1. Main preview pinned near top edge inside fixed 3:4 height slot,
+                // with left/right screen-edge horizon LED grooves aligned to the preview edges.
                 Padding(
-                  padding: const EdgeInsets.fromLTRB(hPad, 4, hPad, 6),
+                  padding: const EdgeInsets.fromLTRB(0, 4, 0, 6),
                   child: SizedBox(
                     key: const ValueKey<String>('camera_main_preview_slot'),
                     height: fixed3x4Height,
-                    child: _buildPreviewBox(theme, previewW, previewH),
+                    child: Stack(
+                      clipBehavior: Clip.none,
+                      children: [
+                        Padding(
+                          padding: const EdgeInsets.symmetric(horizontal: hPad),
+                          child: _buildPreviewBox(theme, previewW, previewH),
+                        ),
+                        ValueListenableBuilder<CameraLevelSnapshot>(
+                          valueListenable: _levelNotifier,
+                          builder: (context, levelSnap, _) {
+                            const dotSize = 5.4;
+                            final previewLeft = (totalW - previewW) * 0.5;
+                            final previewTop = (fixed3x4Height - previewH) * 0.5;
+                            final leftCenterX = (previewLeft - hPad * 0.5).clamp(dotSize * 0.5, totalW - dotSize * 0.5);
+                            final rightCenterX = (previewLeft + previewW + hPad * 0.5).clamp(dotSize * 0.5, totalW - dotSize * 0.5);
+                            final leftCenterY = previewTop + previewH * levelSnap.leftLedNormY;
+                            final rightCenterY = previewTop + previewH * levelSnap.rightLedNormY;
+                            final offLedColor = isDark
+                                ? Colors.black.withValues(alpha: 0.50)
+                                : Colors.black.withValues(alpha: 0.22);
+                            Widget buildEdgeLed(Key key, CameraLevelLedColor color) {
+                              final active = color != CameraLevelLedColor.off;
+                              final isRed = color == CameraLevelLedColor.red;
+                              return _RadiantLedDot(
+                                key: key,
+                                active: active,
+                                glowColor: isRed ? const Color(0xFFFF3B30) : const Color(0xFF00E676),
+                                coreColor: isRed ? const Color(0xFFFFD4D0) : const Color(0xFFB4FFD8),
+                                offColor: offLedColor,
+                                isDark: isDark,
+                              );
+                            }
+
+                            return IgnorePointer(
+                              child: Stack(
+                                clipBehavior: Clip.none,
+                                children: [
+                                  Positioned(
+                                    left: leftCenterX - dotSize * 0.5,
+                                    top: leftCenterY - dotSize * 0.5,
+                                    child: buildEdgeLed(
+                                      ValueKey<String>('camera_level_led_left_${levelSnap.leftLed.name}'),
+                                      levelSnap.leftLed,
+                                    ),
+                                  ),
+                                  Positioned(
+                                    left: rightCenterX - dotSize * 0.5,
+                                    top: rightCenterY - dotSize * 0.5,
+                                    child: buildEdgeLed(
+                                      ValueKey<String>('camera_level_led_right_${levelSnap.rightLed.name}'),
+                                      levelSnap.rightLed,
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            );
+                          },
+                        ),
+                      ],
+                    ),
                   ),
                 ),
 
@@ -3162,15 +3525,27 @@ class _CameraPageState extends State<CameraPage> with WidgetsBindingObserver, Ti
                                               ),
                                               child: ClipRRect(
                                                 borderRadius: BorderRadius.circular(8),
-                                                child: FittedBox(
-                                                  fit: BoxFit.cover,
-                                                  clipBehavior: Clip.hardEdge,
-                                                  child: SizedBox(
-                                                    width: _session!.previewWidth.toDouble(),
-                                                    height: _session!.previewHeight.toDouble(),
-                                                    // Android Camera2 HAL SurfaceTexture already mirrors front camera natively.
-                                                    child: Texture(textureId: _session!.textureId),
-                                                  ),
+                                                child: Stack(
+                                                  fit: StackFit.expand,
+                                                  children: [
+                                                    FittedBox(
+                                                      fit: BoxFit.cover,
+                                                      clipBehavior: Clip.hardEdge,
+                                                      child: SizedBox(
+                                                        width: _session!.previewWidth.toDouble(),
+                                                        height: _session!.previewHeight.toDouble(),
+                                                        // Android Camera2 HAL SurfaceTexture already mirrors front camera natively.
+                                                        child: Texture(textureId: _session!.textureId),
+                                                      ),
+                                                    ),
+                                                    if (shouldShowPreviewBlackGate(
+                                                      enableNativeCamera: widget.enableNativeCamera,
+                                                      opening: _opening,
+                                                      readyGeneration: _readyPreviewGeneration,
+                                                      sessionGeneration: _session!.sessionGeneration,
+                                                    ))
+                                                      const ColoredBox(color: Colors.black),
+                                                  ],
                                                 ),
                                               ),
                                             )
@@ -3459,21 +3834,40 @@ class _AfAeOverlayPainter extends CustomPainter {
     required this.afNorm,
     required this.aeNorm,
     required this.draggingAe,
+    this.draggingAf = false,
+    this.showAeRing = true,
   });
 
   final _AfAeLockState state;
   final Offset? afNorm;
   final Offset? aeNorm;
   final bool draggingAe;
+  final bool draggingAf;
+  final bool showAeRing;
+
+  void _drawDashedCircle(Canvas canvas, Offset center, double radius, Paint paint) {
+    const segments = 32;
+    const step = (math.pi * 2.0) / segments;
+    const sweep = step * 0.56;
+    final rect = Rect.fromCircle(center: center, radius: radius);
+    for (var i = 0; i < segments; i++) {
+      canvas.drawArc(rect, i * step, sweep, false, paint);
+    }
+  }
 
   @override
   void paint(Canvas canvas, Size size) {
     if (state == _AfAeLockState.auto || afNorm == null) return;
+    canvas.save();
+    canvas.clipRect(Offset.zero & size);
+
     final afPt = Offset(afNorm!.dx * size.width, afNorm!.dy * size.height);
     final isPermanent = state == _AfAeLockState.permanent;
+    final isSplitAe = isPermanent && aeNorm != null;
+    final aeRangeRadius = CameraPage.computeSpotAeRingRadius(size);
 
-    // Draw connecting dashed line when AE is split from AF
-    if (isPermanent && aeNorm != null) {
+    // Draw connecting line when AE is split from AF
+    if (showAeRing && isSplitAe) {
       final aePt = Offset(aeNorm!.dx * size.width, aeNorm!.dy * size.height);
       if ((aePt - afPt).distance > 18) {
         final linePaint = Paint()
@@ -3484,8 +3878,10 @@ class _AfAeOverlayPainter extends CustomPainter {
       }
     }
 
-    // AF lock ring (amber/gold when permanently locked, crisp white when temporary tap lock)
-    final afColor = isPermanent ? const Color(0xFFFFC107) : const Color(0xF0FFFFFF);
+    // AF focus ring (unchanged 26dp size; represents focus point only)
+    final afColor = draggingAf
+        ? const Color(0xFF40E0D0)
+        : (isPermanent ? const Color(0xFFFFC107) : const Color(0xF0FFFFFF));
     final afOutline = Paint()
       ..color = const Color(0x99000000)
       ..strokeWidth = 3.2
@@ -3495,41 +3891,54 @@ class _AfAeOverlayPainter extends CustomPainter {
       ..strokeWidth = 1.8
       ..style = PaintingStyle.stroke;
 
-    const afRadius = 26.0;
+    const afRadius = CameraPage.kAfRingRadius;
     canvas.drawCircle(afPt, afRadius, afOutline);
     canvas.drawCircle(afPt, afRadius, afStroke);
     if (isPermanent) {
-      // Inner lock ring indicating permanent lock
+      // Inner lock ring indicating permanent AF lock
       canvas.drawCircle(afPt, afRadius - 6.0, afStroke..strokeWidth = 1.1);
     }
 
-    // Separate AE metering circle when dragged away from AF lock circle
-    if (isPermanent && aeNorm != null) {
-      final aePt = Offset(aeNorm!.dx * size.width, aeNorm!.dy * size.height);
-      final aeColor = draggingAe ? const Color(0xFF40E0D0) : const Color(0xFFFFD54F);
-      const aeRadius = 20.0;
-      canvas.drawCircle(aePt, aeRadius, afOutline);
-      canvas.drawCircle(
-        aePt,
-        aeRadius,
-        Paint()
-          ..color = aeColor
-          ..strokeWidth = 1.8
-          ..style = PaintingStyle.stroke,
-      );
-      // Small sun ticks around AE ring
-      final tickPaint = Paint()
+    // AE metering range ring (shown both in merged tap/lock mode and split-AE mode)
+    if (showAeRing) {
+      final aePt = isSplitAe
+          ? Offset(aeNorm!.dx * size.width, aeNorm!.dy * size.height)
+          : afPt;
+      final aeColor = draggingAe
+          ? const Color(0xFF40E0D0)
+          : (isPermanent ? const Color(0xE6FFD54F) : const Color(0xD8FFFFFF));
+      final aeOutline = Paint()
+        ..color = const Color(0x77000000)
+        ..strokeWidth = isSplitAe ? 3.0 : 2.6
+        ..style = PaintingStyle.stroke;
+      final aeStroke = Paint()
         ..color = aeColor
-        ..strokeWidth = 1.5
-        ..strokeCap = StrokeCap.round;
-      for (var i = 0; i < 8; i++) {
-        final ang = i * (math.pi / 4.0);
-        final p1 = aePt + Offset(math.cos(ang) * 7.5, math.sin(ang) * 7.5);
-        final p2 = aePt + Offset(math.cos(ang) * 11.5, math.sin(ang) * 11.5);
-        canvas.drawLine(p1, p2, tickPaint);
+        ..strokeWidth = isSplitAe ? 1.6 : 1.3
+        ..style = PaintingStyle.stroke;
+
+      if (isSplitAe) {
+        // Split AE ring: full metering-range circle + center sun anchor
+        canvas.drawCircle(aePt, aeRangeRadius, aeOutline);
+        canvas.drawCircle(aePt, aeRangeRadius, aeStroke);
+        final tickPaint = Paint()
+          ..color = aeColor
+          ..strokeWidth = 1.5
+          ..strokeCap = StrokeCap.round;
+        for (var i = 0; i < 8; i++) {
+          final ang = i * (math.pi / 4.0);
+          final p1 = aePt + Offset(math.cos(ang) * 7.5, math.sin(ang) * 7.5);
+          final p2 = aePt + Offset(math.cos(ang) * 11.5, math.sin(ang) * 11.5);
+          canvas.drawLine(p1, p2, tickPaint);
+        }
+        canvas.drawCircle(aePt, 4.0, Paint()..color = aeColor);
+      } else {
+        // Merged tap / long-press lock: outer dashed metering-range ring concentric with AF ring
+        _drawDashedCircle(canvas, aePt, aeRangeRadius, aeOutline);
+        _drawDashedCircle(canvas, aePt, aeRangeRadius, aeStroke);
       }
-      canvas.drawCircle(aePt, 4.0, Paint()..color = aeColor);
     }
+
+    canvas.restore();
   }
 
   @override
@@ -3537,7 +3946,9 @@ class _AfAeOverlayPainter extends CustomPainter {
       oldDelegate.state != state ||
       oldDelegate.afNorm != afNorm ||
       oldDelegate.aeNorm != aeNorm ||
-      oldDelegate.draggingAe != draggingAe;
+      oldDelegate.draggingAe != draggingAe ||
+      oldDelegate.draggingAf != draggingAf ||
+      oldDelegate.showAeRing != showAeRing;
 }
 
 /// Industrial tactile rounded-square shutter button modeled after `TactileRulerSlider`:
@@ -4523,4 +4934,270 @@ class _EdgeDockedLensTabPainter extends CustomPainter {
       oldDelegate.filletRadius != filletRadius ||
       oldDelegate.cornerRadius != cornerRadius ||
       oldDelegate.dockMode != dockMode;
+}
+
+
+/// Paints the camera horizon level line strictly in the outer 20% left/right
+/// margins by clipping out a central aspect-matched rectangle (60% side length).
+class _CameraHorizonLevelPainter extends CustomPainter {
+  const _CameraHorizonLevelPainter({
+    required this.snapshot,
+    required this.defaultLineColor,
+    required this.isDark,
+  });
+
+  final CameraLevelSnapshot snapshot;
+  final Color defaultLineColor;
+  final bool isDark;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    if (!snapshot.showHorizonLine || size.width <= 0 || size.height <= 0) return;
+
+    canvas.save();
+    // Occlude central 60% aspect-matched rectangle so the line is visible
+    // only in the outer 20% strips on each side.
+    final fullRect = Offset.zero & size;
+    final centerRect = Rect.fromCenter(
+      center: Offset(size.width * 0.5, size.height * 0.5),
+      width: size.width * 0.6,
+      height: size.height * 0.6,
+    );
+    final maskPath = Path()
+      ..fillType = PathFillType.evenOdd
+      ..addRect(fullRect)
+      ..addRect(centerRect);
+    canvas.clipPath(maskPath);
+
+    final centerY = size.height * CameraLevelController.pitchToNormY(snapshot.pitchDeg);
+    final center = Offset(size.width * 0.5, centerY);
+    final rad = snapshot.rollDeg * (math.pi / 180.0);
+    final dir = Offset(math.cos(rad), math.sin(rad));
+    final halfSpan = math.sqrt(size.width * size.width + size.height * size.height);
+    final p1 = center - dir * halfSpan;
+    final p2 = center + dir * halfSpan;
+
+    final outlineColor = snapshot.horizonLineGreen
+        ? Colors.black.withValues(alpha: 0.45)
+        : (isDark
+            ? Colors.white.withValues(alpha: 0.22)
+            : Colors.black.withValues(alpha: 0.24));
+    final shadowPaint = Paint()
+      ..color = outlineColor
+      ..strokeWidth = 3.0
+      ..strokeCap = StrokeCap.round
+      ..style = PaintingStyle.stroke;
+    final linePaint = Paint()
+      ..color = snapshot.horizonLineGreen
+          ? const Color(0xFF00E676)
+          : defaultLineColor
+      ..strokeWidth = 1.6
+      ..strokeCap = StrokeCap.round
+      ..style = PaintingStyle.stroke;
+
+    canvas.drawLine(p1, p2, shadowPaint);
+    canvas.drawLine(p1, p2, linePaint);
+    canvas.restore();
+  }
+
+  @override
+  bool shouldRepaint(covariant _CameraHorizonLevelPainter oldDelegate) =>
+      oldDelegate.snapshot.showHorizonLine != snapshot.showHorizonLine ||
+      oldDelegate.snapshot.horizonLineGreen != snapshot.horizonLineGreen ||
+      oldDelegate.defaultLineColor != defaultLineColor ||
+      oldDelegate.isDark != isDark ||
+      (oldDelegate.snapshot.pitchDeg - snapshot.pitchDeg).abs() > 1e-3 ||
+      (oldDelegate.snapshot.rollDeg - snapshot.rollDeg).abs() > 1e-3;
+}
+
+/// Bottom-left and bottom-right "Record Angle" (+) corner tabs styled identically
+/// to the lens zoom dock and rendered strictly underneath `CameraLensDockOverlay`.
+class CameraRecordAngleDockOverlay extends StatelessWidget {
+  const CameraRecordAngleDockOverlay({
+    super.key,
+    required this.lenses,
+    required this.previewWidth,
+    required this.active,
+    required this.onTap,
+  });
+
+  final List<CameraLensInfo> lenses;
+  final double previewWidth;
+  final bool active;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final isDark = theme.brightness == Brightness.dark;
+    final shellColor = theme.scaffoldBackgroundColor;
+    final bezelBorderColor = theme.dividerColor.withValues(alpha: isDark ? 0.65 : 0.78);
+    final paramMatchedFill = Color.alphaBlend(
+      theme.colorScheme.surfaceContainerHigh.withValues(alpha: 0.72),
+      theme.scaffoldBackgroundColor,
+    );
+    final paramMatchedBorder = theme.dividerColor;
+    final iconColor = active
+        ? theme.colorScheme.onSurface
+        : theme.colorScheme.onSurface.withValues(alpha: 0.78);
+    final offLedColor = isDark
+        ? Colors.black.withValues(alpha: 0.50)
+        : Colors.black.withValues(alpha: 0.22);
+
+    // Match exact button sizing formula from CameraLensDockOverlay.
+    const double targetBtn = 38.0;
+    const double minBtn = 28.0;
+    const double gap = 4.0;
+    const double padH = 5.0;
+    const double padTop = 5.0;
+    const double padBot = 4.0;
+    const double rFillet = 9.0;
+    const double rTop = 9.0;
+    const double minGroupGap = 6.0;
+
+    final backLenses = lenses.where((l) => !l.isFront).toList();
+    final frontLenses = lenses.where((l) => l.isFront).toList();
+    final showBack =
+        backLenses.length > 1 || (backLenses.isNotEmpty && frontLenses.isNotEmpty);
+    final showFront = frontLenses.isNotEmpty;
+
+    double btnSize = targetBtn;
+    if (showBack && showFront) {
+      final totalCount = backLenses.length + frontLenses.length;
+      final fixedOverhead = (padH * 4) +
+          math.max(0, backLenses.length - 1) * gap +
+          math.max(0, frontLenses.length - 1) * gap +
+          rFillet * 3 +
+          minGroupGap +
+          6.0;
+      final maxFitBtn = (previewWidth - fixedOverhead) / totalCount;
+      if (maxFitBtn < btnSize) {
+        btnSize = maxFitBtn.clamp(minBtn, targetBtn);
+      }
+    } else if (showBack || showFront) {
+      final count = showBack ? backLenses.length : frontLenses.length;
+      final fixedOverhead =
+          padH * 2 + math.max(0, count - 1) * gap + rFillet * 2 + 8.0;
+      final maxFitBtn = (previewWidth - fixedOverhead) / math.max(1, count);
+      if (maxFitBtn < btnSize) {
+        btnSize = maxFitBtn.clamp(minBtn, targetBtn);
+      }
+    }
+
+    final double tabH = padTop + btnSize + padBot;
+    final double bodyW = padH * 2 + btnSize;
+    final double totalW = bodyW + rFillet;
+
+    Widget buildButton(String side) {
+      return GestureDetector(
+        key: ValueKey<String>('camera_record_angle_btn_$side'),
+        behavior: HitTestBehavior.opaque,
+        onTap: onTap,
+        child: Container(
+          width: btnSize,
+          height: btnSize,
+          decoration: BoxDecoration(
+            color: paramMatchedFill,
+            borderRadius: BorderRadius.circular(6),
+            border: Border.all(color: paramMatchedBorder, width: 1.0),
+          ),
+          child: Stack(
+            clipBehavior: Clip.none,
+            children: [
+              Positioned(
+                top: (btnSize * 0.14).clamp(4.0, 6.0),
+                left: 0,
+                right: 0,
+                child: Center(
+                  child: _RadiantLedDot(
+                    key: ValueKey<String>(
+                      active
+                          ? 'camera_record_angle_led_on_$side'
+                          : 'camera_record_angle_led_off_$side',
+                    ),
+                    active: active,
+                    glowColor: const Color(0xFF00E676),
+                    coreColor: const Color(0xFFB4FFD8),
+                    offColor: offLedColor,
+                    isDark: isDark,
+                  ),
+                ),
+              ),
+              Positioned(
+                top: btnSize * 0.34,
+                left: 2,
+                right: 2,
+                bottom: 2,
+                child: Center(
+                  child: Icon(
+                    Icons.add,
+                    size: 16.0,
+                    color: iconColor,
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ),
+      );
+    }
+
+    return ClipRect(
+      child: Stack(
+        fit: StackFit.expand,
+        children: [
+          Positioned(
+            key: const ValueKey<String>('camera_record_angle_dock_left'),
+            left: 0,
+            bottom: 0,
+            width: totalW,
+            height: tabH + rFillet,
+            child: CustomPaint(
+              painter: _EdgeDockedLensTabPainter(
+                fillColor: shellColor,
+                borderColor: bezelBorderColor,
+                filletRadius: rFillet,
+                cornerRadius: rTop,
+                dockMode: _EdgeDockedTabMode.leftCorner,
+              ),
+              child: Padding(
+                padding: const EdgeInsets.fromLTRB(
+                  padH,
+                  rFillet + padTop,
+                  rFillet + padH,
+                  padBot,
+                ),
+                child: buildButton('left'),
+              ),
+            ),
+          ),
+          Positioned(
+            key: const ValueKey<String>('camera_record_angle_dock_right'),
+            right: 0,
+            bottom: 0,
+            width: totalW,
+            height: tabH + rFillet,
+            child: CustomPaint(
+              painter: _EdgeDockedLensTabPainter(
+                fillColor: shellColor,
+                borderColor: bezelBorderColor,
+                filletRadius: rFillet,
+                cornerRadius: rTop,
+                dockMode: _EdgeDockedTabMode.rightCorner,
+              ),
+              child: Padding(
+                padding: const EdgeInsets.fromLTRB(
+                  rFillet + padH,
+                  rFillet + padTop,
+                  padH,
+                  padBot,
+                ),
+                child: buildButton('right'),
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
 }

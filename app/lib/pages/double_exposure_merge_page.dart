@@ -12,6 +12,7 @@ import 'package:path_provider/path_provider.dart';
 import '../l10n/app_localizations.dart';
 import '../models/edit_document.dart';
 import '../services/app_settings_store.dart';
+import '../services/export_queue_service.dart';
 import '../services/library_store.dart';
 import '../services/photon_bridge.dart';
 import '../services/storage_service.dart';
@@ -182,6 +183,7 @@ class _DoubleExposureMergePageState extends State<DoubleExposureMergePage> {
   void initState() {
     super.initState();
     if (widget.enableNativeBridge) {
+      ExportQueueService.instance.enterInteractiveSession();
       unawaited(_initSession());
     } else {
       _loading = false;
@@ -190,6 +192,9 @@ class _DoubleExposureMergePageState extends State<DoubleExposureMergePage> {
 
   @override
   void dispose() {
+    if (widget.enableNativeBridge) {
+      ExportQueueService.instance.leaveInteractiveSession();
+    }
     _previewImage?.dispose();
     _previewImage = null;
     if (widget.enableNativeBridge) {

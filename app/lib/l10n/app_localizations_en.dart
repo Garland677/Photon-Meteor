@@ -277,7 +277,7 @@ class AppLocalizationsEn extends AppLocalizations {
   String get modeSceneAverage => 'Average Metering';
 
   @override
-  String get modeLockOriginal => 'Lock Original';
+  String get modeLockOriginal => 'Lock Restore';
 
   @override
   String get printExposureEv => 'Projection Exposure (EV)';

@@ -232,6 +232,8 @@ class PhotonCameraController(
     @Volatile private var lastGravityX: Float = 0f
     @Volatile private var lastGravityY: Float = 0f
     @Volatile private var lastGravityZ: Float = 0f
+    @Volatile private var lastGravityEmitMs: Long = 0L
+    @Volatile private var previewFirstFrameEmittedGen: Long = -1L
     @Volatile private var lastRawOrientationDeg: Int = -1
     private val accelLowPass = FloatArray(3)
     private var accelLowPassReady: Boolean = false
@@ -341,7 +343,7 @@ class PhotonCameraController(
     }
     @Volatile private var lockMode: AfAeLockMode = AfAeLockMode.AUTO
     private var afRegion: MeteringRectangle? = null
-    private var aeRegion: MeteringRectangle? = null
+    private var aeRegions: Array<MeteringRectangle>? = null
 
     private enum class FlashPrepState(val wire: String) {
         OFF("off"),
@@ -743,6 +745,7 @@ class PhotonCameraController(
     @Volatile private var spotAeConverging: Boolean = false
     @Volatile private var spotAeManualOverrideActive: Boolean = false
     @Volatile private var spotAePermanent: Boolean = false
+    @Volatile private var spotAeContinuousDrag: Boolean = false
     @Volatile private var spotAeForFlash: Boolean = false
     @Volatile private var spotAeFlashPendingStart: Boolean = false
     @Volatile private var spotAeTargetX: Double = 0.5
@@ -2237,6 +2240,22 @@ class PhotonCameraController(
                 lastGravityY = gy
                 lastGravityZ = gz
 
+                val nowMs = System.currentTimeMillis()
+                if (nowMs - lastGravityEmitMs >= 22L) {
+                    lastGravityEmitMs = nowMs
+                    val emitGx = gx.toDouble()
+                    val emitGy = gy.toDouble()
+                    val emitGz = gz.toDouble()
+                    activity.runOnUiThread {
+                        try {
+                            channel.invokeMethod(
+                                "onGravityChanged",
+                                mapOf("gx" to emitGx, "gy" to emitGy, "gz" to emitGz),
+                            )
+                        } catch (_: Exception) {}
+                    }
+                }
+
                 // Ignore only when device is nearly flat on a horizontal surface (~within 12 deg)
                 val xyMag = hypot(gx.toDouble(), gy.toDouble())
                 if (xyMag < 2.0) return
@@ -2275,8 +2294,9 @@ class PhotonCameraController(
             override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) {}
         }
         orientationSensorListener = listener
+        lastGravityEmitMs = 0L
         try {
-            mgr.registerListener(listener, sensor, SensorManager.SENSOR_DELAY_UI)
+            mgr.registerListener(listener, sensor, SensorManager.SENSOR_DELAY_GAME)
         } catch (_: Exception) {}
         startTapMotionListenerOnUi()
     }
@@ -2463,6 +2483,7 @@ class PhotonCameraController(
         // Flutter TextureRegistry.createSurfaceTexture() is @UiThread and MUST run on the main thread.
         val currentTextureEntry = ensureValidTextureEntryOnUi()
         val gen = openGeneration.incrementAndGet()
+        previewFirstFrameEmittedGen = -1L
         startOrientationListenerOnUi()
         ensureCameraThread()
         val handler = cameraHandler!!
@@ -2650,7 +2671,7 @@ class PhotonCameraController(
                         cancelSplitAeRelock()
                         lockMode = AfAeLockMode.AUTO
                         afRegion = null
-                        aeRegion = null
+                        aeRegions = null
                         lockedLumaGrid = null
                         tapLockChangeStreak = 0
                         lastAutoAeHasTelemetry = false
@@ -3084,6 +3105,233 @@ class PhotonCameraController(
         ).firstOrNull()
     }
 
+    /**
+     * Round 189 (v1.3.5): Unified Camera2 optical & sensor metadata request setup across all
+     * preview, ZSL, single RAW, HDR burst, Debug, and calibration request builders.
+     */
+    private fun applyCamera2OpticalAndStatsRequests(
+        req: CaptureRequest.Builder,
+        chars: CameraCharacteristics?,
+        isRawCapable: Boolean,
+    ) {
+        if (chars == null) return
+        try {
+            val shadingModes = chars.get(CameraCharacteristics.SHADING_AVAILABLE_MODES)
+            if (shadingModes != null) {
+                when {
+                    isRawCapable && shadingModes.contains(CameraMetadata.SHADING_MODE_HIGH_QUALITY) ->
+                        req.set(CaptureRequest.SHADING_MODE, CameraMetadata.SHADING_MODE_HIGH_QUALITY)
+                    shadingModes.contains(CameraMetadata.SHADING_MODE_FAST) ->
+                        req.set(CaptureRequest.SHADING_MODE, CameraMetadata.SHADING_MODE_FAST)
+                    shadingModes.contains(CameraMetadata.SHADING_MODE_HIGH_QUALITY) ->
+                        req.set(CaptureRequest.SHADING_MODE, CameraMetadata.SHADING_MODE_HIGH_QUALITY)
+                }
+            }
+        } catch (_: Exception) {}
+
+        if (isRawCapable) {
+            try {
+                req.set(
+                    CaptureRequest.STATISTICS_LENS_SHADING_MAP_MODE,
+                    CameraMetadata.STATISTICS_LENS_SHADING_MAP_MODE_ON,
+                )
+            } catch (_: Exception) {}
+            try {
+                val hpMapModes = chars.get(CameraCharacteristics.STATISTICS_INFO_AVAILABLE_HOT_PIXEL_MAP_MODES)
+                if (hpMapModes != null && hpMapModes.any { it }) {
+                    req.set(CaptureRequest.STATISTICS_HOT_PIXEL_MAP_MODE, true)
+                }
+            } catch (_: Exception) {}
+        }
+
+        try {
+            val oisModes = chars.get(CameraCharacteristics.LENS_INFO_AVAILABLE_OPTICAL_STABILIZATION)
+            if (oisModes != null && oisModes.contains(CameraMetadata.LENS_OPTICAL_STABILIZATION_MODE_ON)) {
+                req.set(
+                    CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE,
+                    CameraMetadata.LENS_OPTICAL_STABILIZATION_MODE_ON,
+                )
+                try {
+                    req.set(
+                        CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE,
+                        CameraMetadata.CONTROL_VIDEO_STABILIZATION_MODE_OFF,
+                    )
+                } catch (_: Exception) {}
+            }
+        } catch (_: Exception) {}
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            try {
+                val oisDataModes = chars.get(CameraCharacteristics.STATISTICS_INFO_AVAILABLE_OIS_DATA_MODES)
+                if (oisDataModes != null && oisDataModes.contains(CameraMetadata.STATISTICS_OIS_DATA_MODE_ON)) {
+                    req.set(
+                        CaptureRequest.STATISTICS_OIS_DATA_MODE,
+                        CameraMetadata.STATISTICS_OIS_DATA_MODE_ON,
+                    )
+                }
+            } catch (_: Exception) {}
+        }
+    }
+
+    /**
+     * Round 189 (v1.3.5): Appends unified Camera2 Optical & Sensor API Metadata diagnostics
+     * and returns structured telemetry for auto-calibration UI badges.
+     */
+    private fun appendCamera2OpticalAndSensorApiDiag(
+        sb: StringBuilder,
+        chars: CameraCharacteristics,
+        res: CaptureResult,
+        dngFile: File?,
+    ): Map<String, Any?> {
+        sb.appendLine("--- Camera2 Optical & Sensor API Metadata ---")
+        var lscAvailable = false
+        var lscIsIdentity = true
+        var lscMaxGain = 1.0
+        var noiseProfileAvailable = false
+        val staticWl = chars.get(CameraCharacteristics.SENSOR_INFO_WHITE_LEVEL)
+        var dynWl: Int? = null
+        var hotPixelCount = 0
+        var oisModeActive = false
+        var oisSampleCount = 0
+        var rollingShutterMs = -1.0
+
+        val dngTagBytes = mutableMapOf<Int, Int>()
+        if (dngFile != null && dngFile.exists() && dngFile.length() > 16) {
+            try {
+                RandomAccessFile(dngFile, "r").use { raf ->
+                    val hdr = ByteArray(8)
+                    raf.readFully(hdr)
+                    val le = hdr[0] == 'I'.code.toByte() && hdr[1] == 'I'.code.toByte()
+                    val order = if (le) ByteOrder.LITTLE_ENDIAN else ByteOrder.BIG_ENDIAN
+                    val ifd0Off = ByteBuffer.wrap(hdr, 4, 4).order(order).getInt(0).toLong() and 0xFFFFFFFFL
+                    if (ifd0Off in 8 until raf.length() - 2) {
+                        raf.seek(ifd0Off)
+                        val cntB = ByteArray(2)
+                        raf.readFully(cntB)
+                        val cnt = ByteBuffer.wrap(cntB).order(order).getShort(0).toInt() and 0xFFFF
+                        val eBuf = ByteArray(cnt.coerceAtMost(256) * 12)
+                        raf.readFully(eBuf)
+                        val bb = ByteBuffer.wrap(eBuf).order(order)
+                        for (i in 0 until cnt.coerceAtMost(256)) {
+                            val tag = bb.getShort(i * 12).toInt() and 0xFFFF
+                            val typ = bb.getShort(i * 12 + 2).toInt() and 0xFFFF
+                            val c = bb.getInt(i * 12 + 4)
+                            if (tag == 0xC74C || tag == 0xC74D || tag == 0xC74E || tag == 0xC761 || tag == 0xC61D) {
+                                val elemBytes = when (typ) { 3, 8 -> 2; 4, 9, 11 -> 4; 5, 10, 12 -> 8; else -> 1 }
+                                dngTagBytes[tag] = c * elemBytes
+                            }
+                        }
+                    }
+                }
+            } catch (_: Exception) {}
+        }
+
+        val lscMap = try { res.get(CaptureResult.STATISTICS_LENS_SHADING_CORRECTION_MAP) } catch (_: Exception) { null }
+        val shadingMode = try { res.get(CaptureResult.SHADING_MODE) } catch (_: Exception) { null }
+        if (lscMap != null && lscMap.rowCount > 0 && lscMap.columnCount > 0) {
+            lscAvailable = true
+            val rows = lscMap.rowCount
+            val cols = lscMap.columnCount
+            val minCh = DoubleArray(4) { Double.POSITIVE_INFINITY }
+            val maxCh = DoubleArray(4) { Double.NEGATIVE_INFINITY }
+            var allOne = true
+            for (r in 0 until rows) {
+                for (c in 0 until cols) {
+                    val g = lscMap.getGainFactorVector(c, r)
+                    val vals = doubleArrayOf(g.red.toDouble(), g.greenEven.toDouble(), g.greenOdd.toDouble(), g.blue.toDouble())
+                    for (k in 0..3) {
+                        if (kotlin.math.abs(vals[k] - 1.0) > 1e-3) allOne = false
+                        if (vals[k] < minCh[k]) minCh[k] = vals[k]
+                        if (vals[k] > maxCh[k]) maxCh[k] = vals[k]
+                    }
+                }
+            }
+            lscIsIdentity = allOne
+            lscMaxGain = maxCh.maxOrNull() ?: 1.0
+            sb.appendLine(
+                String.format(
+                    Locale.US,
+                    "  LSC: %dx%d isIdentity=%s shadingMode=%s min=[%.2f,%.2f,%.2f,%.2f] max=[%.2f,%.2f,%.2f,%.2f] dng(0xC74D=%dB,0xC74E=%dB)",
+                    rows, cols, allOne, shadingMode,
+                    minCh[0], minCh[1], minCh[2], minCh[3],
+                    maxCh[0], maxCh[1], maxCh[2], maxCh[3],
+                    dngTagBytes[0xC74D] ?: 0, dngTagBytes[0xC74E] ?: 0,
+                ),
+            )
+        } else {
+            sb.appendLine("  LSC: unavailable shadingMode=$shadingMode dng(0xC74D=${dngTagBytes[0xC74D] ?: 0}B,0xC74E=${dngTagBytes[0xC74E] ?: 0}B)")
+        }
+
+        val np = try { res.get(CaptureResult.SENSOR_NOISE_PROFILE) } catch (_: Exception) { null }
+        if (np != null && np.isNotEmpty()) {
+            noiseProfileAvailable = true
+            val meanO = np.map { it.second.coerceAtLeast(0.0) }.average()
+            val sigma0 = kotlin.math.sqrt(meanO)
+            val evFloor = if (sigma0 > 1e-9) log2(sigma0) else -30.0
+            val pairStr = np.joinToString(",") { p -> String.format(Locale.US, "(%.2e,%.2e)", p.first, p.second) }
+            sb.appendLine(
+                String.format(
+                    Locale.US,
+                    "  NoiseProfile: ch=%d sigma0=%.5f (%.1f EV) pairs=[%s] dng(0xC761=%dB)",
+                    np.size, sigma0, evFloor, pairStr, dngTagBytes[0xC761] ?: 0,
+                ),
+            )
+        } else {
+            sb.appendLine("  NoiseProfile: unavailable dng(0xC761=${dngTagBytes[0xC761] ?: 0}B)")
+        }
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+            dynWl = try { res.get(CaptureResult.SENSOR_DYNAMIC_WHITE_LEVEL) } catch (_: Exception) { null }
+        }
+        val wlDelta = if (staticWl != null && dynWl != null) dynWl - staticWl else 0
+        sb.appendLine("  WhiteLevel: static=$staticWl dynamic=$dynWl delta=$wlDelta")
+
+        val hpSupported = try {
+            chars.get(CameraCharacteristics.STATISTICS_INFO_AVAILABLE_HOT_PIXEL_MAP_MODES)?.any { it } == true
+        } catch (_: Exception) { false }
+        val hpMap = try { res.get(CaptureResult.STATISTICS_HOT_PIXEL_MAP) } catch (_: Exception) { null }
+        hotPixelCount = hpMap?.size ?: 0
+        sb.appendLine("  HotPixelMap: supported=$hpSupported count=$hotPixelCount dng(0xC74C=${dngTagBytes[0xC74C] ?: 0}B)")
+
+        val oisSupported = try {
+            chars.get(CameraCharacteristics.LENS_INFO_AVAILABLE_OPTICAL_STABILIZATION)
+                ?.contains(CameraMetadata.LENS_OPTICAL_STABILIZATION_MODE_ON) == true
+        } catch (_: Exception) { false }
+        val oisActual = try { res.get(CaptureResult.LENS_OPTICAL_STABILIZATION_MODE) } catch (_: Exception) { null }
+        oisModeActive = oisActual == CameraMetadata.LENS_OPTICAL_STABILIZATION_MODE_ON
+        var oisDataSupported = false
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            oisDataSupported = try {
+                chars.get(CameraCharacteristics.STATISTICS_INFO_AVAILABLE_OIS_DATA_MODES)
+                    ?.contains(CameraMetadata.STATISTICS_OIS_DATA_MODE_ON) == true
+            } catch (_: Exception) { false }
+            val samples = try { res.get(CaptureResult.STATISTICS_OIS_SAMPLES) } catch (_: Exception) { null }
+            oisSampleCount = samples?.size ?: 0
+        }
+        sb.appendLine("  OIS: supported=$oisSupported activeMode=$oisActual (on=$oisModeActive) oisDataSupported=$oisDataSupported sampleCount=$oisSampleCount")
+
+        val skewNs = try { res.get(CaptureResult.SENSOR_ROLLING_SHUTTER_SKEW) } catch (_: Exception) { null }
+        if (skewNs != null && skewNs > 0L) {
+            rollingShutterMs = skewNs / 1_000_000.0
+            sb.appendLine(String.format(Locale.US, "  RollingShutterSkew: %.2fms (%dns)", rollingShutterMs, skewNs))
+        } else {
+            sb.appendLine("  RollingShutterSkew: unavailable")
+        }
+
+        return mapOf(
+            "lscAvailable" to lscAvailable,
+            "lscIsIdentity" to lscIsIdentity,
+            "lscMaxGain" to lscMaxGain,
+            "noiseProfileAvailable" to noiseProfileAvailable,
+            "dynWhiteLevel" to dynWl,
+            "staticWhiteLevel" to staticWl,
+            "hotPixelMapCount" to hotPixelCount,
+            "oisModeActive" to oisModeActive,
+            "oisSampleCount" to oisSampleCount,
+            "rollingShutterMs" to rollingShutterMs,
+        )
+    }
+
     private fun applyExposureAndAfToBuilder(
         builder: CaptureRequest.Builder,
         lockForStillCapture: Boolean = false,
@@ -3372,7 +3620,7 @@ class PhotonCameraController(
         if (afSupported) {
             afRegion?.let { builder.set(CaptureRequest.CONTROL_AF_REGIONS, arrayOf(it)) }
         }
-        aeRegion?.let { builder.set(CaptureRequest.CONTROL_AE_REGIONS, arrayOf(it)) }
+        aeRegions?.let { builder.set(CaptureRequest.CONTROL_AE_REGIONS, it) }
 
         // Ensure native sensor hardware pixel binning (default pixel mode, never unbinned remosaic)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
@@ -3433,15 +3681,10 @@ class PhotonCameraController(
                 stillReader?.surface?.let { sSurf ->
                     if (sSurf.isValid) {
                         req.addTarget(sSurf)
-                        try {
-                            req.set(
-                                CaptureRequest.STATISTICS_LENS_SHADING_MAP_MODE,
-                                CameraMetadata.STATISTICS_LENS_SHADING_MAP_MODE_ON,
-                            )
-                        } catch (_: Exception) {}
                     }
                 }
             }
+            applyCamera2OpticalAndStatsRequests(req, activeStillChars ?: activeChars, activeSupportsRaw)
             applyExposureAndAfToBuilder(req)
             if (flashCaptureActive) {
                 activeFlashCaptureTag?.let { req.setTag(it) }
@@ -3482,6 +3725,7 @@ class PhotonCameraController(
             req.addTarget(pSurf)
             if (subSurf != null) req.addTarget(subSurf)
             applyExposureAndAfToBuilder(req)
+            applyCamera2OpticalAndStatsRequests(req, activeStillChars ?: activeChars, activeSupportsRaw)
             session.setRepeatingRequest(req.build(), previewCaptureCallback, cameraHandler)
         } catch (_: Exception) {}
     }
@@ -3503,6 +3747,18 @@ class PhotonCameraController(
                 }
             }
             previewFrameCount += 1L
+            val activeGen = openGeneration.get()
+            if (activeGen > 0L && previewFirstFrameEmittedGen != activeGen) {
+                previewFirstFrameEmittedGen = activeGen
+                activity.runOnUiThread {
+                    try {
+                        channel.invokeMethod(
+                            "onPreviewFirstFrame",
+                            mapOf("generation" to activeGen),
+                        )
+                    } catch (_: Exception) {}
+                }
+            }
             val flashLitNow = if (flashCaptureActive || flashTorchActive) isFlashLitResult(request, result) else false
             val allowZslForFlash = !flashCaptureActive || (flashLitNow && flashWarmupSkipLitFrames <= 0)
             if (isZslRingActive() && allowZslForFlash) {
@@ -3882,7 +4138,13 @@ class PhotonCameraController(
         }
     }
 
-    private fun normalizedToSensorRect(nx: Double, ny: Double, isAe: Boolean = false): MeteringRectangle? {
+    private fun normalizedToSensorRect(
+        nx: Double,
+        ny: Double,
+        isAe: Boolean = false,
+        halfFracOverride: Double? = null,
+        weight: Int = MeteringRectangle.METERING_WEIGHT_MAX,
+    ): MeteringRectangle? {
         val activeRect: Rect = activeChars?.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE) ?: return null
         val zoom = (if (previewBoundToPhysical) 1.0f else (activeZoomRatio ?: 1.0f)).coerceAtLeast(1.0f).toDouble()
         val cropW = (activeRect.width() / zoom).roundToInt().coerceIn(64, activeRect.width())
@@ -3898,14 +4160,43 @@ class PhotonCameraController(
         }
         val cx = cropLeft + (sx.coerceIn(0.0, 1.0) * cropW).roundToInt()
         val cy = cropTop + (sy.coerceIn(0.0, 1.0) * cropH).roundToInt()
-        val halfFrac = if (isAe) 0.055 else 0.075
+        val halfFrac = halfFracOverride ?: if (isAe) 0.055 else 0.075
         val halfW = (cropW * halfFrac).roundToInt().coerceAtLeast(48)
         val halfH = (cropH * halfFrac).roundToInt().coerceAtLeast(48)
         val left = (cx - halfW).coerceIn(cropLeft, max(cropLeft, cropLeft + cropW - halfW * 2))
         val top = (cy - halfH).coerceIn(cropTop, max(cropTop, cropTop + cropH - halfH * 2))
         val right = (left + halfW * 2).coerceAtMost(cropLeft + cropW)
         val bottom = (top + halfH * 2).coerceAtMost(cropTop + cropH)
-        return MeteringRectangle(Rect(left, top, right, bottom), MeteringRectangle.METERING_WEIGHT_MAX)
+        return MeteringRectangle(
+            Rect(left, top, right, bottom),
+            weight.coerceIn(MeteringRectangle.METERING_WEIGHT_MIN, MeteringRectangle.METERING_WEIGHT_MAX),
+        )
+    }
+
+    private fun activeMaxAeRegions(): Int {
+        return (activeChars ?: activeStillChars)
+            ?.get(CameraCharacteristics.CONTROL_MAX_REGIONS_AE)
+            ?: 0
+    }
+
+    private fun activeAeMeteringStrategyLabel(maxRegions: Int = activeMaxAeRegions()): String {
+        return if (maxRegions >= 1) "uniformAvg(0.15)" else "unsupported"
+    }
+
+    /**
+     * Builds tap-to-meter AE region (Round 196):
+     * Single uniform-weight average rectangle with halfFrac = 0.150 (matching UI metering ring).
+     */
+    private fun buildAeMeteringRegions(nx: Double, ny: Double): Array<MeteringRectangle>? {
+        val maxRegions = activeMaxAeRegions()
+        if (maxRegions < 1) return null
+        return normalizedToSensorRect(
+            nx,
+            ny,
+            isAe = true,
+            halfFracOverride = 0.150,
+            weight = MeteringRectangle.METERING_WEIGHT_MAX,
+        )?.let { arrayOf(it) }
     }
 
     fun setExposureCompensation(steps: Int) {
@@ -3977,9 +4268,18 @@ class PhotonCameraController(
     }
 
     private fun captureCurrentPreviewSeedLocked(): Triple<Boolean, Long, Pair<Int, Int>> {
+        val wasActiveSpotManual = spotAeConverging && spotAeManualOverrideActive &&
+            (spotAeActualExpNs > 0L || spotAeCmdExpNs > 0L) &&
+            (spotAeActualIso > 0 || spotAeCmdIso > 0)
         val wasManualHold = lockedAeHoldActive && lockedAeUseManualHold && lockedAeExposureNs > 0L && lockedAeIso > 0
         val wasAutoDark = autoDarkSlowShutterActive && autoDarkShutterNs > 0L && autoDarkIso > 0
         return when {
+            wasActiveSpotManual -> {
+                val exp = spotAeActualExpNs.takeIf { it > 0L } ?: spotAeCmdExpNs
+                val iso = spotAeActualIso.takeIf { it > 0 } ?: spotAeCmdIso
+                val boost = (if (spotAeActualExpNs > 0L) spotAeActualBoost else spotAeCmdBoost).coerceIn(100, 1600)
+                Triple(true, exp, Pair(iso, boost))
+            }
             wasManualHold -> Triple(true, lockedAeExposureNs, Pair(lockedAeIso, lockedAePostRawBoost.coerceIn(100, 1600)))
             wasAutoDark -> Triple(true, autoDarkShutterNs, Pair(autoDarkIso, autoDarkBoost.coerceIn(100, 1600)))
             else -> Triple(
@@ -4006,7 +4306,7 @@ class PhotonCameraController(
                 resetTapMotionUnlockState(armDelayMs = 320L)
                 updateRepeatingPreview(triggerAf = true)
             } else {
-                aeRegion = normalizedToSensorRect(nx, ny, isAe = true)
+                aeRegions = buildAeMeteringRegions(nx, ny)
                 lockMode = AfAeLockMode.TAP_TEMPORARY
                 tapLockTimestampMs = System.currentTimeMillis()
                 lockedLumaGrid = null
@@ -4040,7 +4340,7 @@ class PhotonCameraController(
                 // In manual parameter mode, long-press locks AF only without altering exposure.
                 updateRepeatingPreview(triggerAf = true)
             } else {
-                aeRegion = normalizedToSensorRect(nx, ny, isAe = true)
+                aeRegions = buildAeMeteringRegions(nx, ny)
                 startAmbientSpotAeLocked(
                     nx = nx,
                     ny = ny,
@@ -4055,27 +4355,64 @@ class PhotonCameraController(
         }
     }
 
-    fun setSplitAeRegion(nx: Double, ny: Double) {
+    fun setSplitAeRegion(nx: Double, ny: Double, dragging: Boolean = false) {
         cameraHandler?.post {
             if (manualShutterNs != null || manualIso != null) return@post
+            val targetX = nx.coerceIn(0.01, 0.99)
+            val targetY = ny.coerceIn(0.01, 0.99)
+            aeRegions = buildAeMeteringRegions(targetX, targetY)
+            lockMode = AfAeLockMode.PERMANENT
+            // Round 195: while a spot-AE servo session is already active, update target coordinates
+            // in-place without clearing spotAeConfirmedTs / spotAeWaitingApply or bouncing to AE_MODE_ON.
+            if (spotAeConverging && !spotAeForFlash) {
+                spotAeTargetX = targetX
+                spotAeTargetY = targetY
+                spotAePermanent = true
+                spotAeContinuousDrag = dragging
+                val seq = spotAeSessionSeq
+                spotAeTimeoutRunnable?.let { cameraHandler?.removeCallbacks(it) }
+                if (!dragging) {
+                    spotAeSteps = 0
+                    spotAeStartMs = System.currentTimeMillis()
+                }
+                val timeout = Runnable { finishSpotAeConvergenceLocked(seq) }
+                spotAeTimeoutRunnable = timeout
+                cameraHandler?.postDelayed(timeout, if (dragging) 2500L else 1000L)
+                return@post
+            }
             val (wasManualPreview, seedExp, seedIsoBoost) = captureCurrentPreviewSeedLocked()
             cancelSplitAeRelock()
             clearLockedAeSnapshot()
             clearAutoDarkSlowShutter()
             tapLockChangeStreak = 0
             resetTapMotionUnlockState()
-            aeRegion = normalizedToSensorRect(nx, ny, isAe = true)
+            aeRegions = buildAeMeteringRegions(targetX, targetY)
             lockMode = AfAeLockMode.PERMANENT
             startAmbientSpotAeLocked(
-                nx = nx,
-                ny = ny,
+                nx = targetX,
+                ny = targetY,
                 permanent = true,
                 triggerAf = false,
                 startInManualHold = wasManualPreview,
                 seedExpNs = seedExp,
                 seedIso = seedIsoBoost.first,
                 seedBoost = seedIsoBoost.second,
+                continuousDrag = dragging,
             )
+        }
+    }
+
+    /**
+     * Updates only the locked AF region in permanent lock mode without disturbing
+     * the currently locked AE exposure or metering region (Round 196).
+     */
+    fun setSplitAfRegion(nx: Double, ny: Double) {
+        cameraHandler?.post {
+            val targetX = nx.coerceIn(0.01, 0.99)
+            val targetY = ny.coerceIn(0.01, 0.99)
+            afRegion = normalizedToSensorRect(targetX, targetY, isAe = false)
+            lockMode = AfAeLockMode.PERMANENT
+            updateRepeatingPreview(triggerAf = true)
         }
     }
 
@@ -4084,6 +4421,7 @@ class PhotonCameraController(
         spotAeTimeoutRunnable = null
         spotAeSessionSeq += 1L
         spotAeConverging = false
+        spotAeContinuousDrag = false
         spotAeManualOverrideActive = false
         spotAeForFlash = false
         spotAeFlashPendingStart = false
@@ -4137,15 +4475,10 @@ class PhotonCameraController(
                 stillReader?.surface?.let { sSurf ->
                     if (sSurf.isValid) {
                         req.addTarget(sSurf)
-                        try {
-                            req.set(
-                                CaptureRequest.STATISTICS_LENS_SHADING_MAP_MODE,
-                                CameraMetadata.STATISTICS_LENS_SHADING_MAP_MODE_ON,
-                            )
-                        } catch (_: Exception) {}
                     }
                 }
             }
+            applyCamera2OpticalAndStatsRequests(req, activeStillChars ?: activeChars, activeSupportsRaw)
             applyExposureAndAfToBuilder(req)
             if (manualShutterNs == null && manualIso == null) {
                 req.set(CaptureRequest.CONTROL_AE_MODE, CameraMetadata.CONTROL_AE_MODE_ON)
@@ -4271,6 +4604,7 @@ class PhotonCameraController(
         seedExpNs: Long,
         seedIso: Int,
         seedBoost: Int,
+        continuousDrag: Boolean = false,
     ) {
         spotAeTargetX = nx.coerceIn(0.01, 0.99)
         spotAeTargetY = ny.coerceIn(0.01, 0.99)
@@ -4284,6 +4618,7 @@ class PhotonCameraController(
             forFlash = false,
             triggerAf = triggerAf,
             startInManualHold = startInManualHold,
+            continuousDrag = continuousDrag,
         )
     }
 
@@ -4294,6 +4629,7 @@ class PhotonCameraController(
         forFlash: Boolean,
         triggerAf: Boolean,
         startInManualHold: Boolean = forFlash,
+        continuousDrag: Boolean = false,
     ) {
         spotAeTimeoutRunnable?.let { cameraHandler?.removeCallbacks(it) }
         spotAeTimeoutRunnable = null
@@ -4311,6 +4647,7 @@ class PhotonCameraController(
         spotAeTagMatchedFrames = 0
         spotAeTagLastExpNs = 0L
         spotAeForFlash = forFlash
+        spotAeContinuousDrag = continuousDrag && !forFlash
         // Do NOT switch AE_MODE_ON -> AE_MODE_OFF on step 0 before sampling the first frame;
         // staying in AE_MODE_ON + AE_LOCK until step 1 eliminates the 1-frame dark flash on shadow taps.
         spotAeManualOverrideActive = startInManualHold
@@ -4322,7 +4659,12 @@ class PhotonCameraController(
         updateRepeatingPreview(triggerAf = triggerAf)
         val timeout = Runnable { finishSpotAeConvergenceLocked(seq) }
         spotAeTimeoutRunnable = timeout
-        cameraHandler?.postDelayed(timeout, if (forFlash) 1400L else 1200L)
+        val timeoutMs = when {
+            forFlash -> 1400L
+            spotAeContinuousDrag -> 2500L
+            else -> 1200L
+        }
+        cameraHandler?.postDelayed(timeout, timeoutMs)
     }
 
     private fun finishSpotAeConvergenceLocked(expectedSeq: Long = spotAeSessionSeq) {
@@ -4334,6 +4676,7 @@ class PhotonCameraController(
         val wasWaitingApply = spotAeWaitingApply
         val usedManualOverride = spotAeManualOverrideActive
         spotAeConverging = false
+        spotAeContinuousDrag = false
         spotAeManualOverrideActive = false
         spotAeWaitingApply = false
         spotAeExpectedTag = null
@@ -4373,9 +4716,9 @@ class PhotonCameraController(
     }
 
     /**
-     * Focused center-weighted circular spot metering (~13% diameter, Gaussian-weighted log-luminance
-     * trimming only top 12% highlights and preserving all shadow pixels) with limited-range dark
-     * black-level compensation so dark shadow taps read truthfully and respond reliably.
+     * Uniform circular area average metering (15% short-edge radius / 30% diameter, matching
+     * hardware AE halfFrac=0.150 and UI metering ring; equal weight across the circle with
+     * bilateral winsorized power mean p=0.35 to prevent pinpoint-like edge jumps).
      */
     private fun sampleSpotLinY(image: Image, tx: Double, ty: Double): Double {
         val w = image.width
@@ -4389,16 +4732,16 @@ class PhotonCameraController(
         }
         val cx = (uRaw.coerceIn(0.0, 1.0) * (w - 1)).roundToInt()
         val cy = (vRaw.coerceIn(0.0, 1.0) * (h - 1)).roundToInt()
-        val rad = max(8, (min(w, h) * 0.065).roundToInt())
+        val rad = max(12, (min(w, h) * 0.150).roundToInt())
         val radSq = (rad * rad).toDouble().coerceAtLeast(1.0)
-        val step = max(1, (rad * 2) / 20)
+        val step = max(1, (rad * 2) / 24)
         val yPlane = image.planes[0]
         val yBuf = yPlane.buffer
         val yRowStride = yPlane.rowStride
         val yPixelStride = yPlane.pixelStride
         val yLimit = yBuf.limit()
         val tmLin = lastPreviewTonemapLinLut
-        val samples = ArrayList<Pair<Double, Double>>(360)
+        val samples = ArrayList<Pair<Double, Double>>(512)
         var py = max(0, cy - rad)
         val yEnd = min(h - 1, cy + rad)
         val xStart = max(0, cx - rad)
@@ -4415,12 +4758,9 @@ class PhotonCameraController(
                     val idx = rowBase + px * yPixelStride
                     if (idx in 0 until yLimit) {
                         val yVal = yBuf.get(idx).toInt() and 0xFF
-                        // Use pure linear sRGB inverse when HAL tonemap LUT is absent (avoid
-                        // fallbackInvIspLinLut's 0.78-power shadow lift which hides dark taps).
                         val rawLin = if (tmLin != null) tmLin[yVal] else srgbToLinLut[yVal]
                         val lin = rawLin.coerceIn(0.002, 0.99)
-                        val weight = exp(-2.2 * (distSq / radSq))
-                        samples.add(Pair(lin, weight))
+                        samples.add(Pair(lin, 1.0))
                     }
                 }
                 px += step
@@ -4429,17 +4769,19 @@ class PhotonCameraController(
         }
         if (samples.isEmpty()) return 0.195
         samples.sortBy { it.first }
-        // Trim only top 12% highlights (prevents tiny specular glints from crushing shadows);
-        // keep 100% of dark pixels so dark shadow metering stays accurate.
-        val trimHigh = if (samples.size >= 16) (samples.size * 12) / 100 else 0
-        var sumWLog = 0.0
+        // Bilateral winsorized power mean (p=0.35): trim top 8% speculars and bottom 5% extreme
+        // dark outliers so slight ring motion across high-contrast edges changes brightness smoothly.
+        val trimHigh = if (samples.size >= 20) (samples.size * 8) / 100 else 0
+        val trimLow = if (samples.size >= 20) (samples.size * 5) / 100 else 0
+        val p = 0.35
+        var sumWPow = 0.0
         var sumW = 0.0
-        for (i in 0 until (samples.size - trimHigh)) {
+        for (i in trimLow until (samples.size - trimHigh)) {
             val (lin, weight) = samples[i]
-            sumWLog += weight * ln(lin)
+            sumWPow += weight * lin.pow(p)
             sumW += weight
         }
-        return if (sumW > 1e-6) exp(sumWLog / sumW).coerceIn(0.002, 0.99) else 0.195
+        return if (sumW > 1e-6) (sumWPow / sumW).pow(1.0 / p).coerceIn(0.002, 0.99) else 0.195
     }
 
     private fun stepSpotAeFromSample(seq: Long, imgTs: Long, spotY: Double) {
@@ -4448,22 +4790,30 @@ class PhotonCameraController(
             if (spotAeConfirmedTs > 0L && imgTs > 0L && imgTs < spotAeConfirmedTs) return@post
             val evStep = activeChars?.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_STEP)?.toDouble() ?: (1.0 / 3.0)
             val targetSpotY = (0.195 * 2.0.pow(evSteps.toDouble() * evStep)).coerceIn(0.045, 0.55)
+            val isDragging = spotAeContinuousDrag && !spotAeForFlash
             val isClipped = spotY >= 0.88 || spotY <= 0.006
             val rawDeltaEv = when {
-                spotY >= 0.88 -> -2.6
-                spotY <= 0.006 -> 2.4
+                spotY >= 0.88 -> if (isDragging) -1.1 else -1.8
+                spotY <= 0.006 -> if (isDragging) 1.0 else 1.6
                 else -> ln(targetSpotY / spotY) / ln(2.0)
             }
-            val elapsedMs = System.currentTimeMillis() - spotAeStartMs
-            val maxMs = if (spotAeForFlash) 1350L else 1150L
-            if ((!isClipped && abs(rawDeltaEv) < 0.12) || spotAeSteps >= 5 || elapsedMs >= maxMs) {
-                finishSpotAeConvergenceLocked(seq)
-                return@post
-            }
-            val stepEv = if (isClipped) {
-                rawDeltaEv.coerceIn(-2.8, 2.6)
+            if (isDragging) {
+                // Hold steadily within deadband during continuous AE drag without locking or exiting.
+                if (!isClipped && abs(rawDeltaEv) < 0.08) return@post
             } else {
-                (rawDeltaEv * 0.85).coerceIn(-2.8, 2.6)
+                val elapsedMs = System.currentTimeMillis() - spotAeStartMs
+                val maxMs = if (spotAeForFlash) 1350L else 1150L
+                if ((!isClipped && abs(rawDeltaEv) < 0.10) || spotAeSteps >= 6 || elapsedMs >= maxMs) {
+                    finishSpotAeConvergenceLocked(seq)
+                    return@post
+                }
+            }
+            val stepEv = if (isDragging) {
+                if (isClipped) rawDeltaEv.coerceIn(-1.1, 1.0) else (rawDeltaEv * 0.50).coerceIn(-0.85, 0.85)
+            } else if (isClipped) {
+                rawDeltaEv.coerceIn(-1.8, 1.6)
+            } else {
+                (rawDeltaEv * 0.72).coerceIn(-2.0, 1.8)
             }
             // Match the sampled Image timestamp to its exact CaptureResult exposure when available.
             // Use pure analog preview product (expNs * iso) because postRawBoost does not brighten YUV preview.
@@ -4473,12 +4823,13 @@ class PhotonCameraController(
             val frameProd = (baseExpNs.toDouble() * baseIso.toDouble()).coerceAtLeast(1.0)
             var targetProd = (frameProd * 2.0.pow(stepEv)).coerceAtLeast(1.0)
 
-            // Fast recovery when moving from a dark bright-spot lock back to a normal midtone/shadow:
-            // jump straight to at least the clean Auto-AE baseline on step 0 instead of creeping from black.
-            if (!spotAeForFlash && spotAeSteps == 0 && spotY <= 0.025 && lastAutoAeHasTelemetry) {
+            // Gentle recovery when leaving a dark bright-spot lock on a fresh tap (never during drag):
+            // pull halfway in log-space toward Auto-AE baseline to avoid white-flash overshoot.
+            if (!spotAeForFlash && !isDragging && spotAeSteps == 0 && spotY <= 0.015 && lastAutoAeHasTelemetry) {
                 val autoProd = lastAutoAeExposureNs.toDouble() * lastAutoAeIso.toDouble()
-                if (autoProd > frameProd * 1.8) {
-                    targetProd = max(targetProd, autoProd)
+                if (autoProd > frameProd * 2.0) {
+                    val halfPull = sqrt(frameProd * autoProd)
+                    targetProd = max(targetProd, halfPull)
                 }
             }
 
@@ -4513,7 +4864,7 @@ class PhotonCameraController(
             // at the manual hardware ceiling), lock the achieved brightened exposure cleanly instead
             // of handing control back to HAL AE_MODE_ON (which drops back to darker average metering).
             if (spotAeManualOverrideActive && nextExp == spotAeCmdExpNs && nextIso == spotAeCmdIso) {
-                finishSpotAeConvergenceLocked(seq)
+                if (!isDragging) finishSpotAeConvergenceLocked(seq)
                 return@post
             }
             spotAeManualOverrideActive = true
@@ -4569,7 +4920,7 @@ class PhotonCameraController(
                 afRegion = normalizedToSensorRect(0.5, 0.5)
             }
             if (aeNx != null && aeNy != null) {
-                aeRegion = normalizedToSensorRect(aeNx, aeNy, isAe = true)
+                aeRegions = buildAeMeteringRegions(aeNx, aeNy)
                 spotAeTargetX = aeNx.coerceIn(0.01, 0.99)
                 spotAeTargetY = aeNy.coerceIn(0.01, 0.99)
                 spotAeForFlash = true
@@ -4642,7 +4993,7 @@ class PhotonCameraController(
             resetFlashStateLocked(notify = true)
             lockMode = AfAeLockMode.AUTO
             afRegion = null
-            aeRegion = null
+            aeRegions = null
             lockedLumaGrid = null
             tapLockChangeStreak = 0
             updateRepeatingPreview(triggerAf = false, cancelAf = true)
@@ -4655,7 +5006,7 @@ class PhotonCameraController(
         resetTapMotionUnlockState()
         lockMode = AfAeLockMode.AUTO
         afRegion = null
-        aeRegion = null
+        aeRegions = null
         lockedLumaGrid = null
         tapLockChangeStreak = 0
         updateRepeatingPreview(triggerAf = false)
@@ -5500,7 +5851,7 @@ class PhotonCameraController(
                                 }
                                 try { req.set(CaptureRequest.CONTROL_POST_RAW_SENSITIVITY_BOOST, clampedBoost) } catch (_: Exception) {}
                             }
-                            req.set(CaptureRequest.STATISTICS_LENS_SHADING_MAP_MODE, CameraMetadata.STATISTICS_LENS_SHADING_MAP_MODE_ON)
+                            applyCamera2OpticalAndStatsRequests(req, activeStillChars ?: activeChars, true)
                             try { req.set(CaptureRequest.NOISE_REDUCTION_MODE, CameraMetadata.NOISE_REDUCTION_MODE_OFF) } catch (_: Exception) {}
                             try { req.set(CaptureRequest.COLOR_CORRECTION_ABERRATION_MODE, CameraMetadata.COLOR_CORRECTION_ABERRATION_MODE_OFF) } catch (_: Exception) {}
                             try { req.set(CaptureRequest.HOT_PIXEL_MODE, CameraMetadata.HOT_PIXEL_MODE_FAST) } catch (_: Exception) {}
@@ -5694,6 +6045,7 @@ class PhotonCameraController(
                                 }
                                 req.addTarget(reader.surface)
                                 applyExposureAndAfToBuilder(req, lockForStillCapture = true)
+                                applyCamera2OpticalAndStatsRequests(req, chars, false)
                                 req.set(CaptureRequest.CONTROL_AE_MODE, CameraMetadata.CONTROL_AE_MODE_OFF)
                                 req.set(CaptureRequest.SENSOR_EXPOSURE_TIME, expNs)
                                 req.set(CaptureRequest.SENSOR_SENSITIVITY, iso)
@@ -5759,6 +6111,7 @@ class PhotonCameraController(
                                 val req = device.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE)
                                 req.addTarget(reader.surface)
                                 applyExposureAndAfToBuilder(req, lockForStillCapture = true)
+                                applyCamera2OpticalAndStatsRequests(req, chars, false)
                                 req.set(CaptureRequest.CONTROL_AE_MODE, CameraMetadata.CONTROL_AE_MODE_ON)
                                 try { req.set(CaptureRequest.CONTROL_AE_LOCK, false) } catch (_: Exception) {}
                                 req.set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION, compSteps)
@@ -5984,8 +6337,8 @@ class PhotonCameraController(
                         try { req.set(CaptureRequest.JPEG_GPS_LOCATION, loc) } catch (_: Exception) {}
                     }
                 }
+                applyCamera2OpticalAndStatsRequests(req, activeStillChars ?: activeChars, activeSupportsRaw)
                 if (activeSupportsRaw) {
-                    req.set(CaptureRequest.STATISTICS_LENS_SHADING_MAP_MODE, CameraMetadata.STATISTICS_LENS_SHADING_MAP_MODE_ON)
                     try { req.set(CaptureRequest.NOISE_REDUCTION_MODE, CameraMetadata.NOISE_REDUCTION_MODE_OFF) } catch (_: Exception) {}
                     try { req.set(CaptureRequest.COLOR_CORRECTION_ABERRATION_MODE, CameraMetadata.COLOR_CORRECTION_ABERRATION_MODE_OFF) } catch (_: Exception) {}
                     try { req.set(CaptureRequest.HOT_PIXEL_MODE, CameraMetadata.HOT_PIXEL_MODE_FAST) } catch (_: Exception) {}
@@ -6384,8 +6737,64 @@ class PhotonCameraController(
                     } else 100
                     return (expNs.toDouble() / 1_000_000_000.0) * iso.toDouble() * (boost.toDouble() / 100.0)
                 }
+                fun extractDynWl(r: TotalCaptureResult): Int? {
+                    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.N) return null
+                    val physR = resolvePhysicalCaptureResult(r, physId)
+                    return try {
+                        (physR?.get(CaptureResult.SENSOR_DYNAMIC_WHITE_LEVEL)
+                            ?: r.get(CaptureResult.SENSOR_DYNAMIC_WHITE_LEVEL))
+                            ?.takeIf { it in 256..65535 }
+                    } catch (_: Exception) { null }
+                }
+                fun extractNoiseProfile(r: TotalCaptureResult): List<List<Double>>? {
+                    val physR = resolvePhysicalCaptureResult(r, physId)
+                    val np = try {
+                        physR?.get(CaptureResult.SENSOR_NOISE_PROFILE)
+                            ?: r.get(CaptureResult.SENSOR_NOISE_PROFILE)
+                    } catch (_: Exception) { null }
+                    if (np == null || np.isEmpty()) return null
+                    return np.map { listOf(it.first.coerceAtLeast(0.0), it.second.coerceAtLeast(0.0)) }
+                }
+                fun extractMeanOisShiftMm(r: TotalCaptureResult): Pair<Double, Double>? {
+                    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.P) return null
+                    val physR = resolvePhysicalCaptureResult(r, physId)
+                    val samples = try {
+                        physR?.get(CaptureResult.STATISTICS_OIS_SAMPLES)
+                            ?: r.get(CaptureResult.STATISTICS_OIS_SAMPLES)
+                    } catch (_: Exception) { null }
+                    if (samples == null || samples.isEmpty()) return null
+                    var sx = 0.0; var sy = 0.0
+                    for (s in samples) { sx += s.xshift.toDouble(); sy += s.yshift.toDouble() }
+                    return Pair(sx / samples.size, sy / samples.size)
+                }
+                fun extractSkewNs(r: TotalCaptureResult): Long? {
+                    val physR = resolvePhysicalCaptureResult(r, physId)
+                    return try {
+                        (physR?.get(CaptureResult.SENSOR_ROLLING_SHUTTER_SKEW)
+                            ?: r.get(CaptureResult.SENSOR_ROLLING_SHUTTER_SKEW))
+                            ?.takeIf { it > 0L }
+                    } catch (_: Exception) { null }
+                }
+                val physSizeMm = chars.get(CameraCharacteristics.SENSOR_INFO_PHYSICAL_SIZE)
+                val pxPerMmX = if (physSizeMm != null && physSizeMm.width > 0.1f && baseWidth > 0) baseWidth / physSizeMm.width.toDouble() else null
+                val pxPerMmY = if (physSizeMm != null && physSizeMm.height > 0.1f && baseHeight > 0) baseHeight / physSizeMm.height.toDouble() else null
+                val baseOisMm = extractMeanOisShiftMm(baseRes)
+                fun computeRelOisPx(r: TotalCaptureResult): List<Double>? {
+                    val b = baseOisMm ?: return null
+                    val cur = extractMeanOisShiftMm(r) ?: return null
+                    val kx = pxPerMmX ?: return null
+                    val ky = pxPerMmY ?: return null
+                    val dx = (cur.first - b.first) * kx
+                    val dy = (cur.second - b.second) * ky
+                    return if (dx.isFinite() && dy.isFinite() && kotlin.math.abs(dx) <= 64.0 && kotlin.math.abs(dy) <= 64.0) listOf(dx, dy) else null
+                }
+
                 val hdrPaths = mutableListOf(localFile.absolutePath)
                 val hdrExpProducts = mutableListOf(extractExpProd(baseRes))
+                val hdrDynWhiteLevels = mutableListOf<Int?>(extractDynWl(baseRes))
+                val hdrNoiseProfiles = mutableListOf<List<List<Double>>?>(extractNoiseProfile(baseRes))
+                val hdrOisShiftsPx = mutableListOf<List<Double>?>(if (baseOisMm != null && pxPerMmX != null) listOf(0.0, 0.0) else null)
+                val hdrRollingSkewNs = mutableListOf<Long?>(extractSkewNs(baseRes))
                 if (frames.size > 1) {
                     for (i in 1 until frames.size) {
                         val (extraFrame, extraRes) = frames[i]
@@ -6403,6 +6812,10 @@ class PhotonCameraController(
                             if (extraFile.exists() && extraFile.length() > 64) {
                                 hdrPaths.add(extraFile.absolutePath)
                                 hdrExpProducts.add(extraProd)
+                                hdrDynWhiteLevels.add(extractDynWl(extraRes))
+                                hdrNoiseProfiles.add(extractNoiseProfile(extraRes))
+                                hdrOisShiftsPx.add(computeRelOisPx(extraRes))
+                                hdrRollingSkewNs.add(extractSkewNs(extraRes))
                             }
                         } catch (_: Throwable) {
                             try { extraFile.delete() } catch (_: Throwable) {}
@@ -6442,6 +6855,10 @@ class PhotonCameraController(
                         "previewFrameHeight" to (previewSnap?.height ?: 0),
                         "hdrFramePaths" to if (hasMultiFrame && hdrPaths.size > 1) hdrPaths else emptyList<String>(),
                         "hdrFrameExposureProducts" to if (hasMultiFrame && hdrPaths.size > 1) hdrExpProducts else emptyList<Double>(),
+                        "hdrDynamicWhiteLevels" to if (hasMultiFrame && hdrPaths.size > 1) hdrDynWhiteLevels else emptyList<Int?>(),
+                        "hdrNoiseProfiles" to if (hasMultiFrame && hdrPaths.size > 1) hdrNoiseProfiles else emptyList<List<List<Double>>?>(),
+                        "hdrOisShiftsPx" to if (hasMultiFrame && hdrPaths.size > 1) hdrOisShiftsPx else emptyList<List<Double>?>(),
+                        "hdrRollingShutterSkewNs" to if (hasMultiFrame && hdrPaths.size > 1) hdrRollingSkewNs else emptyList<Long?>(),
                         "hdrExtendStops" to hdrExtendStops,
                         "burstWriteMs" to burstWriteMs,
                         "capturedAtMs" to captureTimestampMs,
@@ -6691,6 +7108,7 @@ class PhotonCameraController(
                             }
                             req.addTarget(reader.surface)
                             applyExposureAndAfToBuilder(req, lockForStillCapture = true)
+                            applyCamera2OpticalAndStatsRequests(req, chars, false)
                             req.set(CaptureRequest.CONTROL_AE_MODE, CameraMetadata.CONTROL_AE_MODE_OFF)
                             req.set(CaptureRequest.SENSOR_EXPOSURE_TIME, expNs)
                             req.set(CaptureRequest.SENSOR_SENSITIVITY, iso)
@@ -6725,6 +7143,7 @@ class PhotonCameraController(
                             val req = device.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE)
                             req.addTarget(reader.surface)
                             applyExposureAndAfToBuilder(req, lockForStillCapture = true)
+                            applyCamera2OpticalAndStatsRequests(req, chars, false)
                             req.set(CaptureRequest.CONTROL_AE_MODE, CameraMetadata.CONTROL_AE_MODE_ON)
                             try { req.set(CaptureRequest.CONTROL_AE_LOCK, false) } catch (_: Exception) {}
                             req.set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION, compSteps)
@@ -7000,7 +7419,7 @@ class PhotonCameraController(
                     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
                         try { req.set(CaptureRequest.CONTROL_POST_RAW_SENSITIVITY_BOOST, 100) } catch (_: Exception) {}
                     }
-                    req.set(CaptureRequest.STATISTICS_LENS_SHADING_MAP_MODE, CameraMetadata.STATISTICS_LENS_SHADING_MAP_MODE_ON)
+                    applyCamera2OpticalAndStatsRequests(req, activeStillChars ?: activeChars, true)
                     try { req.set(CaptureRequest.NOISE_REDUCTION_MODE, CameraMetadata.NOISE_REDUCTION_MODE_OFF) } catch (_: Exception) {}
                     return req.build()
                 }
@@ -7883,6 +8302,100 @@ class PhotonCameraController(
             } ?: 0
             val ifd0IsRawImage = !hasSubIfds || newSubfileType == 0
             if (ifd0IsRawImage) {
+                // Round 189 (A2.1): Patch WhiteLevel (0xC61D) with SENSOR_DYNAMIC_WHITE_LEVEL (API 24+)
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                    val dynWl = try {
+                        primaryResult.get(CaptureResult.SENSOR_DYNAMIC_WHITE_LEVEL)
+                            ?: fallbackResult?.get(CaptureResult.SENSOR_DYNAMIC_WHITE_LEVEL)
+                    } catch (_: Exception) { null }
+                    if (dynWl != null && dynWl in 256..65535) {
+                        val wlBuf = ByteBuffer.allocate(4).order(order).putInt(dynWl).array()
+                        val wlIdx = ifd0.indexOfFirst { it.tag == 0xC61D }
+                        if (wlIdx >= 0) {
+                            ifd0[wlIdx] = TiffEntry(0xC61D, 4, 1, wlBuf)
+                        } else {
+                            ifd0.add(TiffEntry(0xC61D, 4, 1, wlBuf))
+                        }
+                    }
+                }
+                // Round 189 (A2.2): Fallback-write NoiseProfile (0xC761) if DngCreator omitted it
+                if (ifd0.none { it.tag == 0xC761 }) {
+                    val np = try {
+                        primaryResult.get(CaptureResult.SENSOR_NOISE_PROFILE)
+                            ?: fallbackResult?.get(CaptureResult.SENSOR_NOISE_PROFILE)
+                    } catch (_: Exception) { null }
+                    if (np != null && np.isNotEmpty()) {
+                        val npBuf = ByteBuffer.allocate(np.size * 16).order(order)
+                        for (pair in np) {
+                            npBuf.putDouble(pair.first.coerceAtLeast(0.0))
+                            npBuf.putDouble(pair.second.coerceAtLeast(0.0))
+                        }
+                        ifd0.add(allocEntry(0xC761, 12, np.size * 2, npBuf.array()))
+                    }
+                }
+                // Round 190: Fallback-write OpcodeList2 (0xC74D) GainMap from Camera2 LSC map if DngCreator omitted it
+                // or wrote only an identity GainMap (common on logical multi-cam / ultrawide HALs).
+                run {
+                    val existing2Idx = ifd0.indexOfFirst { it.tag == 0xC74D }
+                    var existing2Bytes: ByteArray? = null
+                    var hasActiveGainMap = false
+                    if (existing2Idx >= 0) {
+                        val e2 = ifd0[existing2Idx]
+                        val e2Len = e2.count
+                        val e2Off = ByteBuffer.wrap(e2.rawValueOrOffset).order(order).getInt(0).toLong() and 0xFFFFFFFFL
+                        if (e2Len >= 4 && e2Off > 0L && e2Off + e2Len <= raf.length()) {
+                            val buf = ByteArray(e2Len)
+                            raf.seek(e2Off)
+                            raf.readFully(buf)
+                            existing2Bytes = buf
+                            hasActiveGainMap = opcodeListContainsActiveGainMap(buf)
+                        }
+                    }
+                    if (!hasActiveGainMap) {
+                        val imgW = ifd0.firstOrNull { it.tag == 0x0100 }?.let {
+                            if (it.type == 3) ByteBuffer.wrap(it.rawValueOrOffset).order(order).getShort(0).toInt() and 0xFFFF
+                            else ByteBuffer.wrap(it.rawValueOrOffset).order(order).getInt(0)
+                        } ?: 0
+                        val imgH = ifd0.firstOrNull { it.tag == 0x0101 }?.let {
+                            if (it.type == 3) ByteBuffer.wrap(it.rawValueOrOffset).order(order).getShort(0).toInt() and 0xFFFF
+                            else ByteBuffer.wrap(it.rawValueOrOffset).order(order).getInt(0)
+                        } ?: 0
+                        buildDngGainMapOpcodeList2(
+                            chars = chars,
+                            primaryResult = primaryResult,
+                            fallbackResult = fallbackResult,
+                            previewResult = lastPreviewCaptureResult,
+                            imageWidth = imgW,
+                            imageHeight = imgH,
+                        )?.let { gmOpBytes ->
+                            var wroteOpcode2 = false
+                            if (existing2Idx < 0) {
+                                ifd0.add(allocEntry(0xC74D, 7, gmOpBytes.size, gmOpBytes))
+                                wroteOpcode2 = true
+                            } else if (existing2Bytes != null) {
+                                val merged2 = mergeOpcodeList3(existing2Bytes, gmOpBytes)
+                                if (merged2 != null) {
+                                    ifd0[existing2Idx] = allocEntry(0xC74D, 7, merged2.size, merged2)
+                                    wroteOpcode2 = true
+                                }
+                            } else {
+                                ifd0[existing2Idx] = allocEntry(0xC74D, 7, gmOpBytes.size, gmOpBytes)
+                                wroteOpcode2 = true
+                            }
+                            if (wroteOpcode2) {
+                                val verIdx = ifd0.indexOfFirst { it.tag == 0xC612 }
+                                if (verIdx >= 0) {
+                                    val v = ifd0[verIdx].rawValueOrOffset
+                                    val major = v[0].toInt() and 0xFF
+                                    val minor = v[1].toInt() and 0xFF
+                                    if (major < 1 || (major == 1 && minor < 3)) {
+                                        ifd0[verIdx] = TiffEntry(0xC612, 1, 4, byteArrayOf(1, 4, 0, 0))
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
                 buildDngWarpRectilinearOpcodeList3(chars, primaryResult, fallbackResult)?.let { opBytes ->
                     var wroteOpcode3 = false
                     val existingIdx = ifd0.indexOfFirst { it.tag == 0xC74E }
@@ -8158,6 +8671,145 @@ class PhotonCameraController(
             }
         }
         return null
+    }
+
+    /**
+     * Round 190: Returns true if a DNG OpcodeList (`0xC74D` / `0xC74E`) already contains at least one
+     * `GainMap` (Opcode ID = 9) with non-identity gain values (`|g - 1.0| > 0.015`).
+     */
+    private fun opcodeListContainsActiveGainMap(bytes: ByteArray): Boolean {
+        if (bytes.size < 4) return false
+        val bb = ByteBuffer.wrap(bytes).order(ByteOrder.BIG_ENDIAN)
+        val numOpcodes = bb.getInt(0)
+        if (numOpcodes <= 0 || numOpcodes > 64) return false
+        var pos = 4
+        for (i in 0 until numOpcodes) {
+            if (pos + 16 > bytes.size) break
+            val opcodeId = bb.getInt(pos)
+            val paramSize = bb.getInt(pos + 12)
+            val pStart = pos + 16
+            if (paramSize < 0 || pStart + paramSize > bytes.size) break
+            if (opcodeId == 9 && paramSize >= 76) {
+                val pointsV = bb.getInt(pStart + 32)
+                val pointsH = bb.getInt(pStart + 36)
+                val mapPlanes = bb.getInt(pStart + 72)
+                if (pointsV in 1..256 && pointsH in 1..256 && mapPlanes in 1..4) {
+                    val gainCount = pointsV * pointsH * mapPlanes
+                    val gainsOff = pStart + 76
+                    if (gainsOff + gainCount * 4 <= pStart + paramSize) {
+                        for (gIdx in 0 until gainCount) {
+                            val g = bb.getFloat(gainsOff + gIdx * 4)
+                            if (g.isFinite() && kotlin.math.abs(g - 1.0f) > 0.015f) {
+                                return true
+                            }
+                        }
+                    }
+                }
+            }
+            pos = pStart + paramSize
+        }
+        return false
+    }
+
+    /**
+     * Round 190: Encodes Camera2 `STATISTICS_LENS_SHADING_CORRECTION_MAP` into an Adobe DNG 1.3
+     * `OpcodeList2` (Tag `0xC74D`) containing 4 Bayer-channel `GainMap` opcodes (Opcode ID = 9,
+     * big-endian, optional flag = 1, `rowPitch = 2, colPitch = 2`).
+     */
+    private fun buildDngGainMapOpcodeList2(
+        chars: CameraCharacteristics,
+        primaryResult: CaptureResult?,
+        fallbackResult: CaptureResult?,
+        previewResult: CaptureResult?,
+        imageWidth: Int,
+        imageHeight: Int,
+    ): ByteArray? {
+        val candidates = listOfNotNull(
+            try { primaryResult?.get(CaptureResult.STATISTICS_LENS_SHADING_CORRECTION_MAP) } catch (_: Exception) { null },
+            try { fallbackResult?.get(CaptureResult.STATISTICS_LENS_SHADING_CORRECTION_MAP) } catch (_: Exception) { null },
+            try { previewResult?.get(CaptureResult.STATISTICS_LENS_SHADING_CORRECTION_MAP) } catch (_: Exception) { null },
+        )
+        val lsc = candidates.firstOrNull { m ->
+            if (m.rowCount < 2 || m.columnCount < 2) return@firstOrNull false
+            var maxDev = 0f
+            for (r in 0 until m.rowCount) {
+                for (c in 0 until m.columnCount) {
+                    for (ch in 0..3) {
+                        val g = m.getGainFactor(ch, c, r)
+                        if (g.isFinite()) {
+                            val dev = kotlin.math.abs(g - 1.0f)
+                            if (dev > maxDev) maxDev = dev
+                        }
+                    }
+                }
+            }
+            maxDev > 0.015f
+        } ?: return null
+
+        val activeArr = chars.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE)
+        val w = if (imageWidth > 0) imageWidth else (activeArr?.width() ?: return null)
+        val h = if (imageHeight > 0) imageHeight else (activeArr?.height() ?: return null)
+        if (w < 4 || h < 4) return null
+
+        val rows = lsc.rowCount
+        val cols = lsc.columnCount
+        val spacingV = 1.0 / (rows - 1).coerceAtLeast(1).toDouble()
+        val spacingH = 1.0 / (cols - 1).coerceAtLeast(1).toDouble()
+
+        // Map Camera2 RggbChannelVector indices (0=R, 1=Geven, 2=Godd, 3=B) to Bayer 2x2 (top, left)
+        val cfa = chars.get(CameraCharacteristics.SENSOR_INFO_COLOR_FILTER_ARRANGEMENT)
+            ?: CameraCharacteristics.SENSOR_INFO_COLOR_FILTER_ARRANGEMENT_RGGB
+        // Each entry: Triple(topOffset, leftOffset, lscChannelIdx)
+        val quadOrder: List<Triple<Int, Int, Int>> = when (cfa) {
+            CameraCharacteristics.SENSOR_INFO_COLOR_FILTER_ARRANGEMENT_GRBG -> listOf(
+                Triple(0, 0, 1), Triple(0, 1, 0), Triple(1, 0, 3), Triple(1, 1, 2),
+            )
+            CameraCharacteristics.SENSOR_INFO_COLOR_FILTER_ARRANGEMENT_GBRG -> listOf(
+                Triple(0, 0, 2), Triple(0, 1, 3), Triple(1, 0, 0), Triple(1, 1, 1),
+            )
+            CameraCharacteristics.SENSOR_INFO_COLOR_FILTER_ARRANGEMENT_BGGR -> listOf(
+                Triple(0, 0, 3), Triple(0, 1, 2), Triple(1, 0, 1), Triple(1, 1, 0),
+            )
+            else -> listOf( // RGGB default
+                Triple(0, 0, 0), Triple(0, 1, 1), Triple(1, 0, 2), Triple(1, 1, 3),
+            )
+        }
+
+        val gainCount = rows * cols
+        val paramSize = 76 + gainCount * 4
+        val perOpcodeBytes = 16 + paramSize
+        val totalBytes = 4 + 4 * perOpcodeBytes
+        val buf = ByteBuffer.allocate(totalBytes).order(ByteOrder.BIG_ENDIAN)
+        buf.putInt(4) // 4 Bayer sub-channel GainMap opcodes
+
+        for ((topOff, leftOff, chIdx) in quadOrder) {
+            buf.putInt(9) // Opcode ID = 9 (Adobe DNG 1.3 GainMap)
+            buf.putInt(0x01030000) // DNG 1.3.0.0
+            buf.putInt(1) // flags = 1 (Optional)
+            buf.putInt(paramSize)
+            buf.putInt(topOff) // top
+            buf.putInt(leftOff) // left
+            buf.putInt(h) // bottom
+            buf.putInt(w) // right
+            buf.putInt(0) // plane
+            buf.putInt(1) // planes
+            buf.putInt(2) // rowPitch
+            buf.putInt(2) // colPitch
+            buf.putInt(rows) // mapPointsV
+            buf.putInt(cols) // mapPointsH
+            buf.putDouble(spacingV) // mapSpacingV
+            buf.putDouble(spacingH) // mapSpacingH
+            buf.putDouble(0.0) // mapOriginV
+            buf.putDouble(0.0) // mapOriginH
+            buf.putInt(1) // mapPlanes
+            for (r in 0 until rows) {
+                for (c in 0 until cols) {
+                    val g = lsc.getGainFactor(chIdx, c, r)
+                    buf.putFloat(if (g.isFinite() && g > 0.05f) g.coerceIn(0.5f, 8.0f) else 1.0f)
+                }
+            }
+        }
+        return buf.array()
     }
 
     private fun opcodeList3ContainsWarp(bytes: ByteArray): Boolean {
@@ -8500,6 +9152,7 @@ class PhotonCameraController(
         } else {
             openGeneration.incrementAndGet()
         }
+        previewFirstFrameEmittedGen = -1L
         activity.runOnUiThread { stopOrientationListenerOnUi() }
         val handler = cameraHandler
         if (handler == null) {
@@ -8536,7 +9189,7 @@ class PhotonCameraController(
         lastAutoMeterAdjustMs = 0L
         lockMode = AfAeLockMode.AUTO
         afRegion = null
-        aeRegion = null
+        aeRegions = null
         lockedLumaGrid = null
         tapLockChangeStreak = 0
         lastAutoAeHasTelemetry = false
@@ -9268,6 +9921,7 @@ class PhotonCameraController(
                 val req = device.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE)
                 req.addTarget(stillRdr.surface)
                 applyExposureAndAfToBuilder(req, lockForStillCapture = true)
+                applyCamera2OpticalAndStatsRequests(req, activeStillChars ?: activeChars, activeSupportsRaw)
                 session.capture(req.build(), object : CameraCaptureSession.CaptureCallback() {
                     override fun onCaptureCompleted(s: CameraCaptureSession, r: CaptureRequest, cr: TotalCaptureResult) {
                         calibResult.set(cr)
@@ -9543,6 +10197,7 @@ class PhotonCameraController(
                             sb.appendLine("  T_submit->HardwareReady (Total HW Capture): ${msDiff(tSubmitNs.get(), tReadyNs)}")
                             sb.appendLine("  T_dngWrite: ${msDiff(tDngStartNs, tDngWriteDoneNs)} | T_exifPatch: ${msDiff(tDngWriteDoneNs, tExifDoneNs)} | DngBytes: ${tmpDng.length()}")
                             sb.appendLine("  T_submit->DngReady (Total Native): ${msDiff(tSubmitNs.get(), tExifDoneNs)} | DiagPreWait: ${msDiff(tDiagStartNs, tSubmitNs.get())}")
+                            appendCamera2OpticalAndSensorApiDiag(sb, stillChars, dngResult, tmpDng)
                             sb.appendLine("  FpsRanges: $fpsRangesStr | PreviewFrameDur: ${prevFrameDurNs?.let { String.format(Locale.US, "%.1fms", it / 1e6) } ?: "n/a"} | StillFrameDur: ${stillFrameDurNs?.let { String.format(Locale.US, "%.1fms", it / 1e6) } ?: "n/a"}")
                             sb.appendLine("--- DNG IFD0 Tags (as written by DngCreator) ---")
                             appendDngIfd0Tags(sb, tmpDng)
@@ -9631,8 +10286,8 @@ class PhotonCameraController(
                 val req = device.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE)
                 req.addTarget(stillRdr.surface)
                 applyExposureAndAfToBuilder(req, lockForStillCapture = true)
+                applyCamera2OpticalAndStatsRequests(req, activeStillChars ?: activeChars, activeSupportsRaw)
                 if (activeSupportsRaw) {
-                    req.set(CaptureRequest.STATISTICS_LENS_SHADING_MAP_MODE, CameraMetadata.STATISTICS_LENS_SHADING_MAP_MODE_ON)
                     try { req.set(CaptureRequest.NOISE_REDUCTION_MODE, CameraMetadata.NOISE_REDUCTION_MODE_OFF) } catch (_: Exception) {}
                     try { req.set(CaptureRequest.COLOR_CORRECTION_ABERRATION_MODE, CameraMetadata.COLOR_CORRECTION_ABERRATION_MODE_OFF) } catch (_: Exception) {}
                     try { req.set(CaptureRequest.HOT_PIXEL_MODE, CameraMetadata.HOT_PIXEL_MODE_FAST) } catch (_: Exception) {}
@@ -9961,7 +10616,9 @@ class PhotonCameraController(
         sb.appendLine("--- Environment & Hardware Audit ---")
         sb.appendLine("Device: ${Build.MANUFACTURER} ${Build.MODEL} (${Build.DEVICE}) | Android SDK ${Build.VERSION.SDK_INT} (${Build.VERSION.RELEASE})")
         sb.appendLine("Permissions: CAMERA=$camPerm | LOCATION=${fineLoc || coarseLoc} (fine=$fineLoc) | READ_MEDIA=$mediaPerm")
-        sb.appendLine("AfAeLock: mode=$lockMode holdActive=$lockedAeHoldActive manualHold=$lockedAeUseManualHold remeterPending=$remeterPending expNs=$lockedAeExposureNs iso=$lockedAeIso boost=$lockedAePostRawBoost aeRegion=${aeRegion?.rect}")
+        val diagMaxAeRegions = activeMaxAeRegions()
+        val diagAeRegions = aeRegions?.joinToString(prefix = "[", postfix = "]") { "${it.rect}@w${it.meteringWeight}" } ?: "null"
+        sb.appendLine("AfAeLock: mode=$lockMode holdActive=$lockedAeHoldActive manualHold=$lockedAeUseManualHold remeterPending=$remeterPending expNs=$lockedAeExposureNs iso=$lockedAeIso boost=$lockedAePostRawBoost maxAeRegions=$diagMaxAeRegions aeStrategy=${activeAeMeteringStrategyLabel(diagMaxAeRegions)} aeRegions=$diagAeRegions")
         sb.appendLine("RearLogicalCameras (${camDetails.size}):")
         for (line in camDetails) {
             sb.appendLine("  $line")
@@ -10168,6 +10825,7 @@ class PhotonCameraController(
             sb.appendLine("  PreviewMeasuredFps=${String.format(Locale.US, "%.1ffps", autoPreviewFps)} (emaDelta=${String.format(Locale.US, "%.1fms", emaPreviewFrameDeltaMs)}, frames=$previewFrameCount) | AeState=${previewRes?.get(CaptureResult.CONTROL_AE_STATE)} | AfState=${previewRes?.get(CaptureResult.CONTROL_AF_STATE)} | AwbState=${previewRes?.get(CaptureResult.CONTROL_AWB_STATE)}")
 
             val warnings = mutableListOf<String>()
+            var apiMetaDiag: Map<String, Any?> = emptyMap()
             val (subPreviewCorrupt, subBlackBorderFrac) = inspectSubPreviewCorruption(previewSnap)
             var rawCorruptDetected = activeSupportsRaw && lastRawBufferCorrupt
             if (blackScreen) warnings.add("BLACK_SCREEN")
@@ -10322,6 +10980,16 @@ class PhotonCameraController(
                             "shadowsBias" to shBias,
                             "oisSupported" to oisSupported,
                             "halMaxExpMs" to halMaxExpMs,
+                            "lscAvailable" to (apiMetaDiag["lscAvailable"] ?: false),
+                            "lscIsIdentity" to (apiMetaDiag["lscIsIdentity"] ?: true),
+                            "lscMaxGain" to (apiMetaDiag["lscMaxGain"] ?: 1.0),
+                            "noiseProfileAvailable" to (apiMetaDiag["noiseProfileAvailable"] ?: false),
+                            "dynWhiteLevel" to apiMetaDiag["dynWhiteLevel"],
+                            "staticWhiteLevel" to apiMetaDiag["staticWhiteLevel"],
+                            "hotPixelMapCount" to (apiMetaDiag["hotPixelMapCount"] ?: 0),
+                            "oisModeActive" to (apiMetaDiag["oisModeActive"] ?: false),
+                            "oisSampleCount" to (apiMetaDiag["oisSampleCount"] ?: 0),
+                            "rollingShutterMs" to (apiMetaDiag["rollingShutterMs"] ?: -1.0),
                             "warnings" to warnings.toList(),
                             "score" to score,
                             "report" to sb.toString().trimEnd(),
@@ -10517,6 +11185,7 @@ class PhotonCameraController(
                             sb.appendLine("  T_started->onCaptureCompleted: ${msDiff(tCaptureStartedNs.get(), tResultDoneNs.get())} | T_started->onImageAvailable: ${msDiff(tCaptureStartedNs.get(), tImageAvailNs.get())}")
                             sb.appendLine("  T_submit->HardwareReady: ${msDiff(tSubmitNs.get(), tReadyNs)} | T_dngWrite: ${msDiff(tDngStartNs, tDngWriteDoneNs)} | T_exifPatch: ${msDiff(tDngWriteDoneNs, tExifDoneNs)} | DngBytes: ${tmpDng.length()}")
                             sb.appendLine("  T_submit->DngReady: ${msDiff(tSubmitNs.get(), tExifDoneNs)} | ProbePreWait: ${msDiff(tProbeStartNs, tSubmitNs.get())} | PreviewFrameDur: ${prevFrameDurNs?.let { String.format(Locale.US, "%.1fms", it / 1e6) } ?: "n/a"} | StillFrameDur: ${stillFrameDurNs?.let { String.format(Locale.US, "%.1fms", it / 1e6) } ?: "n/a"}")
+                            apiMetaDiag = appendCamera2OpticalAndSensorApiDiag(sb, stillChars, dngResult, tmpDng)
                             sb.appendLine("--- DNG IFD0 Tags (as written by DngCreator) ---")
                             appendDngIfd0Tags(sb, tmpDng)
 
@@ -10643,8 +11312,8 @@ class PhotonCameraController(
                 val req = device.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE)
                 req.addTarget(stillRdr.surface)
                 applyExposureAndAfToBuilder(req, lockForStillCapture = true)
+                applyCamera2OpticalAndStatsRequests(req, activeStillChars ?: activeChars, activeSupportsRaw)
                 if (activeSupportsRaw) {
-                    req.set(CaptureRequest.STATISTICS_LENS_SHADING_MAP_MODE, CameraMetadata.STATISTICS_LENS_SHADING_MAP_MODE_ON)
                     try { req.set(CaptureRequest.NOISE_REDUCTION_MODE, CameraMetadata.NOISE_REDUCTION_MODE_OFF) } catch (_: Exception) {}
                     try { req.set(CaptureRequest.COLOR_CORRECTION_ABERRATION_MODE, CameraMetadata.COLOR_CORRECTION_ABERRATION_MODE_OFF) } catch (_: Exception) {}
                     try { req.set(CaptureRequest.HOT_PIXEL_MODE, CameraMetadata.HOT_PIXEL_MODE_FAST) } catch (_: Exception) {}

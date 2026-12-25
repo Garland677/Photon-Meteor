@@ -368,7 +368,14 @@ class MainActivity : FlutterActivity() {
                 "setSplitAeRegion" -> {
                     val nx = call.argument<Double>("nx") ?: 0.5
                     val ny = call.argument<Double>("ny") ?: 0.5
-                    controller.setSplitAeRegion(nx, ny)
+                    val dragging = call.argument<Boolean>("dragging") ?: false
+                    controller.setSplitAeRegion(nx, ny, dragging)
+                    result.success(true)
+                }
+                "setSplitAfRegion" -> {
+                    val nx = call.argument<Double>("nx") ?: 0.5
+                    val ny = call.argument<Double>("ny") ?: 0.5
+                    controller.setSplitAfRegion(nx, ny)
                     result.success(true)
                 }
                 "startFlashPrepare" -> {

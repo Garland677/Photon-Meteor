@@ -122,6 +122,10 @@ class CameraCaptureResult {
     this.previewFrameHeight = 0,
     this.hdrFramePaths = const [],
     this.hdrFrameExposureProducts = const [],
+    this.hdrDynamicWhiteLevels = const [],
+    this.hdrNoiseProfiles = const [],
+    this.hdrOisShiftsPx = const [],
+    this.hdrRollingShutterSkewNs = const [],
     this.hdrExtendStops = 0,
     this.capturedAtMs,
   });
@@ -140,6 +144,10 @@ class CameraCaptureResult {
   final int previewFrameHeight;
   final List<String> hdrFramePaths;
   final List<double> hdrFrameExposureProducts;
+  final List<int?> hdrDynamicWhiteLevels;
+  final List<List<List<double>>?> hdrNoiseProfiles;
+  final List<List<double>?> hdrOisShiftsPx;
+  final List<int?> hdrRollingShutterSkewNs;
   final int hdrExtendStops;
   final int? capturedAtMs;
 
@@ -164,6 +172,34 @@ class CameraCaptureResult {
         hdrFrameExposureProducts: (map['hdrFrameExposureProducts'] as List<dynamic>?)
                 ?.whereType<num>()
                 .map((e) => e.toDouble())
+                .toList() ??
+            const [],
+        hdrDynamicWhiteLevels: (map['hdrDynamicWhiteLevels'] as List<dynamic>?)
+                ?.map((e) => (e as num?)?.toInt())
+                .toList() ??
+            const [],
+        hdrNoiseProfiles: (map['hdrNoiseProfiles'] as List<dynamic>?)
+                ?.map((frameNp) {
+                  if (frameNp is! List<dynamic>) return null;
+                  return frameNp
+                      .whereType<List<dynamic>>()
+                      .where((p) => p.length >= 2 && p[0] is num && p[1] is num)
+                      .map((p) => [(p[0] as num).toDouble(), (p[1] as num).toDouble()])
+                      .toList();
+                })
+                .toList() ??
+            const [],
+        hdrOisShiftsPx: (map['hdrOisShiftsPx'] as List<dynamic>?)
+                ?.map((shift) {
+                  if (shift is List<dynamic> && shift.length >= 2 && shift[0] is num && shift[1] is num) {
+                    return [(shift[0] as num).toDouble(), (shift[1] as num).toDouble()];
+                  }
+                  return null;
+                })
+                .toList() ??
+            const [],
+        hdrRollingShutterSkewNs: (map['hdrRollingShutterSkewNs'] as List<dynamic>?)
+                ?.map((e) => (e as num?)?.toInt())
                 .toList() ??
             const [],
         hdrExtendStops: (map['hdrExtendStops'] as num?)?.toInt() ?? 0,
@@ -217,6 +253,8 @@ class CameraBridge {
   VoidCallback? onCaptureExposed;
   VoidCallback? onVolumeShutterRelease;
   ValueChanged<int>? onOrientationChanged;
+  void Function(double gx, double gy, double gz)? onGravityChanged;
+  ValueChanged<int>? onPreviewFirstFrame;
   void Function(int exposureNs, int iso)? onExposureTelemetry;
   ValueChanged<CameraFlashState>? onFlashStateChanged;
 
@@ -231,6 +269,16 @@ class CameraBridge {
       final args = call.arguments as Map<dynamic, dynamic>?;
       final deg = (args?['degrees'] as num?)?.toInt() ?? 0;
       onOrientationChanged?.call(deg);
+    } else if (call.method == 'onGravityChanged') {
+      final args = call.arguments as Map<dynamic, dynamic>?;
+      final gx = (args?['gx'] as num?)?.toDouble() ?? 0.0;
+      final gy = (args?['gy'] as num?)?.toDouble() ?? 0.0;
+      final gz = (args?['gz'] as num?)?.toDouble() ?? 0.0;
+      onGravityChanged?.call(gx, gy, gz);
+    } else if (call.method == 'onPreviewFirstFrame') {
+      final args = call.arguments as Map<dynamic, dynamic>?;
+      final gen = (args?['generation'] as num?)?.toInt() ?? 0;
+      onPreviewFirstFrame?.call(gen);
     } else if (call.method == 'onExposureTelemetry') {
       final args = call.arguments as Map<dynamic, dynamic>?;
       final expNs = (args?['exposureNs'] as num?)?.toInt() ?? 0;
@@ -339,10 +387,21 @@ class CameraBridge {
     } catch (_) {}
   }
 
-  Future<void> setSplitAeRegion(double nx, double ny) async {
+  Future<void> setSplitAeRegion(double nx, double ny, {bool dragging = false}) async {
     if (!Platform.isAndroid) return;
     try {
       await _channel.invokeMethod('setSplitAeRegion', {
+        'nx': nx.clamp(0.0, 1.0),
+        'ny': ny.clamp(0.0, 1.0),
+        'dragging': dragging,
+      });
+    } catch (_) {}
+  }
+
+  Future<void> setSplitAfRegion(double nx, double ny) async {
+    if (!Platform.isAndroid) return;
+    try {
+      await _channel.invokeMethod('setSplitAfRegion', {
         'nx': nx.clamp(0.0, 1.0),
         'ny': ny.clamp(0.0, 1.0),
       });

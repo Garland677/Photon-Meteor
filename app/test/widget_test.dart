@@ -368,7 +368,7 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.text('沿用还原'), findsOneWidget);
     expect(find.text('中灰感知'), findsNothing);
-    expect(find.text('锁定原始'), findsOneWidget);
+    expect(find.text('锁定还原'), findsOneWidget);
     expect(find.text('左旋 90°'), findsNothing);
     expect(find.text('右旋 90°'), findsNothing);
     await tester.tap(find.byKey(const ValueKey<String>('rotate_right_btn')));
@@ -1406,12 +1406,12 @@ void main() {
     expect(absRect.top, lessThan(strayTolRect.top));
     expect(strayTolRect.top, lessThan(strayPermRect.top));
 
-    // 4. Round-112: Projection tab shows 2 segments with 锁定原始 selected by default
+    // 4. Round-112: Projection tab shows 2 segments with 锁定还原 selected by default
     await tester.tap(find.text('投影'));
     await tester.pumpAndSettle();
     expect(find.text('沿用还原'), findsOneWidget);
     expect(find.text('中灰感知'), findsNothing);
-    expect(find.text('锁定原始'), findsOneWidget);
+    expect(find.text('锁定还原'), findsOneWidget);
   });
 
   testWidgets(
@@ -9720,4 +9720,58 @@ void main() {
       );
     },
   );
+
+  test('Round-192 default input metering stays Manual while camera capture can override to SceneAverage', () {
+    final defaultDoc = EditDocument.defaults();
+    expect(defaultDoc.input.autoExposureMode, InputMeteringMode.manual);
+    expect(defaultDoc.print.autoExposureMode, AutoExposureMode.sceneAverage);
+
+    final cameraDoc = defaultDoc.copyWith(
+      input: defaultDoc.input.copyWith(autoExposureMode: InputMeteringMode.sceneAverage),
+    );
+    expect(cameraDoc.input.autoExposureMode, InputMeteringMode.sceneAverage);
+    final roundTripped = EditDocument.fromJson(cameraDoc.toJson());
+    expect(roundTripped.input.autoExposureMode, InputMeteringMode.sceneAverage);
+    expect(roundTripped.print.autoExposureMode, AutoExposureMode.sceneAverage);
+  });
+
+  test('Round-193 camera capture keeps Manual metering when flash + point metering are both active', () {
+    expect(
+      CameraPage.resolveCameraCaptureInputMeteringMode(
+        capturedWithFlash: false,
+        pointMeteringActive: false,
+      ),
+      InputMeteringMode.sceneAverage,
+    );
+    expect(
+      CameraPage.resolveCameraCaptureInputMeteringMode(
+        capturedWithFlash: false,
+        pointMeteringActive: true,
+      ),
+      InputMeteringMode.sceneAverage,
+    );
+    expect(
+      CameraPage.resolveCameraCaptureInputMeteringMode(
+        capturedWithFlash: true,
+        pointMeteringActive: false,
+      ),
+      InputMeteringMode.sceneAverage,
+    );
+    expect(
+      CameraPage.resolveCameraCaptureInputMeteringMode(
+        capturedWithFlash: true,
+        pointMeteringActive: true,
+      ),
+      InputMeteringMode.manual,
+    );
+  });
+
+  test('Round-194/195 spot AE metering ring matches 0.150 short-edge radius while AF ring stays 26dp', () {
+    expect(CameraPage.kAfRingRadius, 26.0);
+    expect(CameraPage.kSpotAeRadiusFrac, closeTo(0.150, 1e-6));
+    expect(CameraPage.computeSpotAeRingRadius(const Size(360, 480)), closeTo(54.0, 1e-3));
+    expect(CameraPage.computeSpotAeRingRadius(const Size(400, 300)), closeTo(45.0, 1e-3));
+    expect(CameraPage.computeSpotAeRingRadius(const Size(100, 100)), 32.0);
+    expect(CameraPage.computeSpotAeRingRadius(const Size(1000, 1000)), 120.0);
+  });
 }

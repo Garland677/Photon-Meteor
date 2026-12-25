@@ -5825,4 +5825,38 @@ mod tests {
         );
     }
 
+    #[test]
+    fn round192_print_lock_restore_target_luma_follows_input_metering_mode() {
+        use photon_core::schema::InputMeteringMode;
+        use crate::pipeline::{compute_original_meter_luma, compute_print_lock_restore_target_luma};
+
+        let img = DecodedImage {
+            width: 4,
+            height: 4,
+            linear_rec2020: vec![[0.5, 0.5, 0.5]; 16],
+            is_raw: true,
+            camera_make: None,
+            camera_model: None,
+            distortion: None,
+            detected_color_space: None,
+        };
+        let orig_y = compute_original_meter_luma(&img);
+        assert!((orig_y - 0.5).abs() < 1e-3, "expected orig_y ~0.5, got {orig_y}");
+
+        let mut doc = EditDocument::default();
+        doc.input.auto_exposure_mode = InputMeteringMode::Manual;
+        let lock_manual = compute_print_lock_restore_target_luma(&img, &doc);
+        assert!(
+            (lock_manual - orig_y).abs() < 1e-6,
+            "Manual restore should lock to original 0 EV ({orig_y}), got {lock_manual}"
+        );
+
+        doc.input.auto_exposure_mode = InputMeteringMode::SceneAverage;
+        let lock_avg = compute_print_lock_restore_target_luma(&img, &doc);
+        assert!(
+            (lock_avg - 0.184).abs() < 1e-6,
+            "SceneAverage restore should lock to 0.184 (average metering 0 EV), got {lock_avg}"
+        );
+    }
+
 }

@@ -15,6 +15,17 @@ int APIENTRY wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE prev,
 
   // Initialize COM, so that it is available for use in the library and/or
   // plugins.
+  // Synchronize with any immediately preceding instance still finishing DLL/GPU teardown
+  // so reopening right after close never collides on GPU shader cache or settings/library files.
+  HANDLE lifecycle_mutex = ::CreateMutexW(nullptr, FALSE, L"Local\\PhotonMeteor_LifecycleMutex");
+  bool owns_lifecycle_mutex = false;
+  if (lifecycle_mutex != nullptr) {
+    DWORD wait_res = ::WaitForSingleObject(lifecycle_mutex, 4000);
+    if (wait_res == WAIT_OBJECT_0 || wait_res == WAIT_ABANDONED) {
+      owns_lifecycle_mutex = true;
+    }
+  }
+
   ::CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
 
   flutter::DartProject project(L"data");
@@ -44,6 +55,19 @@ int APIENTRY wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE prev,
     ::DispatchMessage(&msg);
   }
 
+  window.Destroy();
   ::CoUninitialize();
+
+  if (lifecycle_mutex != nullptr) {
+    if (owns_lifecycle_mutex) {
+      ::ReleaseMutex(lifecycle_mutex);
+    }
+    ::CloseHandle(lifecycle_mutex);
+  }
+
+  // Terminate immediately after FlutterWindow and COM have cleanly shut down so background
+  // native worker threadpools (Rayon/wgpu/ANGLE) cannot hang or crash in DllMain(DLL_PROCESS_DETACH)
+  // and leave a zombie process behind when the user quickly reopens the app.
+  ::TerminateProcess(::GetCurrentProcess(), EXIT_SUCCESS);
   return EXIT_SUCCESS;
 }
