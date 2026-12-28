@@ -396,6 +396,80 @@ pub unsafe extern "C" fn photon_inspect_image_json(path_utf8: *const c_char) -> 
 ///
 /// # Safety
 /// `pm_json` must be a valid null-terminated UTF-8 C string.
+/// Round 204: Fast full-image linear Bayer SNR estimator for camera RAW captures.
+///
+/// # Safety
+/// `path_utf8` must be a valid null-terminated UTF-8 C string.
+#[no_mangle]
+pub unsafe extern "C" fn photon_estimate_raw_snr_json(path_utf8: *const c_char) -> *mut c_char {
+    let Some(path_str) = (unsafe { from_c_str(path_utf8) }) else {
+        return into_raw_c_string(r#"{"ok":false,"error":"invalid utf8 path"}"#.to_string());
+    };
+    match photon_core::decode::estimate_raw_snr_from_file(Path::new(&path_str)) {
+        Ok(est) => into_raw_c_string(
+            serde_json::to_string(&est).unwrap_or_else(|e| format!("{{\"ok\":false,\"error\":\"{e}\"}}")),
+        ),
+        Err(e) => into_raw_c_string(format!(
+            r#"{{"ok":false,"error":{}}}"#,
+            serde_json::json!(e.to_string())
+        )),
+    }
+}
+
+/// Round 204: Measures projection-stage spot metering EV delta on a fast low-resolution
+/// lightplate decode (`max_long_edge = 640`), avoiding full-resolution export cost.
+/// Returns `0.0` on any decode/render error so capture finalization never fails.
+///
+/// # Safety
+/// `path_utf8` and `doc_json_utf8` must be valid null-terminated UTF-8 C strings.
+#[no_mangle]
+pub unsafe extern "C" fn photon_measure_projection_spot_meter_ev(
+    path_utf8: *const c_char,
+    doc_json_utf8: *const c_char,
+    norm_x: f32,
+    norm_y: f32,
+    radius_frac: f32,
+) -> f32 {
+    let Some(path_str) = (unsafe { from_c_str(path_utf8) }) else {
+        return 0.0;
+    };
+    let Some(doc_str) = (unsafe { from_c_str(doc_json_utf8) }) else {
+        return 0.0;
+    };
+    let doc = match serde_json::from_str::<EditDocument>(&doc_str) {
+        Ok(d) => d,
+        Err(e) => {
+            eprintln!("[PhotonFFI] spot_meter EditDocument parse failed: {e}");
+            return 0.0;
+        }
+    };
+    let low_res_img = match decode_image_file_with_binning(Path::new(&path_str), Some(640), 1) {
+        Ok(img) => img,
+        Err(e) => {
+            eprintln!("[PhotonFFI] spot_meter low-res decode failed for '{path_str}': {e}");
+            return 0.0;
+        }
+    };
+    let mut guard = match export_engine_mutex().lock() {
+        Ok(g) => g,
+        Err(p) => p.into_inner(),
+    };
+    let engine = match ensure_export_engine(&mut guard) {
+        Ok(eng) => eng,
+        Err(e) => {
+            eprintln!("[PhotonFFI] spot_meter GPU engine unavailable: {e}");
+            return 0.0;
+        }
+    };
+    match engine.measure_projection_spot_meter_ev(&low_res_img, &doc, norm_x, norm_y, radius_frac) {
+        Ok(ev) => ev,
+        Err(e) => {
+            eprintln!("[PhotonFFI] spot_meter render failed: {e}");
+            0.0
+        }
+    }
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn photon_validate_preset_json(pm_json: *const c_char) -> *mut c_char {
     let Some(raw) = (unsafe { from_c_str(pm_json) }) else {

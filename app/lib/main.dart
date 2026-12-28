@@ -43,6 +43,8 @@ class _PhotonMeteorAppState extends State<PhotonMeteorApp> {
       widget.initialSettings?.previewQuality ?? PreviewQuality.platformDefault;
   late DefaultBinningPreference _defaultBinning =
       widget.initialSettings?.defaultBinning ?? DefaultBinningPreference.auto12Mp;
+  late bool _cameraAutoBinLowSnr =
+      widget.initialSettings?.cameraAutoBinLowSnr ?? true;
   late String? _windowsLightplateDir = widget.initialSettings?.windowsLightplateDir;
   late int _cameraSubpreviewFps = (widget.initialSettings?.cameraSubpreviewFps ?? 10).clamp(5, 15);
   late bool _swapCameraPreviews = widget.initialSettings?.swapCameraPreviews ?? false;
@@ -65,6 +67,7 @@ class _PhotonMeteorAppState extends State<PhotonMeteorApp> {
       _overrideLocale = s.overrideLocale;
       _previewQuality = s.previewQuality;
       _defaultBinning = s.defaultBinning;
+      _cameraAutoBinLowSnr = s.cameraAutoBinLowSnr;
       _windowsLightplateDir = s.windowsLightplateDir;
       _cameraSubpreviewFps = s.cameraSubpreviewFps.clamp(5, 15);
       _swapCameraPreviews = s.swapCameraPreviews;
@@ -81,6 +84,7 @@ class _PhotonMeteorAppState extends State<PhotonMeteorApp> {
           clearLocale: _overrideLocale == null,
           previewQuality: _previewQuality,
           defaultBinning: _defaultBinning,
+          cameraAutoBinLowSnr: _cameraAutoBinLowSnr,
           windowsLightplateDir: _windowsLightplateDir,
           clearWindowsLightplateDir: _windowsLightplateDir == null,
         ),
@@ -130,6 +134,7 @@ class _PhotonMeteorAppState extends State<PhotonMeteorApp> {
         overrideLocale: _overrideLocale,
         previewQuality: _previewQuality,
         defaultBinning: _defaultBinning,
+        cameraAutoBinLowSnr: _cameraAutoBinLowSnr,
         windowsLightplateDir: _windowsLightplateDir,
         cameraSubpreviewFps: _cameraSubpreviewFps,
         swapCameraPreviews: _swapCameraPreviews,
@@ -147,6 +152,10 @@ class _PhotonMeteorAppState extends State<PhotonMeteorApp> {
         },
         onDefaultBinningChanged: (binning) {
           setState(() => _defaultBinning = binning);
+          _persistGlobalSettings();
+        },
+        onCameraAutoBinLowSnrChanged: (enabled) {
+          setState(() => _cameraAutoBinLowSnr = enabled);
           _persistGlobalSettings();
         },
         onWindowsLightplateDirChanged: (dir) {

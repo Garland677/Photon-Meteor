@@ -620,12 +620,13 @@ fn inspect_raw_metadata(
     }
     match rawler::decode_file(path) {
         Ok(raw) => {
+            let eff_ori = resolve_raw_orientation(path, raw.orientation);
             let (w, h) = oriented_dimensions(
                 raw.crop_area
                     .or(raw.active_area)
                     .map(|r| (r.d.w as u32, r.d.h as u32))
                     .unwrap_or((raw.width as u32, raw.height as u32)),
-                raw.orientation,
+                eff_ori,
             );
             Ok(ImageMetadata {
                 path: path.display().to_string(),
@@ -665,6 +666,70 @@ fn open_standard_reader(path: &Path) -> Result<ImageReader<std::io::BufReader<st
         .map_err(|e| CoreError::Decode(e.to_string()))
 }
 
+fn parse_tiff_ifd_orientation_slice(
+    tiff: &[u8],
+    ifd_off: usize,
+    little: bool,
+    depth: u8,
+) -> Option<u16> {
+    if depth > 2 || ifd_off + 2 > tiff.len() {
+        return None;
+    }
+    let read_u16 = |off: usize| -> Option<u16> {
+        let b: [u8; 2] = tiff.get(off..off + 2)?.try_into().ok()?;
+        Some(if little { u16::from_le_bytes(b) } else { u16::from_be_bytes(b) })
+    };
+    let read_u32 = |off: usize| -> Option<u32> {
+        let b: [u8; 4] = tiff.get(off..off + 4)?.try_into().ok()?;
+        Some(if little { u32::from_le_bytes(b) } else { u32::from_be_bytes(b) })
+    };
+    let count = read_u16(ifd_off)? as usize;
+    let mut found_ori: Option<u16> = None;
+    let mut sub_ifds: Vec<usize> = Vec::new();
+    for i in 0..count.min(256) {
+        let e = ifd_off + 2 + i * 12;
+        if e + 12 > tiff.len() {
+            break;
+        }
+        let tag = read_u16(e)?;
+        if tag == 0x0112 {
+            let val = read_u16(e + 8)?;
+            if (1..=8).contains(&val) {
+                if val != 1 {
+                    return Some(val);
+                }
+                found_ori = Some(val);
+            }
+        } else if tag == 0x014A && depth < 2 {
+            let cnt = read_u32(e + 4).unwrap_or(0) as usize;
+            if cnt == 1 {
+                if let Some(sub) = read_u32(e + 8) {
+                    sub_ifds.push(sub as usize);
+                }
+            } else if cnt > 1 && cnt <= 8 {
+                if let Some(arr_off) = read_u32(e + 8) {
+                    for k in 0..cnt {
+                        if let Some(sub) = read_u32(arr_off as usize + k * 4) {
+                            sub_ifds.push(sub as usize);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for sub in sub_ifds {
+        if let Some(val) = parse_tiff_ifd_orientation_slice(tiff, sub, little, depth + 1) {
+            if val != 1 {
+                return Some(val);
+            }
+            if found_ori.is_none() {
+                found_ori = Some(val);
+            }
+        }
+    }
+    found_ori
+}
+
 fn parse_tiff_exif_orientation(tiff: &[u8]) -> Option<u16> {
     if tiff.len() < 8 {
         return None;
@@ -682,25 +747,196 @@ fn parse_tiff_exif_orientation(tiff: &[u8]) -> Option<u16> {
         let b: [u8; 4] = tiff.get(off..off + 4)?.try_into().ok()?;
         Some(if little { u32::from_le_bytes(b) } else { u32::from_be_bytes(b) })
     };
-    if read_u16(2)? != 42 {
+    let magic = read_u16(2)?;
+    // 42 = standard TIFF/DNG/ARW/CR2/NEF; 0x0055 = Panasonic RW2; 0x4F52/0x5352 = Olympus ORF
+    if !matches!(magic, 42 | 0x0055 | 0x4F52 | 0x5352) {
         return None;
     }
     let ifd0 = read_u32(4)? as usize;
-    let count = read_u16(ifd0)? as usize;
-    for i in 0..count.min(256) {
-        let e = ifd0 + 2 + i * 12;
-        if e + 12 > tiff.len() {
-            break;
+    parse_tiff_ifd_orientation_slice(tiff, ifd0, little, 0)
+}
+
+fn read_tiff_ifd_orientation_seekable(
+    f: &mut File,
+    base_off: u64,
+    ifd_off: u64,
+    little: bool,
+    depth: u8,
+) -> Option<u16> {
+    if depth > 2 || ifd_off == 0 {
+        return None;
+    }
+    let u16_from = |b: &[u8]| -> u16 {
+        if little { u16::from_le_bytes([b[0], b[1]]) } else { u16::from_be_bytes([b[0], b[1]]) }
+    };
+    let u32_from = |b: &[u8]| -> u32 {
+        if little {
+            u32::from_le_bytes([b[0], b[1], b[2], b[3]])
+        } else {
+            u32::from_be_bytes([b[0], b[1], b[2], b[3]])
         }
-        let tag = read_u16(e)?;
+    };
+    f.seek(SeekFrom::Start(base_off.checked_add(ifd_off)?)).ok()?;
+    let mut cnt_b = [0u8; 2];
+    f.read_exact(&mut cnt_b).ok()?;
+    let count = (u16_from(&cnt_b) as usize).min(256);
+    let mut entries = vec![0u8; count * 12];
+    f.read_exact(&mut entries).ok()?;
+
+    let mut found_ori: Option<u16> = None;
+    let mut sub_ifds: Vec<u64> = Vec::new();
+    for i in 0..count {
+        let e = &entries[i * 12..(i + 1) * 12];
+        let tag = u16_from(&e[0..2]);
         if tag == 0x0112 {
-            let val = read_u16(e + 8)?;
+            let val = u16_from(&e[8..10]);
             if (1..=8).contains(&val) {
-                return Some(val);
+                if val != 1 {
+                    return Some(val);
+                }
+                found_ori = Some(val);
+            }
+        } else if tag == 0x014A && depth < 2 {
+            let cnt = u32_from(&e[4..8]) as usize;
+            if cnt == 1 {
+                let sub = u32_from(&e[8..12]) as u64;
+                if sub > 0 {
+                    sub_ifds.push(sub);
+                }
+            } else if cnt > 1 && cnt <= 8 {
+                let arr_off = u32_from(&e[8..12]) as u64;
+                if let Some(abs_off) = base_off.checked_add(arr_off) {
+                    if f.seek(SeekFrom::Start(abs_off)).is_ok() {
+                        let mut arr = vec![0u8; cnt * 4];
+                        if f.read_exact(&mut arr).is_ok() {
+                            for k in 0..cnt {
+                                let sub = u32_from(&arr[k * 4..k * 4 + 4]) as u64;
+                                if sub > 0 {
+                                    sub_ifds.push(sub);
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }
     }
+    for sub in sub_ifds {
+        if let Some(val) = read_tiff_ifd_orientation_seekable(f, base_off, sub, little, depth + 1) {
+            if val != 1 {
+                return Some(val);
+            }
+            if found_ori.is_none() {
+                found_ori = Some(val);
+            }
+        }
+    }
+    found_ori
+}
+
+fn read_tiff_exif_orientation_seekable(f: &mut File, base_off: u64) -> Option<u16> {
+    f.seek(SeekFrom::Start(base_off)).ok()?;
+    let mut hdr = [0u8; 8];
+    f.read_exact(&mut hdr).ok()?;
+    let little = match &hdr[0..2] {
+        b"II" => true,
+        b"MM" => false,
+        _ => return None,
+    };
+    let magic = if little {
+        u16::from_le_bytes([hdr[2], hdr[3]])
+    } else {
+        u16::from_be_bytes([hdr[2], hdr[3]])
+    };
+    if !matches!(magic, 42 | 0x0055 | 0x4F52 | 0x5352) {
+        return None;
+    }
+    let ifd0 = if little {
+        u32::from_le_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]) as u64
+    } else {
+        u32::from_be_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]) as u64
+    };
+    read_tiff_ifd_orientation_seekable(f, base_off, ifd0, little, 0)
+}
+
+fn read_jpeg_exif_orientation_seekable(f: &mut File) -> Option<u16> {
+    f.seek(SeekFrom::Start(2)).ok()?;
+    let mut b = [0u8; 1];
+    for _ in 0..1024 {
+        // Find 0xFF marker prefix
+        loop {
+            if f.read_exact(&mut b).is_err() {
+                return None;
+            }
+            if b[0] == 0xFF {
+                break;
+            }
+            return None;
+        }
+        // Skip fill 0xFF bytes
+        let mut marker = 0xFFu8;
+        while marker == 0xFF {
+            if f.read_exact(&mut b).is_err() {
+                return None;
+            }
+            marker = b[0];
+        }
+        if marker == 0xDA || marker == 0xD9 || marker == 0x00 {
+            return None;
+        }
+        if (0xD0..=0xD7).contains(&marker) || marker == 0x01 {
+            continue;
+        }
+        let mut len_b = [0u8; 2];
+        f.read_exact(&mut len_b).ok()?;
+        let seg_len = u16::from_be_bytes(len_b) as usize;
+        if seg_len < 2 {
+            return None;
+        }
+        let payload_len = seg_len - 2;
+        if marker == 0xE1 && payload_len >= 14 {
+            let mut seg = vec![0u8; payload_len.min(262_144)];
+            if f.read_exact(&mut seg).is_ok() {
+                if &seg[0..6] == b"Exif\0\0" {
+                    if let Some(ori) = parse_tiff_exif_orientation(&seg[6..]) {
+                        return Some(ori);
+                    }
+                }
+            }
+            if payload_len > seg.len() {
+                f.seek(SeekFrom::Current((payload_len - seg.len()) as i64)).ok()?;
+            }
+        } else {
+            f.seek(SeekFrom::Current(payload_len as i64)).ok()?;
+        }
+    }
     None
+}
+
+/// Round 203: Resolves authoritative orientation for RAW files (ARW, CR2, CR3, NEF, RAF, ORF, RW2, PEF, SRW, DNG).
+/// rawler 0.8 hardcodes `RawImage.orientation = Orientation::Normal` for all non-DNG/QTK decoders,
+/// so we consult `decoder.raw_metadata().exif.orientation` first and fall back to seekable TIFF IFD0/SubIFD parsing.
+fn resolve_raw_orientation(path: &Path, raw_ori: Orientation) -> Orientation {
+    if !matches!(raw_ori, Orientation::Normal | Orientation::Unknown) {
+        return raw_ori;
+    }
+    if let Ok(rawfile) = rawler::rawsource::RawSource::new(path) {
+        if let Ok(decoder) = rawler::get_decoder(&rawfile) {
+            if let Ok(meta) = decoder.raw_metadata(&rawfile, &rawler::decoders::RawDecodeParams::default()) {
+                if let Some(v) = meta.exif.orientation {
+                    if (1..=8).contains(&v) {
+                        return Orientation::from_u16(v);
+                    }
+                }
+            }
+        }
+    }
+    if let Ok(mut f) = File::open(path) {
+        if let Some(v) = read_tiff_exif_orientation_seekable(&mut f, 0) {
+            return Orientation::from_u16(v);
+        }
+    }
+    raw_ori
 }
 
 fn read_standard_exif_orientation(path: &Path) -> u16 {
@@ -708,18 +944,19 @@ fn read_standard_exif_orientation(path: &Path) -> u16 {
         Ok(f) => f,
         Err(_) => return 1,
     };
-    let mut buf = vec![0u8; 131_072];
-    let n = match f.read(&mut buf) {
+    let mut hdr = [0u8; 12];
+    let n = match f.read(&mut hdr) {
         Ok(n) if n >= 8 => n,
         _ => return 1,
     };
-    let data = &buf[..n];
-    // Standalone TIFF
+    let data = &hdr[..n];
+    // Standalone TIFF (seekable so IFD0 at EOF > 128KB is never truncated)
     if &data[0..2] == b"II" || &data[0..2] == b"MM" {
-        return parse_tiff_exif_orientation(data).unwrap_or(1);
+        return read_tiff_exif_orientation_seekable(&mut f, 0).unwrap_or(1);
     }
     // PNG eXIf chunk (may appear after IDAT, so seek chunk-by-chunk)
     if data.len() >= 8 && &data[0..8] == b"\x89PNG\r\n\x1a\n" {
+        let _ = f.seek(SeekFrom::Start(0));
         if let Some(exif_tiff) = extract_png_exif_chunk(&mut f) {
             return parse_tiff_exif_orientation(&exif_tiff).unwrap_or(1);
         }
@@ -727,44 +964,15 @@ fn read_standard_exif_orientation(path: &Path) -> u16 {
     }
     // RIFF WebP EXIF chunk (often appears after VP8/VP8L, so seek chunk-by-chunk)
     if data.len() >= 12 && &data[0..4] == b"RIFF" && &data[8..12] == b"WEBP" {
+        let _ = f.seek(SeekFrom::Start(0));
         if let Some(exif_tiff) = extract_webp_exif_chunk(&mut f) {
             return parse_tiff_exif_orientation(&exif_tiff).unwrap_or(1);
         }
         return 1;
     }
-    // JPEG SOI (FF D8) -> scan APP1 (FF E1) for "Exif\0\0"
+    // JPEG SOI (FF D8) -> seekable APP1 (FF E1) scan so large ICC/XMP > 128KB never hides Exif
     if data[0] == 0xFF && data[1] == 0xD8 {
-        let mut pos = 2usize;
-        while pos + 4 <= data.len() {
-            if data[pos] != 0xFF {
-                break;
-            }
-            while pos < data.len() && data[pos] == 0xFF {
-                pos += 1;
-            }
-            if pos >= data.len() {
-                break;
-            }
-            let marker = data[pos];
-            pos += 1;
-            if marker == 0xDA || marker == 0xD9 {
-                break;
-            }
-            if pos + 2 > data.len() {
-                break;
-            }
-            let seg_len = u16::from_be_bytes([data[pos], data[pos + 1]]) as usize;
-            if seg_len < 2 || pos + seg_len > data.len() {
-                break;
-            }
-            let seg = &data[pos + 2..pos + seg_len];
-            if marker == 0xE1 && seg.len() >= 14 && &seg[0..6] == b"Exif\0\0" {
-                if let Some(ori) = parse_tiff_exif_orientation(&seg[6..]) {
-                    return ori;
-                }
-            }
-            pos += seg_len;
-        }
+        return read_jpeg_exif_orientation_seekable(&mut f).unwrap_or(1);
     }
     1
 }
@@ -1886,9 +2094,10 @@ fn decode_raw_to_rec2020(
     // Round 120: PMHDR physical headroom gain is now applied pre-demosaic (for 2x2 Bayer) or fused
     // into `cam_to_rec2020_hdr` (for half/generic CFA), ensuring 10-EV scale invariance on fallback too.
 
-    // Apply orientation
+    // Apply orientation (Round 203: rawler 0.8 hardcodes Orientation::Normal for non-DNG RAWs like ARW/NEF/CR2/CR3/RAF)
+    let eff_ori = resolve_raw_orientation(path, raw.orientation);
     let (mut w, mut h) = (dem_w, dem_h);
-    (w, h, rgb_pixels) = apply_orientation_pub(w, h, rgb_pixels, raw.orientation);
+    (w, h, rgb_pixels) = apply_orientation_pub(w, h, rgb_pixels, eff_ori);
 
     // Optional final resize to fit max_long_edge cleanly
     if let Some(limit) = max_long_edge {
@@ -4543,6 +4752,467 @@ pub(crate) fn suppress_bayer_hot_pixels_with_hints(
     count
 }
 
+
+/// Full-image linear Bayer SNR estimate used for Round 204 SNR-driven auto 1/4 (2x2) pixel binning.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct RawSnrEstimate {
+    pub ok: bool,
+    pub is_raw: bool,
+    pub width: u32,
+    pub height: u32,
+    /// Full-image linear SNR in dB (`20 * log10(signal_median / noise_std)`).
+    pub snr_db: f32,
+    pub signal_median: f32,
+    pub noise_std: f32,
+    pub used_noise_profile: bool,
+    pub sample_count: usize,
+}
+
+impl RawSnrEstimate {
+    pub fn not_raw() -> Self {
+        Self {
+            ok: false,
+            is_raw: false,
+            width: 0,
+            height: 0,
+            snr_db: 99.0,
+            signal_median: 0.0,
+            noise_std: 0.0,
+            used_noise_profile: false,
+            sample_count: 0,
+        }
+    }
+}
+
+/// Computes full-image linear SNR (dB) on a normalized Bayer buffer (`0.0 = black`, `1.0 = white`)
+/// using same-channel 2x2 diagonal Laplacian residuals `|(a + d) - (b + c)| * 0.5` across a
+/// 64x64 strided grid.
+/// Round 205: Using a 2x2 same-channel quad cancels linear intensity gradients identically and
+/// never mixes different color channels (e.g. R vs B) even if CFA phase varies.
+/// When `noise_profile = Some((s_coeff, o_coeff))` is provided (DNG `0xC761`), guards empirical
+/// noise against high-frequency texture leakage.
+/// Returns `(snr_db, signal_median, noise_std, sample_count)`.
+pub fn estimate_bayer_snr_from_linear_slice(
+    bayer: &[f32],
+    w: usize,
+    h: usize,
+    g_diag_00_11: bool,
+    noise_profile: Option<(f64, f64)>,
+) -> (f32, f32, f32, usize) {
+    let sw = w / 2;
+    let sh = h / 2;
+    if sw < 6 || sh < 6 || bayer.len() < w * h {
+        return (99.0, 0.0, 0.0, 0);
+    }
+    let step_y = ((sh - 1) / 64).max(1);
+    let step_x = ((sw - 1) / 64).max(1);
+    let mut signals: Vec<f32> = Vec::with_capacity(8192);
+    let mut diffs: Vec<f32> = Vec::with_capacity(8192);
+
+    let offsets: [(usize, usize); 2] = if g_diag_00_11 {
+        [(0, 0), (1, 1)]
+    } else {
+        [(1, 0), (0, 1)]
+    };
+
+    let mut py = 0;
+    while py + 1 < sh {
+        let y0 = py * 2;
+        let y1 = (py + 1) * 2;
+        let mut px = 0;
+        while px + 1 < sw {
+            let x0 = px * 2;
+            let x1 = (px + 1) * 2;
+            for &(ox, oy) in &offsets {
+                let a = bayer[(y0 + oy) * w + (x0 + ox)];
+                let b = bayer[(y0 + oy) * w + (x1 + ox)];
+                let c = bayer[(y1 + oy) * w + (x0 + ox)];
+                let d = bayer[(y1 + oy) * w + (x1 + ox)];
+                if a.is_finite()
+                    && b.is_finite()
+                    && c.is_finite()
+                    && d.is_finite()
+                    && a < 0.92
+                    && b < 0.92
+                    && c < 0.92
+                    && d < 0.92
+                {
+                    let m = 0.25 * (a + b + c + d);
+                    if m > -0.02 {
+                        signals.push(m.max(0.0));
+                        // For i.i.d. N(0, sigma^2), Var(0.5 * ((a + d) - (b + c))) = sigma^2.
+                        diffs.push(((a + d) - (b + c)).abs() * 0.5);
+                    }
+                }
+            }
+            px += step_x;
+        }
+        py += step_y;
+    }
+
+    let sample_count = signals.len();
+    if sample_count < 16 {
+        return (99.0, 0.0, 0.0, sample_count);
+    }
+    signals.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    diffs.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+
+    let signal_median = signals[sample_count / 2].max(1e-4);
+    let q45 = diffs[((sample_count as f32 * 0.45) as usize).min(sample_count - 1)];
+    // For N(0, sigma^2), |X| 45th percentile is ~0.5978 * sigma.
+    let sigma_emp = (q45 / 0.5978).clamp(1e-5, 0.5);
+
+    let noise_std = if let Some((s_coeff, o_coeff)) = noise_profile {
+        let var_np = (s_coeff as f32 * signal_median + o_coeff as f32).max(1e-10);
+        let sigma_np = var_np.sqrt();
+        sigma_emp.min(sigma_np * 1.35).max(sigma_np * 0.35)
+    } else {
+        sigma_emp
+    };
+
+    let ratio = (signal_median / noise_std.max(1e-6)).max(1e-6);
+    let snr_db = 20.0 * ratio.log10();
+    (snr_db, signal_median, noise_std, sample_count)
+}
+
+/// Estimates full-image linear Bayer SNR directly from a RAW/DNG file.
+/// Uses an ultra-fast seek-only 64-row-pair path on contiguous uncompressed DNGs (all Android
+/// Camera2 DNGs and merged HDR DNGs), falling back to `rawler::decode_file` for compressed RAWs.
+pub fn estimate_raw_snr_from_file(path: &Path) -> Result<RawSnrEstimate, String> {
+    if !is_raw_extension(path) {
+        return Ok(RawSnrEstimate::not_raw());
+    }
+    let dng_cam_meta = crate::dng_opcodes::parse_dng_camera_metadata_from_path(path);
+    let noise_profile = dng_cam_meta.mean_noise_profile();
+
+    // Fast seek-only path for contiguous uncompressed strip DNGs (avoids loading 24-96MB into RAM).
+    if let Some(meta) = crate::hdr_merge::probe_uncompressed_dng_meta(path) {
+        if let Some(cfa_pat) = meta.cfa_pattern {
+            let g_diag_00_11 = matches!(cfa_pat, [1, 0, 2, 1] | [1, 2, 0, 1]);
+            let is_bayer = g_diag_00_11 || matches!(cfa_pat, [0, 1, 1, 2] | [2, 1, 1, 0]);
+            if is_bayer {
+                if let crate::hdr_merge::FastDngStorage::Strips {
+                    ref offsets,
+                    ref byte_counts,
+                } = meta.storage
+                {
+                    let is_contiguous = offsets.len() == 1
+                        || offsets
+                            .windows(2)
+                            .zip(byte_counts.iter())
+                            .all(|(o, &len)| o[0] + len == o[1]);
+                    if is_contiguous && !offsets.is_empty() {
+                        let w_full = meta.width;
+                        let h_full = meta.height;
+                        let is_f32_norm = meta.is_float32;
+                        let hdr_fmt_opt = crate::hdr_merge::read_pm_hdr_format(path);
+                        let is_f16_legacy = !is_f32_norm
+                            && (meta.is_float16
+                                || matches!(
+                                    hdr_fmt_opt,
+                                    Some((_, crate::hdr_merge::PmHdrFormat::Float16Raw))
+                                ));
+                        let post_hdr_gain = if let Some((hdr_stops, _)) = hdr_fmt_opt {
+                            if hdr_stops > 1e-4 {
+                                2.0_f32.powf(hdr_stops)
+                            } else {
+                                1.0
+                            }
+                        } else {
+                            1.0
+                        };
+                        let eff_black = if is_f32_norm || is_f16_legacy {
+                            [0.0_f32; 4]
+                        } else {
+                            meta.black
+                        };
+                        let eff_white = if is_f32_norm {
+                            [1.0_f32; 4]
+                        } else if is_f16_legacy {
+                            [post_hdr_gain; 4]
+                        } else {
+                            meta.white
+                        };
+                        let (g1_idx, g2_idx) = if g_diag_00_11 { (0, 3) } else { (1, 2) };
+                        let inv1 = 1.0 / (eff_white[g1_idx] - eff_black[g1_idx]).max(1e-6);
+                        let inv2 = 1.0 / (eff_white[g2_idx] - eff_black[g2_idx]).max(1e-6);
+                        let b1 = eff_black[g1_idx];
+                        let b2 = eff_black[g2_idx];
+
+                        let bytes_per_px = if is_f32_norm { 4_usize } else { 2_usize };
+                        let row_bytes = w_full * bytes_per_px;
+                        let base_off = offsets[0];
+                        let sw = w_full / 2;
+                        let sh = h_full / 2;
+                        if sw >= 6 && sh >= 6 {
+                            if let Ok(mut file) = File::open(path) {
+                                let step_y = ((sh - 1) / 64).max(1);
+                                let step_x = ((sw - 1) / 64).max(1);
+                                let mut row_quad = vec![0u8; row_bytes * 4];
+                                let mut signals: Vec<f32> = Vec::with_capacity(8192);
+                                let mut diffs: Vec<f32> = Vec::with_capacity(8192);
+                                let le = meta.little_endian;
+                                let mut io_ok = true;
+
+                                let mut py = 0;
+                                while py + 1 < sh {
+                                    let y0 = py * 2;
+                                    let byte_off = base_off + (y0 * row_bytes) as u64;
+                                    if file.seek(SeekFrom::Start(byte_off)).is_err()
+                                        || file.read_exact(&mut row_quad).is_err()
+                                    {
+                                        io_ok = false;
+                                        break;
+                                    }
+                                    let read_px = |off: usize| -> f32 {
+                                        if is_f32_norm {
+                                            if le {
+                                                f32::from_le_bytes([
+                                                    row_quad[off],
+                                                    row_quad[off + 1],
+                                                    row_quad[off + 2],
+                                                    row_quad[off + 3],
+                                                ])
+                                            } else {
+                                                f32::from_be_bytes([
+                                                    row_quad[off],
+                                                    row_quad[off + 1],
+                                                    row_quad[off + 2],
+                                                    row_quad[off + 3],
+                                                ])
+                                            }
+                                        } else {
+                                            let bits = if le {
+                                                u16::from_le_bytes([row_quad[off], row_quad[off + 1]])
+                                            } else {
+                                                u16::from_be_bytes([row_quad[off], row_quad[off + 1]])
+                                            };
+                                            if is_f16_legacy {
+                                                crate::hdr_merge::f16_bits_to_f32(bits)
+                                            } else {
+                                                bits as f32
+                                            }
+                                        }
+                                    };
+                                    let (o1x, o1y, o2x, o2y) = if g_diag_00_11 {
+                                        (0_usize, 0_usize, 1_usize, 1_usize)
+                                    } else {
+                                        (1_usize, 0_usize, 0_usize, 1_usize)
+                                    };
+                                    let mut px = 0;
+                                    while px + 1 < sw {
+                                        let x0 = px * 2;
+                                        let x1 = (px + 1) * 2;
+                                        for &(ox, oy, b_ch, inv_ch) in &[
+                                            (o1x, o1y, b1, inv1),
+                                            (o2x, o2y, b2, inv2),
+                                        ] {
+                                            let r0 = oy * row_bytes;
+                                            let r2 = (oy + 2) * row_bytes;
+                                            let c0 = (x0 + ox) * bytes_per_px;
+                                            let c1 = (x1 + ox) * bytes_per_px;
+                                            let a = (read_px(r0 + c0) - b_ch) * inv_ch;
+                                            let b = (read_px(r0 + c1) - b_ch) * inv_ch;
+                                            let c = (read_px(r2 + c0) - b_ch) * inv_ch;
+                                            let d = (read_px(r2 + c1) - b_ch) * inv_ch;
+                                            if a.is_finite()
+                                                && b.is_finite()
+                                                && c.is_finite()
+                                                && d.is_finite()
+                                                && a < 0.92
+                                                && b < 0.92
+                                                && c < 0.92
+                                                && d < 0.92
+                                            {
+                                                let m = 0.25 * (a + b + c + d);
+                                                if m > -0.02 {
+                                                    signals.push(m.max(0.0));
+                                                    diffs.push(((a + d) - (b + c)).abs() * 0.5);
+                                                }
+                                            }
+                                        }
+                                        px += step_x;
+                                    }
+                                    py += step_y;
+                                }
+
+                                if io_ok && signals.len() >= 16 {
+                                    signals.sort_by(|a, b| {
+                                        a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal)
+                                    });
+                                    diffs.sort_by(|a, b| {
+                                        a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal)
+                                    });
+                                    let n = signals.len();
+                                    let signal_median = signals[n / 2].max(1e-4);
+                                    let q45 = diffs[((n as f32 * 0.45) as usize).min(n - 1)];
+                                    let sigma_emp = (q45 / 0.5978).clamp(1e-5, 0.5);
+                                    // For merged HDR DNGs, single-frame NoiseProfile overstates post-merge noise.
+                                    let is_merged_hdr =
+                                        hdr_fmt_opt.is_some() || is_f32_norm || is_f16_legacy;
+                                    let eff_np = if is_merged_hdr { None } else { noise_profile };
+                                    let noise_std = if let Some((s_coeff, o_coeff)) = eff_np {
+                                        let var_np = (s_coeff as f32 * signal_median
+                                            + o_coeff as f32)
+                                            .max(1e-10);
+                                        let sigma_np = var_np.sqrt();
+                                        sigma_emp.min(sigma_np * 1.35).max(sigma_np * 0.35)
+                                    } else {
+                                        sigma_emp
+                                    };
+                                    let ratio = (signal_median / noise_std.max(1e-6)).max(1e-6);
+                                    return Ok(RawSnrEstimate {
+                                        ok: true,
+                                        is_raw: true,
+                                        width: w_full as u32,
+                                        height: h_full as u32,
+                                        snr_db: 20.0 * ratio.log10(),
+                                        signal_median,
+                                        noise_std,
+                                        used_noise_profile: eff_np.is_some(),
+                                        sample_count: n,
+                                    });
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Fallback path: compressed DNG or non-DNG RAW via rawler
+    let raw = rawler::decode_file(path).map_err(|e| e.to_string())?;
+    let w = raw.width;
+    let h = raw.height;
+    let cfa = match &raw.photometric {
+        RawPhotometricInterpretation::Cfa(cfg) => &cfg.cfa,
+        _ => {
+            return Ok(RawSnrEstimate {
+                ok: false,
+                is_raw: true,
+                width: w as u32,
+                height: h as u32,
+                snr_db: 99.0,
+                signal_median: 0.0,
+                noise_std: 0.0,
+                used_noise_profile: false,
+                sample_count: 0,
+            });
+        }
+    };
+    if cfa.width != 2 || cfa.height != 2 || raw.cpp != 1 {
+        return Ok(RawSnrEstimate {
+            ok: false,
+            is_raw: true,
+            width: w as u32,
+            height: h as u32,
+            snr_db: 99.0,
+            signal_median: 0.0,
+            noise_std: 0.0,
+            used_noise_profile: false,
+            sample_count: 0,
+        });
+    }
+    let g_diag_00_11 = cfa.color_at(0, 0) == 1 && cfa.color_at(1, 1) == 1;
+    let black_vals = raw.blacklevel.levels;
+    let white_vals = raw.whitelevel.0;
+    let b_at = |i: usize| -> f32 {
+        if black_vals.is_empty() {
+            0.0
+        } else {
+            black_vals[i % black_vals.len()].as_f32()
+        }
+    };
+    let w_at = |i: usize| -> f32 {
+        if white_vals.is_empty() {
+            65535.0
+        } else {
+            white_vals[i % white_vals.len()] as f32
+        }
+    };
+    let (g1_idx, g2_idx) = if g_diag_00_11 { (0, 3) } else { (1, 2) };
+    let b1 = b_at(g1_idx);
+    let b2 = b_at(g2_idx);
+    let inv1 = 1.0 / (w_at(g1_idx) - b1).max(1.0);
+    let inv2 = 1.0 / (w_at(g2_idx) - b2).max(1.0);
+
+    let sw = w / 2;
+    let sh = h / 2;
+    let step_y = (sh / 64).max(1);
+    let step_x = (sw / 64).max(1);
+    let mut signals: Vec<f32> = Vec::with_capacity(4096);
+    let mut diffs: Vec<f32> = Vec::with_capacity(4096);
+    let mut py = 0;
+    while py < sh {
+        let y0 = py * 2;
+        let y1 = y0 + 1;
+        let mut px = 0;
+        while px < sw {
+            let x0 = px * 2;
+            let x1 = x0 + 1;
+            let (i1, i2) = if g_diag_00_11 {
+                (y0 * w + x0, y1 * w + x1)
+            } else {
+                (y0 * w + x1, y1 * w + x0)
+            };
+            let (raw1, raw2) = match &raw.data {
+                RawImageData::Integer(v) => (v[i1] as f32, v[i2] as f32),
+                RawImageData::Float(v) => (v[i1], v[i2]),
+            };
+            let g1 = (raw1 - b1) * inv1;
+            let g2 = (raw2 - b2) * inv2;
+            if g1.is_finite() && g2.is_finite() && g1 < 0.92 && g2 < 0.92 {
+                let m = 0.5 * (g1 + g2);
+                if m > -0.02 {
+                    signals.push(m.max(0.0));
+                    diffs.push((g1 - g2).abs() * std::f32::consts::FRAC_1_SQRT_2);
+                }
+            }
+            px += step_x;
+        }
+        py += step_y;
+    }
+    let n = signals.len();
+    if n < 16 {
+        return Ok(RawSnrEstimate {
+            ok: false,
+            is_raw: true,
+            width: w as u32,
+            height: h as u32,
+            snr_db: 99.0,
+            signal_median: 0.0,
+            noise_std: 0.0,
+            used_noise_profile: false,
+            sample_count: n,
+        });
+    }
+    signals.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    diffs.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let signal_median = signals[n / 2].max(1e-4);
+    let q45 = diffs[((n as f32 * 0.45) as usize).min(n - 1)];
+    let sigma_emp = (q45 / 0.5978).clamp(1e-5, 0.5);
+    let noise_std = if let Some((s_coeff, o_coeff)) = noise_profile {
+        let var_np = (s_coeff as f32 * signal_median + o_coeff as f32).max(1e-10);
+        let sigma_np = var_np.sqrt();
+        sigma_emp.min(sigma_np * 1.35).max(sigma_np * 0.35)
+    } else {
+        sigma_emp
+    };
+    let ratio = (signal_median / noise_std.max(1e-6)).max(1e-6);
+    Ok(RawSnrEstimate {
+        ok: true,
+        is_raw: true,
+        width: w as u32,
+        height: h as u32,
+        snr_db: 20.0 * ratio.log10(),
+        signal_median,
+        noise_std,
+        used_noise_profile: noise_profile.is_some(),
+        sample_count: n,
+    })
+}
+
 #[cfg(test)]
 mod hot_pixel_tests {
     use super::*;
@@ -5799,6 +6469,94 @@ mod hot_pixel_tests {
     }
 
     #[test]
+    fn round203_raw_arw_tiff_eof_ifd0_subifd_and_large_header_jpeg_orientation() {
+        let dir = std::env::temp_dir().join(format!("pm_r203_ori_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+
+        // 1. Simulated Sony .ARW (TIFF header + IFD0 Orientation=6) where rawler returns Normal
+        let arw_path = dir.join("sony_portrait.arw");
+        let arw_tiff = build_minimal_tiff_exif(b"II*\0", "SONY", "ILCE-7M4", 6, 1, 250, 28, 10, 400, 50, 1);
+        std::fs::write(&arw_path, &arw_tiff).expect("write synthetic arw");
+        assert_eq!(
+            resolve_raw_orientation(&arw_path, Orientation::Normal),
+            Orientation::Rotate90
+        );
+
+        // 2. TIFF with IFD0 placed at EOF (> 140 KB past header, beyond old 128 KB cap)
+        let eof_tiff_path = dir.join("eof_ifd0.tif");
+        let pad_len = 150_000usize;
+        let ifd0_off = (8 + pad_len) as u32;
+        let mut eof_tiff = Vec::with_capacity(8 + pad_len + 2 + 12 + 4);
+        eof_tiff.extend_from_slice(b"II*\0");
+        eof_tiff.extend_from_slice(&ifd0_off.to_le_bytes());
+        eof_tiff.resize(8 + pad_len, 0u8);
+        eof_tiff.extend_from_slice(&1u16.to_le_bytes()); // 1 entry
+        eof_tiff.extend_from_slice(&0x0112u16.to_le_bytes()); // Orientation
+        eof_tiff.extend_from_slice(&3u16.to_le_bytes()); // SHORT
+        eof_tiff.extend_from_slice(&1u32.to_le_bytes()); // count=1
+        eof_tiff.extend_from_slice(&8u32.to_le_bytes()); // value=8 (Rotate270)
+        eof_tiff.extend_from_slice(&0u32.to_le_bytes()); // next IFD
+        std::fs::write(&eof_tiff_path, &eof_tiff).expect("write eof tiff");
+        assert_eq!(read_standard_exif_orientation(&eof_tiff_path), 8);
+        assert_eq!(
+            resolve_raw_orientation(&eof_tiff_path, Orientation::Normal),
+            Orientation::Rotate270
+        );
+
+        // 3. TIFF where IFD0 has Orientation=1 but SubIFD (0x014A) carries Orientation=6
+        let subifd_path = dir.join("subifd_ori.arw");
+        let sub_off = 8u32 + 2 + 2 * 12 + 4;
+        let mut sub_tiff = Vec::new();
+        sub_tiff.extend_from_slice(b"II*\0");
+        sub_tiff.extend_from_slice(&8u32.to_le_bytes());
+        sub_tiff.extend_from_slice(&2u16.to_le_bytes()); // IFD0: Orientation=1 + SubIFD
+        sub_tiff.extend_from_slice(&0x0112u16.to_le_bytes());
+        sub_tiff.extend_from_slice(&3u16.to_le_bytes());
+        sub_tiff.extend_from_slice(&1u32.to_le_bytes());
+        sub_tiff.extend_from_slice(&1u32.to_le_bytes());
+        sub_tiff.extend_from_slice(&0x014Au16.to_le_bytes());
+        sub_tiff.extend_from_slice(&4u16.to_le_bytes());
+        sub_tiff.extend_from_slice(&1u32.to_le_bytes());
+        sub_tiff.extend_from_slice(&sub_off.to_le_bytes());
+        sub_tiff.extend_from_slice(&0u32.to_le_bytes());
+        assert_eq!(sub_tiff.len(), sub_off as usize);
+        sub_tiff.extend_from_slice(&1u16.to_le_bytes()); // SubIFD: Orientation=6
+        sub_tiff.extend_from_slice(&0x0112u16.to_le_bytes());
+        sub_tiff.extend_from_slice(&3u16.to_le_bytes());
+        sub_tiff.extend_from_slice(&1u32.to_le_bytes());
+        sub_tiff.extend_from_slice(&6u32.to_le_bytes());
+        sub_tiff.extend_from_slice(&0u32.to_le_bytes());
+        std::fs::write(&subifd_path, &sub_tiff).expect("write subifd tiff");
+        assert_eq!(
+            resolve_raw_orientation(&subifd_path, Orientation::Normal),
+            Orientation::Rotate90
+        );
+
+        // 4. JPEG with >140 KB of APP2/ICC segments preceding APP1 Exif (Orientation=3)
+        let jpg_path = dir.join("large_header.jpg");
+        let mut jpg = vec![0xFF, 0xD8];
+        for _ in 0..3 {
+            // Three 50 KB APP2 segments = 150 KB before APP1
+            let payload_len = 50_000usize;
+            jpg.push(0xFF);
+            jpg.push(0xE2);
+            jpg.extend_from_slice(&((payload_len + 2) as u16).to_be_bytes());
+            jpg.resize(jpg.len() + payload_len, 0xAA);
+        }
+        let exif3 = build_minimal_tiff_exif(b"II*\0", "SONY", "ILCE-7M4", 3, 1, 100, 28, 10, 100, 35, 1);
+        jpg.push(0xFF);
+        jpg.push(0xE1);
+        jpg.extend_from_slice(&((6 + exif3.len() + 2) as u16).to_be_bytes());
+        jpg.extend_from_slice(b"Exif\0\0");
+        jpg.extend_from_slice(&exif3);
+        jpg.extend_from_slice(&[0xFF, 0xD9]);
+        std::fs::write(&jpg_path, &jpg).expect("write large-header jpg");
+        assert_eq!(read_standard_exif_orientation(&jpg_path), 3);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn round181_float32_tiff_preserves_hdr_linear_without_clipping() {
         let dir = std::env::temp_dir().join("pm_r181_f32_tiff");
         let _ = std::fs::create_dir_all(&dir);
@@ -5904,5 +6662,68 @@ mod hot_pixel_tests {
         assert!((d_cr3.focal_length_mm.unwrap() - 70.0).abs() < 1e-4);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn round204_bayer_snr_distinguishes_clean_vs_noisy_full_image() {
+        let w = 128_usize;
+        let h = 128_usize;
+        // Clean midtone Bayer (RGGB: G at (0,1) and (1,0), signal ~0.20, tiny noise ~0.001 -> ~46 dB)
+        let mut clean = vec![0.20_f32; w * h];
+        let mut state: u32 = 0x12345678;
+        let mut next_u = || -> f32 {
+            state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+            ((state >> 8) as f32) / ((1u32 << 24) as f32) - 0.5
+        };
+        for p in &mut clean {
+            *p += next_u() * 0.002;
+        }
+        let (snr_clean, sig_clean, _, cnt_clean) =
+            estimate_bayer_snr_from_linear_slice(&clean, w, h, false, None);
+        assert!(cnt_clean >= 1000);
+        assert!((sig_clean - 0.20).abs() < 0.02);
+        assert!(snr_clean > 35.0, "clean SNR should be >35 dB, got {snr_clean}");
+
+        // Noisy Bayer (signal ~0.12, heavy noise std ~0.045 -> ~8.5 dB < 9.0 dB threshold)
+        let mut noisy = vec![0.12_f32; w * h];
+        for p in &mut noisy {
+            let n = (next_u() + next_u() + next_u()) * 0.095;
+            *p += n;
+        }
+        let (snr_noisy, _, _, cnt_noisy) =
+            estimate_bayer_snr_from_linear_slice(&noisy, w, h, false, None);
+        assert!(cnt_noisy >= 1000);
+        assert!(snr_noisy < 9.0, "noisy SNR should be <9.0 dB, got {snr_noisy}");
+    }
+
+    #[test]
+    fn round205_bayer_snr_gradient_and_cfa_phase_invariant() {
+        let w = 128_usize;
+        let h = 128_usize;
+        // Clean colorful GRBG Bayer with steep spatial gradient AND large R/B chroma contrast:
+        // G at (0,0)/(1,1) = 0.20..0.45, R at (0,1) = 0.70, B at (1,0) = 0.08.
+        let mut img = vec![0.0_f32; w * h];
+        let mut state: u32 = 0x5A5A5A5A;
+        let mut next_u = || -> f32 {
+            state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+            ((state >> 8) as f32) / ((1u32 << 24) as f32) - 0.5
+        };
+        for y in 0..h {
+            for x in 0..w {
+                let ramp = 0.20 + 0.25 * (x as f32 / w as f32) + 0.15 * (y as f32 / h as f32);
+                let base = match (y & 1, x & 1) {
+                    (0, 0) | (1, 1) => ramp,
+                    (0, 1) => (ramp * 1.4).min(0.85),
+                    _ => ramp * 0.35,
+                };
+                img[y * w + x] = base + next_u() * 0.002;
+            }
+        }
+        // Under both g_diag_00_11 = true and false, same-channel 2x2 Laplacian never mixes R/B
+        // and cancels the linear gradient, keeping clean SNR well above 30 dB.
+        let (snr_true, _, _, _) = estimate_bayer_snr_from_linear_slice(&img, w, h, true, None);
+        let (snr_false, _, _, _) = estimate_bayer_snr_from_linear_slice(&img, w, h, false, None);
+        assert!(snr_true > 30.0, "GRBG gradient clean SNR (true) should be >30 dB, got {snr_true}");
+        assert!(snr_false > 30.0, "GRBG gradient clean SNR (false) should be >30 dB, got {snr_false}");
     }
 }

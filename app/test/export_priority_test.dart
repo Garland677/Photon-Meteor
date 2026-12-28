@@ -1,3 +1,4 @@
+import 'dart:io';
 import 'dart:async';
 
 import 'package:flutter_test/flutter_test.dart';
@@ -142,6 +143,88 @@ void main() {
       }
       expect(started, ['a', 'b']);
       expect(queue.pendingCount.value, 0);
+    });
+
+    test('setAppForeground(false) clears interactive activity hold immediately so lock-screen export never stalls',
+        () async {
+      final queue = ExportQueueService.instance;
+      queue.configureForTest(runner: (task) async => '/tmp/${task.item.id}.jpg');
+
+      queue.notifyInteractiveActivity(hold: const Duration(seconds: 10));
+      expect(queue.isInteractiveActivityHolding, isTrue);
+
+      queue.setAppForeground(false);
+      expect(queue.isInteractiveActivityHolding, isFalse);
+
+      final done = <String>[];
+      queue.configureForTest(runner: (task) async {
+        done.add(task.item.id);
+        return '/tmp/${task.item.id}.jpg';
+      });
+      queue.notifyInteractiveActivity(hold: const Duration(seconds: 10));
+      queue.setAppForeground(false);
+      queue.enqueue(ExportQueueTask(item: _makeItem('lock_1'), settings: const ExportSettings()));
+
+      for (var i = 0; i < 40 && queue.pendingCount.value > 0; i++) {
+        await Future<void>.delayed(const Duration(milliseconds: 15));
+      }
+      expect(done, ['lock_1']);
+      expect(queue.pendingCount.value, 0);
+    });
+
+    test('pending export queue persists to JSON and restores unfinished items after process restart',
+        () async {
+      final tmpDir = await Directory.systemTemp.createTemp('pm_r199_queue_persist_');
+      try {
+        final queue = ExportQueueService.instance;
+        final block = Completer<void>();
+        queue.configureForTest(
+          persistenceDirOverride: tmpDir,
+          runner: (task) async {
+            await block.future;
+            return '/tmp/${task.item.id}.jpg';
+          },
+        );
+
+        final itemA = _makeItem('persist_a');
+        final itemB = _makeItem('persist_b');
+        queue.enqueueBatch([
+          ExportQueueTask(item: itemA, settings: const ExportSettings(quality: 92)),
+          ExportQueueTask(item: itemB, settings: const ExportSettings(quality: 92)),
+        ]);
+
+        // Wait deterministically for async persistence chain to flush to disk
+        await queue.flushPendingPersistenceForTest();
+        final persistFile = File('${tmpDir.path}${Platform.pathSeparator}export_queue_pending.json');
+        expect(await persistFile.exists(), isTrue);
+
+        // Simulate process kill & clean restart with a fresh runner
+        final restoredRan = <String>[];
+        queue.configureForTest(
+          persistenceDirOverride: tmpDir,
+          runner: (task) async {
+            restoredRan.add('${task.item.id}:${task.settings.quality}');
+            return '/tmp/${task.item.id}.jpg';
+          },
+        );
+
+        final restoredCount = await queue.restorePendingExports([itemA, itemB]);
+        expect(restoredCount, 2);
+
+        for (var i = 0; i < 50 && queue.pendingCount.value > 0; i++) {
+          await Future<void>.delayed(const Duration(milliseconds: 20));
+        }
+        expect(restoredRan, ['persist_a:92', 'persist_b:92']);
+        expect(queue.pendingCount.value, 0);
+        // Once drained, persistence file is cleaned up
+        await queue.flushPendingPersistenceForTest();
+        expect(await persistFile.exists(), isFalse);
+      } finally {
+        await ExportQueueService.instance.flushPendingPersistenceForTest();
+        if (await tmpDir.exists()) {
+          await tmpDir.delete(recursive: true);
+        }
+      }
     });
   });
 }

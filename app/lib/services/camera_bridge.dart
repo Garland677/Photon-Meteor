@@ -38,6 +38,7 @@ class CameraSessionInfo {
     required this.previewWidth,
     required this.previewHeight,
     required this.sensorOrientation,
+    this.orientationFix = 'auto',
     this.deviceOrientation = 0,
     required this.activeLensId,
     this.activeLensFacing = 'back',
@@ -51,6 +52,7 @@ class CameraSessionInfo {
     required this.maxExposureNs,
     this.minIso = 50,
     this.maxTotalIso = 6400,
+    this.hwMaxAnalogIso,
     required this.lenses,
   });
 
@@ -59,6 +61,7 @@ class CameraSessionInfo {
   final int previewWidth;
   final int previewHeight;
   final int sensorOrientation;
+  final String orientationFix;
   final int deviceOrientation;
   final String activeLensId;
   final String activeLensFacing;
@@ -74,6 +77,7 @@ class CameraSessionInfo {
   final int maxExposureNs;
   final int minIso;
   final int maxTotalIso;
+  final int? hwMaxAnalogIso;
   final List<CameraLensInfo> lenses;
 
   factory CameraSessionInfo.fromMap(Map<dynamic, dynamic> map) {
@@ -87,6 +91,9 @@ class CameraSessionInfo {
       previewWidth: (map['previewWidth'] as num?)?.toInt() ?? 1080,
       previewHeight: (map['previewHeight'] as num?)?.toInt() ?? 1440,
       sensorOrientation: (map['sensorOrientation'] as num?)?.toInt() ?? 90,
+      orientationFix: const {'auto', 'flipV', 'rotate180', 'flipH'}.contains(map['orientationFix']?.toString())
+          ? map['orientationFix'].toString()
+          : 'auto',
       deviceOrientation: (map['deviceOrientation'] as num?)?.toInt() ?? 0,
       activeLensId: map['activeLensId']?.toString() ?? '0',
       activeLensFacing: map['activeLensFacing']?.toString() == 'front' ? 'front' : 'back',
@@ -101,6 +108,7 @@ class CameraSessionInfo {
       maxExposureNs: (map['maxExposureNs'] as num?)?.toInt() ?? 1000000000,
       minIso: (map['minIso'] as num?)?.toInt() ?? 50,
       maxTotalIso: (map['maxTotalIso'] as num?)?.toInt() ?? 6400,
+      hwMaxAnalogIso: (map['hwMaxAnalogIso'] as num?)?.toInt(),
       lenses: rawLenses,
     );
   }
@@ -256,6 +264,7 @@ class CameraBridge {
   void Function(double gx, double gy, double gz)? onGravityChanged;
   ValueChanged<int>? onPreviewFirstFrame;
   void Function(int exposureNs, int iso)? onExposureTelemetry;
+  void Function(int exposureNs, int iso, String meterStatus, double meterDeltaEv)? onExposureMeterTelemetry;
   ValueChanged<CameraFlashState>? onFlashStateChanged;
 
   Future<dynamic> _handleNativeCall(MethodCall call) async {
@@ -283,8 +292,11 @@ class CameraBridge {
       final args = call.arguments as Map<dynamic, dynamic>?;
       final expNs = (args?['exposureNs'] as num?)?.toInt() ?? 0;
       final iso = (args?['iso'] as num?)?.toInt() ?? 0;
+      final meterStatus = args?['meterStatus']?.toString() ?? 'ok';
+      final meterDeltaEv = (args?['meterDeltaEv'] as num?)?.toDouble() ?? 0.0;
       if (expNs > 0) {
         onExposureTelemetry?.call(expNs, iso);
+        onExposureMeterTelemetry?.call(expNs, iso, meterStatus, meterDeltaEv);
       }
     } else if (call.method == 'onFlashStateChanged') {
       final args = call.arguments as Map<dynamic, dynamic>?;
@@ -590,18 +602,36 @@ class CameraBridge {
     }
   }
 
+  /// Last error string returned by [testOpenCandidate] for Stage 1/2 diagnostics (Round 201).
+  String? lastTestOpenError;
+
   Future<CameraSessionInfo?> testOpenCandidate(CustomLensSlot slot) async {
-    if (!_isAndroid) return null;
+    lastTestOpenError = null;
+    if (!_isAndroid) {
+      lastTestOpenError = 'Non-Android host';
+      return null;
+    }
     try {
       final raw = await _channel.invokeMethod<Map<dynamic, dynamic>>(
         'testOpenCandidate',
         slot.toMap(),
       );
-      if (raw == null || raw['ok'] != true) return null;
+      if (raw == null) {
+        lastTestOpenError = 'null response';
+        return null;
+      }
+      if (raw['ok'] != true) {
+        lastTestOpenError = raw['error']?.toString() ?? 'ok=false';
+        return null;
+      }
       final info = CameraSessionInfo.fromMap(raw);
-      if (info.textureId < 0) return null;
+      if (info.textureId < 0) {
+        lastTestOpenError = 'invalid textureId=${info.textureId}';
+        return null;
+      }
       return info;
-    } catch (_) {
+    } catch (e) {
+      lastTestOpenError = e.toString();
       return null;
     }
   }
@@ -719,7 +749,7 @@ class CameraBridge {
     required String report,
     String? fileName,
   }) async {
-    if (!Platform.isAndroid) return null;
+    if (!_isAndroid) return null;
     try {
       final raw = await _channel.invokeMethod<Map<dynamic, dynamic>>('saveDiagnosticsReport', {
         'report': report,

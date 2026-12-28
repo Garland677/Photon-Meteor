@@ -1559,15 +1559,16 @@ void main() {
     await tester.tap(find.byTooltip('设置'));
     await tester.pumpAndSettle();
     expect(find.text('预览质量'), findsOneWidget);
-    expect(find.text('默认分辨率 (像素合并)'), findsOneWidget);
+    expect(find.text('高分辨率像素合并'), findsOneWidget);
+    expect(find.text('低信噪比像素合并'), findsOneWidget);
     expect(find.text('仅影响编辑预览分辨率与流畅度，不影响导出画质'), findsOneWidget);
-    await tester.tap(find.byKey(const ValueKey<String>('settings_preview_quality_dropdown')));
-    await tester.pumpAndSettle();
-    expect(find.text('极速 (540px)').last, findsOneWidget);
-    expect(find.text('均衡 (768px)').last, findsOneWidget);
-    expect(find.text('高清 (1280px)').last, findsOneWidget);
-    expect(find.text('超清 (1920px)').last, findsOneWidget);
-    await tester.tap(find.text('超清 (1920px)').last);
+    final qSlider = find.byKey(const ValueKey<String>('settings_preview_quality_slider'));
+    expect(qSlider, findsOneWidget);
+    final qRect = tester.getRect(qSlider);
+    await tester.dragFrom(
+      Offset(qRect.left + qRect.width * 0.35, qRect.bottom - 14),
+      Offset(qRect.width * 0.60, 0),
+    );
     await tester.pumpAndSettle();
     expect(homeChosen, PreviewQuality.ultra);
 
@@ -3900,9 +3901,18 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.text('跟随系统'), findsOneWidget);
     expect(find.text('系统'), findsOneWidget);
-    await tester.tap(find.text('明亮'));
+    final themeSlider = find.byKey(const ValueKey<String>('settings_theme_mode_slider'));
+    expect(themeSlider, findsOneWidget);
+    final themeRect = tester.getRect(themeSlider);
+    await tester.dragFrom(
+      Offset(themeRect.left + themeRect.width * 0.1, themeRect.bottom - 14),
+      Offset(themeRect.width * 0.4, 0),
+    );
     await tester.pumpAndSettle();
     expect(changedTheme, ThemeMode.light);
+    expect(find.byType(AlertDialog), findsOneWidget);
+    Navigator.of(tester.element(find.byType(AlertDialog))).pop();
+    await tester.pumpAndSettle();
 
     // 2. HomePage long-press slide-select (multi-range check + deselect range) & Select All left of Invert
     final item0Center = tester.getCenter(find.byKey(const ValueKey<String>('home_photo_card_r19_0')));
@@ -5389,10 +5399,13 @@ void main() {
     expect(newerCardRect.left, lessThan(olderCardRect.left)); // Sorted descending by timestamp
     expect((newerCardRect.top - olderCardRect.top).abs(), lessThan(2.0)); // 2 per row on 390dp
 
-    // Bottom split import bar: Ref button on right half with 46px height
+    // Bottom split import bar (Round 199): Ref button on left half, Import Photos on right half (46px height)
     final sampleBtnRect = tester.getRect(find.byKey(const ValueKey<String>('home_import_ref_btn')));
-    expect(sampleBtnRect.right, greaterThan(350.0));
+    final importBtnRect = tester.getRect(find.byKey(const ValueKey<String>('home_import_photos_btn')));
+    expect(sampleBtnRect.left, lessThan(importBtnRect.left));
+    expect(importBtnRect.right, greaterThan(350.0));
     expect(sampleBtnRect.height, closeTo(46.0, 0.5));
+    expect(importBtnRect.height, closeTo(46.0, 0.5));
 
     // Enter multi-select on newer_jpg
     await tester.longPress(find.byKey(const ValueKey<String>('home_photo_card_newer_jpg')));
@@ -6389,17 +6402,18 @@ void main() {
     expect(find.text('1/100'), findsOneWidget);
     expect(find.byKey(const ValueKey<String>('camera_shutter_auto_dot_on')), findsOneWidget);
 
-    // Opening shutter slider enters manual shutter mode -> auto red dot turns off;
-    // dragging slider changes shutter speed, and closing slider reverts to auto mode
+    // Round 207: Opening shutter slider stays in auto mode until dragged;
+    // dragging slider enters manual mode -> auto red dot turns off and shutter speed changes
     await tester.tap(find.byKey(const ValueKey<String>('camera_param_shutter')));
     await tester.pumpAndSettle();
-    expect(find.byKey(const ValueKey<String>('camera_shutter_auto_dot_off')), findsOneWidget);
+    expect(find.byKey(const ValueKey<String>('camera_shutter_auto_dot_on')), findsOneWidget);
     expect(find.byKey(const ValueKey<String>('camera_inline_shutter_slider')), findsOneWidget);
     await tester.drag(
       find.byKey(const ValueKey<String>('camera_inline_shutter_slider')),
       const Offset(-80, 0),
     );
     await tester.pumpAndSettle();
+    expect(find.byKey(const ValueKey<String>('camera_shutter_auto_dot_off')), findsOneWidget);
     expect(find.text('1/100'), findsNothing);
 
     // 4. Inline EV bar uses Editor's TactileRulerSlider without visualization track
@@ -7106,21 +7120,34 @@ void main() {
       closeTo(stripRectBefore.top, 0.5),
     );
 
-    // 3. Open Shutter slider -> manual mode, centered at 0.0, +/-8.0 stops, close -> auto mode
+    // 3. Round 207: Open Shutter slider -> stays AUTO until dragged; dragging locks manual; double-tap returns to AUTO
     await tester.tap(find.byKey(const ValueKey<String>('camera_param_shutter')));
     await tester.pumpAndSettle();
-    expect(find.byKey(const ValueKey<String>('camera_shutter_auto_dot_off')), findsOneWidget);
-    final shutterSlider = tester.widget<TactileRulerSlider>(
-      find.byKey(const ValueKey<String>('camera_inline_shutter_slider')),
-    );
+    expect(find.byKey(const ValueKey<String>('camera_shutter_auto_dot_on')), findsOneWidget);
+    final shutterFinder = find.byKey(const ValueKey<String>('camera_inline_shutter_slider'));
+    final shutterSlider = tester.widget<TactileRulerSlider>(shutterFinder);
     expect(shutterSlider.min, -8.0);
     expect(shutterSlider.max, 8.0);
     expect(shutterSlider.value, 0.0);
-    // Tap again to close shutter slider -> automatically returns to AUTO mode
+    final sRect = tester.getRect(shutterFinder);
+    await tester.dragFrom(
+      Offset(sRect.center.dx, sRect.top + 14),
+      const Offset(48, 0),
+    );
+    await tester.pumpAndSettle();
+    expect(find.byKey(const ValueKey<String>('camera_shutter_auto_dot_off')), findsOneWidget);
+    // Double-tap slider thumb resets back to AUTO
+    final thumbX = sRect.left + 10.0 + ((tester.widget<TactileRulerSlider>(shutterFinder).value + 8.0) / 16.0) * (sRect.width - 20.0);
+    final thumbPos = Offset(thumbX, sRect.top + 14);
+    await tester.tapAt(thumbPos);
+    await tester.pump(const Duration(milliseconds: 60));
+    await tester.tapAt(thumbPos);
+    await tester.pumpAndSettle();
+    expect(find.byKey(const ValueKey<String>('camera_shutter_auto_dot_on')), findsOneWidget);
+    // Tap button again closes overlay bar
     await tester.tap(find.byKey(const ValueKey<String>('camera_param_shutter')));
     await tester.pumpAndSettle();
     expect(find.byKey(const ValueKey<String>('camera_inline_param_bar')), findsNothing);
-    expect(find.byKey(const ValueKey<String>('camera_shutter_auto_dot_on')), findsOneWidget);
 
     // 4. CameraSpectralRibbon handle drag tracks finger distance 1:1
     double movedNm = 550.0;
@@ -9762,7 +9789,7 @@ void main() {
         capturedWithFlash: true,
         pointMeteringActive: true,
       ),
-      InputMeteringMode.manual,
+      InputMeteringMode.sceneAverage,
     );
   });
 
@@ -9773,5 +9800,171 @@ void main() {
     expect(CameraPage.computeSpotAeRingRadius(const Size(400, 300)), closeTo(45.0, 1e-3));
     expect(CameraPage.computeSpotAeRingRadius(const Size(100, 100)), 32.0);
     expect(CameraPage.computeSpotAeRingRadius(const Size(1000, 1000)), 120.0);
+  });
+
+  testWidgets(
+      'Round-199 HomePage swaps import buttons, matches multi-select button size to Settings (34x34), and exits multi-select on camera launch',
+      (WidgetTester tester) async {
+    tester.view.physicalSize = const Size(390, 844);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    final items = <PhotoLibraryItem>[
+      PhotoLibraryItem(
+        id: 'r199_a',
+        displayName: 'cat_a.jpg',
+        sourcePath: '/tmp/cat_a.jpg',
+        isRaw: false,
+        importedAtMs: 2000,
+        document: EditDocument.defaults(),
+      ),
+      PhotoLibraryItem(
+        id: 'r199_b',
+        displayName: 'cat_b.pmdng',
+        sourcePath: '/tmp/cat_b.pmdng',
+        isRaw: true,
+        importedAtMs: 1000,
+        document: EditDocument.defaults(),
+      ),
+    ];
+
+    await tester.pumpWidget(
+      MaterialApp(
+        locale: const Locale('zh'),
+        localizationsDelegates: AppLocalizations.localizationsDelegates,
+        supportedLocales: AppLocalizations.supportedLocales,
+        home: HomePage(
+          initialItems: items,
+          enableNativeBridge: false,
+          enableNativeCamera: false,
+          showCameraBarOverride: true,
+          themeMode: ThemeMode.dark,
+          overrideLocale: null,
+          onThemeChanged: (_) {},
+          onLocaleChanged: (_) {},
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    // 1. Import Reference is now on the LEFT, Import Photos on the RIGHT.
+    final refRect = tester.getRect(find.byKey(const ValueKey<String>('home_import_ref_btn')));
+    final photosRect = tester.getRect(find.byKey(const ValueKey<String>('home_import_photos_btn')));
+    expect(refRect.right, lessThanOrEqualTo(photosRect.left + 2.0));
+
+    // Settings button reference size (34x34).
+    final settingsSize = tester.getSize(find.byKey(const ValueKey<String>('home_settings_btn')));
+    expect(settingsSize.width, closeTo(34.0, 0.5));
+    expect(settingsSize.height, closeTo(34.0, 0.5));
+
+    // 2. Enter multi-select mode -> all action buttons match Settings size (34x34) with zero overflow.
+    await tester.longPress(find.byKey(const ValueKey<String>('home_photo_card_r199_a')));
+    await tester.pumpAndSettle();
+
+    for (final keyName in const <String>[
+      'home_copy_edits_btn',
+      'home_paste_edits_btn',
+      'home_apply_film_btn',
+      'home_delete_edits_btn',
+      'home_select_all_btn',
+      'home_invert_selection_btn',
+    ]) {
+      final sz = tester.getSize(find.byKey(ValueKey<String>(keyName)));
+      expect(sz.width, closeTo(settingsSize.width, 0.5), reason: '$keyName width should match settings button');
+      expect(sz.height, closeTo(settingsSize.height, 0.5), reason: '$keyName height should match settings button');
+    }
+
+    // 3. Launching Camera while in multi-select mode automatically exits multi-select mode.
+    await tester.tap(find.byKey(const ValueKey<String>('home_camera_launch_btn')));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 350));
+
+    // Pop back from CameraPage to HomePage.
+    final NavigatorState nav = tester.state(find.byType(Navigator));
+    nav.pop();
+    await tester.pumpAndSettle();
+
+    expect(find.byKey(const ValueKey<String>('home_copy_edits_btn')), findsNothing);
+    expect(find.byKey(const ValueKey<String>('home_import_ref_btn')), findsOneWidget);
+  });
+
+  testWidgets(
+      'Round-199 HomePage exits multi-select after confirmed export and keeps multi-select on cancel',
+      (WidgetTester tester) async {
+    tester.view.physicalSize = const Size(390, 844);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    final exportedIds = <String>[];
+    ExportQueueService.instance.configureForTest(
+      runner: (task) async {
+        exportedIds.add(task.item.id);
+        return '/tmp/${task.item.id}.jpg';
+      },
+    );
+    addTearDown(() => ExportQueueService.instance.configureForTest());
+
+    final tmpDir = Directory.systemTemp.createTempSync('pm_r199_exp_');
+    final tmpImg = File('${tmpDir.path}/photo_1.jpg')..writeAsBytesSync(const <int>[0xFF, 0xD8, 0xFF, 0xD9]);
+    addTearDown(() {
+      if (tmpDir.existsSync()) tmpDir.deleteSync(recursive: true);
+    });
+
+    final items = <PhotoLibraryItem>[
+      PhotoLibraryItem(
+        id: 'r199_exp_1',
+        displayName: 'photo_1.jpg',
+        sourcePath: tmpImg.path,
+        isRaw: false,
+        importedAtMs: 2000,
+        document: EditDocument.defaults(),
+      ),
+    ];
+
+    await tester.pumpWidget(
+      MaterialApp(
+        locale: const Locale('zh'),
+        localizationsDelegates: AppLocalizations.localizationsDelegates,
+        supportedLocales: AppLocalizations.supportedLocales,
+        home: HomePage(
+          initialItems: items,
+          enableNativeBridge: false,
+          enableNativeCamera: false,
+          showCameraBarOverride: false,
+          themeMode: ThemeMode.dark,
+          overrideLocale: null,
+          onThemeChanged: (_) {},
+          onLocaleChanged: (_) {},
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    // Enter multi-select
+    await tester.longPress(find.byKey(const ValueKey<String>('home_photo_card_r199_exp_1')));
+    await tester.pumpAndSettle();
+    expect(find.byKey(const ValueKey<String>('home_export_selected_btn')), findsOneWidget);
+
+    // Open Export dialog and Cancel -> stays in multi-select
+    await tester.tap(find.byKey(const ValueKey<String>('home_export_selected_btn')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byType(TextButton).first);
+    await tester.pumpAndSettle();
+    expect(find.byKey(const ValueKey<String>('home_export_selected_btn')), findsOneWidget);
+
+    // Open Export dialog and Confirm -> exits multi-select
+    await tester.tap(find.byKey(const ValueKey<String>('home_export_selected_btn')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byType(FilledButton).first);
+    await tester.runAsync(() async {
+      await Future<void>.delayed(const Duration(milliseconds: 80));
+    });
+    await tester.pumpAndSettle();
+
+    expect(find.byKey(const ValueKey<String>('home_export_selected_btn')), findsNothing);
+    expect(find.byKey(const ValueKey<String>('home_import_ref_btn')), findsOneWidget);
+    expect(exportedIds, contains('r199_exp_1'));
   });
 }

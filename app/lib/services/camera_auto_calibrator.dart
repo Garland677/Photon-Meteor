@@ -30,9 +30,17 @@ class CameraAutoCalibrationResult {
 /// [LensCalibrationPage] and [CameraPage]'s first-launch in-place calibration flow.
 class CameraAutoCalibrator {
 
-  /// Formats a compact hardware Camera2 API metadata summary badge line for calibration cards (Round 189).
+  /// Formats a compact hardware Camera2 API metadata summary badge line for calibration cards (Round 189 / Round 200).
   static String formatCamera2ApiBadges(Map<String, dynamic> row, {bool isZh = true}) {
     final parts = <String>[];
+    if (row['isHiddenId'] == true) {
+      parts.add(isZh ? '隐藏ID' : 'HiddenID');
+    } else if (row['isZoomFallback'] == true) {
+      parts.add(isZh ? '逻辑变焦回退' : 'ZoomFallback');
+    }
+    if ((row['fallbackFrom']?.toString() ?? '').isNotEmpty) {
+      parts.add(isZh ? '已自动回退' : 'Fallback');
+    }
     final lscAvail = row['lscAvailable'] == true;
     final lscId = row['lscIsIdentity'] != false;
     final lscMax = (row['lscMaxGain'] as num?)?.toDouble() ?? 1.0;
@@ -66,9 +74,23 @@ class CameraAutoCalibrator {
 
   CameraAutoCalibrator._();
 
+  /// Canonical focal-length display order for camera UI lens buttons.
   static const List<String> bucketOrder = [
     'uw',
     'main',
+    'tele_2x',
+    'tele_3x',
+    'tele_5x',
+    'tele_10x',
+    'front',
+  ];
+
+  /// Round 201: Safe Stage 1 probe order — probe main sensor first before auxiliary
+  /// physical sub-cameras so an unstable @phys_*_raw candidate cannot domino-crash the HAL
+  /// before main camera 0 is validated.
+  static const List<String> probeOrder = [
+    'main',
+    'uw',
     'tele_2x',
     'tele_3x',
     'tele_5x',
@@ -145,7 +167,7 @@ class CameraAutoCalibrator {
       );
     }
 
-    // Stage 0: Environment & permissions audit
+    // Stage 0: Environment & permissions audit + platform policy extraction
     emit(0.04, isZh ? '阶段 1/3：正在体检本机环境...' : 'Stage 1/3: Auditing environment...');
     final env = await CameraBridge.instance.getCameraEnvironmentReport();
     if (env != null && (env['report']?.toString().isNotEmpty ?? false)) {
@@ -154,6 +176,20 @@ class CameraAutoCalibrator {
       reportBuf.writeln('--- Environment Audit ---\n  unavailable (${env?['error'] ?? 'null'})');
     }
     reportBuf.writeln();
+
+    final rawPolicy = env?['platformPolicy'];
+    final platformPolicy = rawPolicy is Map
+        ? rawPolicy.map((k, v) => MapEntry(k.toString(), v))
+        : const <String, dynamic>{};
+    final closeCooldownMs = ((platformPolicy['closeCooldownMs'] as num?)?.toInt() ?? 0).clamp(0, 1000);
+    final effectiveCooldownMs = (settleDelay == Duration.zero) ? 0 : closeCooldownMs;
+    if (env != null) {
+      debugDiagMap['socFamily'] = env['socFamily']?.toString() ?? 'UNKNOWN';
+      debugDiagMap['romLabel'] = env['romLabel']?.toString() ?? 'unknown';
+      if (platformPolicy.isNotEmpty) {
+        debugDiagMap['platformPolicy'] = platformPolicy;
+      }
+    }
 
     // Stage 1: Discover and probe all candidates across focal buckets + front camera
     final candidates = (initialCandidates != null && initialCandidates.isNotEmpty)
@@ -166,8 +202,8 @@ class CameraAutoCalibrator {
     }
     final orderedKeys = buckets.keys.toList()
       ..sort((a, b) {
-        final ia = bucketOrder.indexOf(a);
-        final ib = bucketOrder.indexOf(b);
+        final ia = probeOrder.indexOf(a);
+        final ib = probeOrder.indexOf(b);
         return (ia == -1 ? 99 : ia).compareTo(ib == -1 ? 99 : ib);
       });
 
@@ -177,13 +213,25 @@ class CameraAutoCalibrator {
     final totalProbeCount = candidates.length.clamp(1, 999);
     var probedSoFar = 0;
     final rankedByBucket = <String, List<CustomLensSlot>>{};
+    final candidateMetaById = <String, RawCameraCandidate>{
+      for (final c in candidates) c.candidateId: c,
+    };
+
+    int candidateTierRank(RawCameraCandidate c) {
+      if (c.supportsRaw && !c.isPhysicalSub && !c.isHiddenId && !c.isZoomFallback) return 0;
+      if (c.supportsRaw && !c.isPhysicalSub && c.isHiddenId) return 1;
+      if (c.supportsRaw && c.isPhysicalSub) return 2;
+      if (!c.supportsRaw && !c.isPhysicalSub && !c.isZoomFallback) return c.isHiddenId ? 4 : 3;
+      if (!c.supportsRaw && c.isPhysicalSub) return 5;
+      return 6;
+    }
 
     for (final bucket in orderedKeys) {
       if (cancelled()) break;
       final group = buckets[bucket]!;
       group.sort((a, b) {
-        if (a.supportsRaw != b.supportsRaw) return a.supportsRaw ? -1 : 1;
-        if (a.isPhysicalSub != b.isPhysicalSub) return a.isPhysicalSub ? 1 : -1;
+        final tierCmp = candidateTierRank(a).compareTo(candidateTierRank(b));
+        if (tierCmp != 0) return tierCmp;
         return b.maxPixels.compareTo(a.maxPixels);
       });
 
@@ -192,6 +240,7 @@ class CameraAutoCalibrator {
         if (cancelled()) break;
         probedSoFar++;
         var label = defaultLabelForBucket(bucket, cand, isZh: isZh);
+        var preservedOrientationFix = 'auto';
         if (existingSlots != null && existingSlots.isNotEmpty) {
           for (final oldSlot in existingSlots) {
             if (oldSlot.candidateId == cand.candidateId ||
@@ -210,6 +259,7 @@ class CameraAutoCalibrator {
                   label: oldSlot.label,
                 )) == bucket) {
               label = oldSlot.label;
+              preservedOrientationFix = oldSlot.orientationFix;
               break;
             }
           }
@@ -224,12 +274,21 @@ class CameraAutoCalibrator {
           cand,
           id: 'auto_${bucket}_${cand.candidateId}',
           label: label,
-        );
+        ).copyWith(orientationFix: preservedOrientationFix);
+        final openSw = Stopwatch()..start();
         final openedSession = await CameraBridge.instance.testOpenCandidate(testSlot);
+        openSw.stop();
         if (openedSession == null) {
+          final openErr = CameraBridge.instance.lastTestOpenError ?? 'unknown';
           reportBuf.writeln(
-            '  [$bucket] FAIL open: ${cand.candidateId} (open=${cand.openCameraId}, phys=${cand.physicalCameraId ?? "none"}, raw=${cand.supportsRaw})',
+            '  [$bucket] FAIL open: ${cand.candidateId} (open=${cand.openCameraId}, phys=${cand.physicalCameraId ?? "none"}, f35=${cand.focal35mm.toStringAsFixed(1)}, z=${cand.zoomRatio.toStringAsFixed(2)}, hidden=${cand.isHiddenId}, zoomFb=${cand.isZoomFallback}, raw=${cand.supportsRaw}, elapsedMs=${openSw.elapsedMilliseconds}, err=$openErr)',
           );
+          if (effectiveCooldownMs > 0) {
+            reportBuf.writeln(
+              '  [$bucket] Cooldown ${effectiveCooldownMs}ms after open failure to let HAL recover...',
+            );
+            await Future<void>.delayed(Duration(milliseconds: effectiveCooldownMs));
+          }
           continue;
         }
         final health = await CameraBridge.instance.probeActivePreviewHealth();
@@ -242,18 +301,38 @@ class CameraAutoCalibrator {
         final subCorrupt = health?['subPreviewCorrupt'] == true;
         final subBlackFrac = (health?['subPreviewBlackBorderFrac'] as num?)?.toDouble() ?? 0.0;
 
+        // Round 200 (v1.3.6): Tiered candidate scoring with quality-defect penalties
         var score = 0;
         if (opened && !black) score += 1000;
-        if (cand.supportsRaw) score += 500;
-        if (!cand.isPhysicalSub) score += 120;
-        if (zslActive) score += 100;
-        if (!subFallback) score += 40;
-        if (subCorrupt) score -= 300;
+        switch (candidateTierRank(cand)) {
+          case 0: // Exposed standalone RAW
+            score += 700;
+          case 1: // Hidden OEM standalone RAW
+            score += 650;
+          case 2: // Physical sub-camera RAW
+            score += 520;
+          case 3: // Exposed standalone optical JPG
+            score += 280;
+          case 4: // Hidden OEM standalone optical JPG
+            score += 260;
+          case 5: // Physical sub-camera JPG
+            score += 160;
+          default: // Logical zoom fallback (@zoom_*)
+            score += 40;
+        }
+        if (zslActive) score += 80;
+        if (!subFallback) score += 30;
+        if (subCorrupt) {
+          score -= (subBlackFrac >= 0.35) ? 450 : 300;
+        }
+        final severeLowFps = fps > 0.0 && fps < 4.0;
+        if (severeLowFps) score -= 450;
         score += (fps.clamp(0, 60)).round();
         score += ((cand.maxPixels / 1000000.0).clamp(0, 50)).round();
 
+        final severePreviewDefect = (subCorrupt && subBlackFrac >= 0.35) || severeLowFps;
         reportBuf.writeln(
-          '  [$bucket] ${opened && !black ? "PASS" : "WARN"}: ${cand.candidateId} | facing=${cand.facing} raw=${cand.supportsRaw} '
+          '  [$bucket] ${opened && !black && !severePreviewDefect ? "PASS" : "WARN"}: ${cand.candidateId} | facing=${cand.facing} raw=${cand.supportsRaw} hidden=${cand.isHiddenId} zoomFb=${cand.isZoomFallback} '
           'fps=${fps.toStringAsFixed(1)} avgLinY=${avgY.toStringAsFixed(4)} black=$black zsl=$zslActive subFallback=$subFallback subCorrupt=$subCorrupt(border=${(subBlackFrac * 100).toStringAsFixed(0)}%) score=$score',
         );
         if (opened && !black) {
@@ -267,7 +346,7 @@ class CameraAutoCalibrator {
     }
     reportBuf.writeln();
 
-    // Stage 2: Deep real-capture calibration & multi-condition probe with auto-fallback
+    // Stage 2: Deep real-capture calibration & multi-condition probe with quality-gated fallback
     reportBuf.writeln('--- Stage 2: Deep Real-Capture Calibration & Multi-Condition Probe ---');
     final bucketEntries = rankedByBucket.entries.toList();
     final totalSelected = bucketEntries.length.clamp(1, 99);
@@ -279,10 +358,18 @@ class CameraAutoCalibrator {
       final candidatesForBucket = entry.value;
       calibratedCount++;
       CustomLensSlot? acceptedSlot;
+      Map<String, dynamic>? acceptedRow;
+      CustomLensSlot? bestDegradedSlot;
+      Map<String, dynamic>? bestDegradedRow;
+      int bestDegradedScore = -1;
+      String? firstRejectedId;
 
       for (var cIdx = 0; cIdx < candidatesForBucket.length; cIdx++) {
         if (cancelled()) break;
         final slot = candidatesForBucket[cIdx].clearCalibration();
+        final candMeta = candidateMetaById[slot.candidateId];
+        final isHiddenId = candMeta?.isHiddenId ?? false;
+        final isZoomFallback = candMeta?.isZoomFallback ?? false;
         final tryTag = cIdx == 0 ? '' : ' (备选#${cIdx + 1})';
         emit(
           0.52 + 0.42 * (calibratedCount / totalSelected),
@@ -293,13 +380,21 @@ class CameraAutoCalibrator {
 
         final openedSession = await CameraBridge.instance.testOpenCandidate(slot);
         if (openedSession == null) {
+          final openErr = CameraBridge.instance.lastTestOpenError ?? 'unknown';
+          firstRejectedId ??= slot.candidateId;
           reportBuf.writeln(
-            '=== ${slot.label} [${slot.candidateId}]$tryTag: FAILED to re-open in Stage 2 ===',
+            '=== ${slot.label} [${slot.candidateId}]$tryTag: FAILED to re-open in Stage 2 (err=$openErr) ===',
           );
+          if (effectiveCooldownMs > 0) {
+            await Future<void>.delayed(Duration(milliseconds: effectiveCooldownMs));
+          }
           continue;
         }
         if (settleDelay > Duration.zero) {
-          await Future<void>.delayed(settleDelay);
+          final extraUwDelay = (isZoomFallback && slot.zoomRatio < 0.95)
+              ? const Duration(milliseconds: 250)
+              : Duration.zero;
+          await Future<void>.delayed(settleDelay + extraUwDelay);
         }
         final probe = await CameraBridge.instance.probeAndCalibrateActiveLens(
           slotLabel: '${slot.label} (${slot.candidateId})',
@@ -338,6 +433,7 @@ class CameraAutoCalibrator {
         reportBuf.writeln();
 
         if (!ok || blackScreen || (slot.supportsRaw && rawCorrupt)) {
+          firstRejectedId ??= slot.candidateId;
           reportBuf.writeln(
             '  -> [$bucketKey] Candidate ${slot.candidateId} rejected (ok=$ok, black=$blackScreen, rawCorrupt=$rawCorrupt), trying next fallback...',
           );
@@ -353,12 +449,14 @@ class CameraAutoCalibrator {
           oisSupported: oisSupported,
           halMaxExpMs: halMaxExpMs,
         );
-        acceptedSlot = calibrated;
-        recommendedSlots.add(calibrated);
-        summaryRows.add({
+        final row = <String, dynamic>{
           'label': calibrated.label,
           'candidateId': calibrated.candidateId,
           'supportsRaw': calibrated.supportsRaw,
+          'isHiddenId': isHiddenId,
+          'isZoomFallback': isZoomFallback,
+          if (firstRejectedId != null && firstRejectedId != calibrated.candidateId)
+            'fallbackFrom': firstRejectedId,
           'ok': ok,
           'score': score,
           'wbR': wbR,
@@ -380,29 +478,119 @@ class CameraAutoCalibrator {
           'rollingShutterMs': rollingShutterMs,
           'warnings': warnings,
           'slot': calibrated,
-        });
+        };
+
+        final hasNextCandidate = cIdx + 1 < candidatesForBucket.length;
+        if (score < 45 && hasNextCandidate) {
+          firstRejectedId ??= slot.candidateId;
+          if (score > bestDegradedScore) {
+            bestDegradedScore = score;
+            bestDegradedSlot = calibrated;
+            bestDegradedRow = row;
+          }
+          reportBuf.writeln(
+            '  -> [$bucketKey] Candidate ${slot.candidateId} quality defect (score=$score < 45), probing next fallback...',
+          );
+          continue;
+        }
+
+        if (score < 45 && bestDegradedSlot != null && bestDegradedScore >= score) {
+          acceptedSlot = bestDegradedSlot;
+          acceptedRow = bestDegradedRow;
+        } else {
+          acceptedSlot = calibrated;
+          acceptedRow = row;
+        }
         break;
       }
 
-      if (acceptedSlot == null && candidatesForBucket.isNotEmpty) {
+      if (acceptedSlot == null && bestDegradedSlot != null) {
+        acceptedSlot = bestDegradedSlot;
+        acceptedRow = bestDegradedRow;
+      }
+
+      if (acceptedSlot != null && acceptedRow != null) {
+        if ((acceptedRow['fallbackFrom']?.toString() ?? '').isNotEmpty) {
+          reportBuf.writeln(
+            '  -> [$bucketKey] Fallback selected: ${acceptedRow['fallbackFrom']} -> ${acceptedSlot.candidateId} (score=${acceptedRow['score']})',
+          );
+        }
+        recommendedSlots.add(acceptedSlot);
+        summaryRows.add(acceptedRow);
+      } else if (candidatesForBucket.isNotEmpty) {
         final fb = candidatesForBucket.first.clearCalibration();
-        recommendedSlots.add(fb);
-        summaryRows.add({
-          'label': fb.label,
-          'candidateId': fb.candidateId,
-          'supportsRaw': fb.supportsRaw,
-          'ok': false,
-          'score': 0,
-          'wbR': 1.0,
-          'wbB': 1.0,
-          'evBias': 0.0,
-          'zslHit': false,
-          'halLagMs': -1.0,
-          'warnings': const ['ALL_CANDIDATES_CAPTURE_FAILED'],
-          'slot': fb,
-        });
+        final fbMeta = candidateMetaById[fb.candidateId];
+        if (bucketKey == 'main') {
+          recommendedSlots.add(fb);
+          summaryRows.add({
+            'label': fb.label,
+            'candidateId': fb.candidateId,
+            'supportsRaw': fb.supportsRaw,
+            'isHiddenId': fbMeta?.isHiddenId ?? false,
+            'isZoomFallback': fbMeta?.isZoomFallback ?? false,
+            'ok': false,
+            'score': 0,
+            'wbR': 1.0,
+            'wbB': 1.0,
+            'evBias': 0.0,
+            'zslHit': false,
+            'halLagMs': -1.0,
+            'warnings': const ['ALL_CANDIDATES_CAPTURE_FAILED'],
+            'slot': fb,
+          });
+        } else {
+          reportBuf.writeln(
+            '  -> [$bucketKey] All ${candidatesForBucket.length} candidates failed in Stage 2; omitted from recommendedSlots.',
+          );
+          summaryRows.add({
+            'label': fb.label,
+            'candidateId': fb.candidateId,
+            'supportsRaw': fb.supportsRaw,
+            'isHiddenId': fbMeta?.isHiddenId ?? false,
+            'isZoomFallback': fbMeta?.isZoomFallback ?? false,
+            'ok': false,
+            'omitted': true,
+            'score': 0,
+            'wbR': 1.0,
+            'wbB': 1.0,
+            'evBias': 0.0,
+            'zslHit': false,
+            'halLagMs': -1.0,
+            'warnings': const ['ALL_CANDIDATES_FAILED_OMITTED'],
+            'slot': fb,
+          });
+        }
       }
     }
+
+    // Restore canonical focal-length display order (0.6x -> 1x -> 2x -> 3x -> 5x -> 10x -> Front)
+    // after Stage 1/2 main-first safe probing.
+    int displayOrderForSlot(CustomLensSlot s) {
+      final key = bucketKeyForCandidate(RawCameraCandidate(
+        candidateId: s.candidateId,
+        openCameraId: s.openCameraId,
+        physicalCameraId: s.physicalCameraId,
+        zoomRatioOverride: s.zoomRatioOverride,
+        focal35mm: s.focal35mm,
+        zoomRatio: s.zoomRatio,
+        maxPixels: s.maxPixels,
+        supportsRaw: s.supportsRaw,
+        isLogical: false,
+        isPhysicalSub: s.physicalCameraId != null,
+        facing: s.facing,
+        label: s.label,
+      ));
+      final idx = bucketOrder.indexOf(key);
+      return idx == -1 ? 99 : idx;
+    }
+
+    recommendedSlots.sort((a, b) => displayOrderForSlot(a).compareTo(displayOrderForSlot(b)));
+    summaryRows.sort((a, b) {
+      final sa = a['slot'] as CustomLensSlot?;
+      final sb = b['slot'] as CustomLensSlot?;
+      if (sa == null || sb == null) return 0;
+      return displayOrderForSlot(sa).compareTo(displayOrderForSlot(sb));
+    });
 
     // Stage 2.5: Multi-Frame HDR Burst & Merge Self-Test (Debug Diagnostics)
     if (!cancelled()) {

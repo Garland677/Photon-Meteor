@@ -578,6 +578,7 @@ class TactileRulerSlider extends StatefulWidget {
     required this.defaultValue,
     required this.onChanged,
     required this.onChangeEnd,
+    this.onReset,
     this.precision = 2,
     this.suffix = '',
     this.divisions = 20,
@@ -631,6 +632,7 @@ class TactileRulerSlider extends StatefulWidget {
   final double defaultValue;
   final ValueChanged<double> onChanged;
   final ValueChanged<double> onChangeEnd;
+  final VoidCallback? onReset;
   final int precision;
   final String suffix;
   final int divisions;
@@ -769,9 +771,13 @@ class _TactileRulerSliderState extends State<TactileRulerSlider> {
         if (isDoubleTap) {
           _lastTapStamp = null;
           HapticFeedback.selectionClick();
-          final resetVal = widget.defaultValue.clamp(widget.min, widget.max).toDouble();
-          widget.onChanged(resetVal);
-          widget.onChangeEnd(resetVal);
+          if (widget.onReset != null) {
+            widget.onReset!();
+          } else {
+            final resetVal = widget.defaultValue.clamp(widget.min, widget.max).toDouble();
+            widget.onChanged(resetVal);
+            widget.onChangeEnd(resetVal);
+          }
         } else {
           _lastTapStamp = timeStamp;
         }
@@ -809,8 +815,12 @@ class _TactileRulerSliderState extends State<TactileRulerSlider> {
                 GestureDetector(
                   onDoubleTap: () {
                     HapticFeedback.selectionClick();
-                    widget.onChanged(widget.defaultValue);
-                    widget.onChangeEnd(widget.defaultValue);
+                    if (widget.onReset != null) {
+                      widget.onReset!();
+                    } else {
+                      widget.onChanged(widget.defaultValue);
+                      widget.onChangeEnd(widget.defaultValue);
+                    }
                   },
                   child: Row(
                     children: [

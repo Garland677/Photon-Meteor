@@ -1590,6 +1590,32 @@ impl SpectralGpuEngine {
         )
     }
 
+    /// Round 204: Measures the projection-stage spot metering EV delta using a fast low-resolution
+    /// emitted lightplate (`img` should be decoded at preview scale, e.g. max_long_edge <= 640).
+    pub fn measure_projection_spot_meter_ev(
+        &self,
+        img: &DecodedImage,
+        doc: &EditDocument,
+        norm_x: f32,
+        norm_y: f32,
+        radius_frac: f32,
+    ) -> Result<f32, GpuError> {
+        let mut doc_zero = doc.clone();
+        doc_zero.print.exposure_ev = 0.0;
+        doc_zero.print.auto_exposure_mode = AutoExposureMode::SceneAverage;
+        let target_y = compute_print_lock_restore_target_luma(img, &doc_zero);
+        let emitted = self.render_emitted_full(img, &doc_zero)?;
+        Ok(compute_spot_meter_delta_ev(
+            &emitted,
+            img.width,
+            img.height,
+            norm_x,
+            norm_y,
+            radius_frac,
+            target_y,
+        ))
+    }
+
     /// Computes and returns the full-resolution emitted spectral linear Rec.2020 buffer
     /// (Restore + Chromogenic/Filter layers) prior to Ideal Sensor projection.
     pub fn render_emitted_full(
@@ -1623,6 +1649,8 @@ impl SpectralGpuEngine {
             .max(dir_halo)
             .clamp(DEFAULT_TILE_HALO, 192);
         let throttled = photon_core::is_background_throttled();
+        let ui_yield = photon_core::is_ui_yield_mode();
+        #[allow(unused_variables)] let pace_gpu = throttled || ui_yield;
         let use_fused_fast = can_use_fused_chromo_absorb(doc, false);
         let device_max_bind = self.device.limits().max_storage_buffer_binding_size as usize;
         // Keep peak spectral VRAM safe across low/mid/flagship GPUs.
@@ -1631,9 +1659,10 @@ impl SpectralGpuEngine {
         #[cfg(target_os = "android")]
         let (safe_spec_bytes, target_tile) = {
             // Mobile UMA shares GPU memory with system RAM: cap tile budgets tightly so
-            // full-res exports never trigger Android LMKD background app kills, and balance
-            // tile size against dynamic_halo (640 for normal halos, 768 for large halos)
-            // so individual GPU bursts stay short without exploding halo overlap cost.
+            // full-res exports never trigger Android LMKD background app kills.
+            // Round 204: Use compact 640/768 tiles only when actively pacing for UI/camera
+            // interaction; when idle inside Photon Meteor or screen-off, use 1024 tiles
+            // within the same 72-96MB budget (~3x fewer tiles & halo recomputation on 12MP).
             let budget = if use_fused_fast {
                 device_max_bind.min(96 * 1024 * 1024)
             } else if max_scatter > 1e-4 {
@@ -1641,7 +1670,11 @@ impl SpectralGpuEngine {
             } else {
                 device_max_bind.min(96 * 1024 * 1024)
             };
-            let tile = if dynamic_halo <= 96 { 640_u32 } else { 768_u32 };
+            let tile = if pace_gpu {
+                if dynamic_halo <= 96 { 640_u32 } else { 768_u32 }
+            } else {
+                1024_u32
+            };
             (budget, tile)
         };
         #[cfg(not(target_os = "android"))]
@@ -3113,7 +3146,9 @@ impl SpectralGpuEngine {
         let max_vec2_bytes = (max_px * 8).max(16);
         let max_scalar_bytes = (max_px * 4).max(16);
 
-        let slot1_vec4_bytes = if cfg!(target_os = "android") {
+        let android_no_pingpong = cfg!(target_os = "android")
+            && (photon_core::is_background_throttled() || photon_core::is_ui_yield_mode());
+        let slot1_vec4_bytes = if android_no_pingpong {
             16_u64
         } else {
             max_vec4_bytes as u64
@@ -3294,9 +3329,9 @@ impl SpectralGpuEngine {
                     region_rect: tile_sub,
                     available_halo_px: tile_halo as f32,
                 }),
-                cfg!(target_os = "android")
-                    || photon_core::is_background_throttled()
-                    || photon_core::is_ui_yield_mode(),
+                photon_core::is_background_throttled()
+                    || photon_core::is_ui_yield_mode()
+                    || photon_core::has_subpreview_waiter(),
             );
             let copy_bytes = (px_count * 16) as u64;
             enc.copy_buffer_to_buffer(&ws_emitted_buf, 0, &ws_readbacks[slot], 0, copy_bytes);
@@ -3342,10 +3377,9 @@ impl SpectralGpuEngine {
             Ok(())
         };
 
-        if cfg!(target_os = "android") {
-            // Round 183 (v1.3.3): On Android mobile GPUs, avoid zero-gap ping-pong saturation.
-            // Drain each tile completely, release the GPU slot, and yield an 8ms VSync breather
-            // so Android SurfaceFlinger/SystemUI stays responsive even during heavy exports.
+        if android_no_pingpong {
+            // Round 204: Avoid zero-gap ping-pong saturation on Android only when actively
+            // yielding to UI/camera interaction; release the GPU slot between tiles.
             for (k, tile) in tiles.iter().enumerate() {
                 pack_tile(tile, &mut src_vec4);
                 {
@@ -3355,8 +3389,12 @@ impl SpectralGpuEngine {
                     let rx = submit_tile(0, tile);
                     drain_tile(0, tile, rx, &mut full_emitted)?;
                 }
-                if k + 1 < tiles.len() {
-                    std::thread::sleep(std::time::Duration::from_millis(8));
+                if k + 1 < tiles.len()
+                    && (photon_core::is_background_throttled()
+                        || photon_core::is_ui_yield_mode()
+                        || photon_core::has_subpreview_waiter())
+                {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
                 }
             }
         } else {
@@ -5041,9 +5079,9 @@ impl SpectralGpuEngine {
             #[cfg(target_os = "android")]
             {
                 // Drain this sub-chunk on the mobile GPU and give Android SurfaceFlinger
-                // a brief 5ms scheduling window instead of piling back-to-back submits.
+                // a brief 2ms scheduling window while actively pacing/yielding.
                 self.device.poll(wgpu::Maintain::Wait);
-                std::thread::sleep(std::time::Duration::from_millis(5));
+                std::thread::sleep(std::time::Duration::from_millis(2));
             }
             #[cfg(not(target_os = "android"))]
             {
@@ -7293,7 +7331,11 @@ impl SpectralGpuEngine {
         });
         let safe_src_px = (safe_src_bytes / 16).max(65_536);
         let max_out_tile_px = safe_src_px.min(if cfg!(target_os = "android") {
-            450_000
+            if throttled || ui_yield {
+                450_000
+            } else {
+                1_200_000
+            }
         } else if throttled || ui_yield {
             750_000
         } else {
@@ -7943,8 +7985,8 @@ impl SpectralGpuEngine {
             }
 
             #[cfg(target_os = "android")]
-            {
-                std::thread::sleep(std::time::Duration::from_millis(6));
+            if throttled || ui_yield || photon_core::has_subpreview_waiter() {
+                std::thread::sleep(std::time::Duration::from_millis(4));
             }
             #[cfg(not(target_os = "android"))]
             if photon_core::has_subpreview_waiter() {
@@ -8404,6 +8446,69 @@ pub fn compute_print_lock_restore_target_luma(img: &DecodedImage, doc: &EditDocu
     } else {
         compute_original_meter_luma(img)
     }
+}
+
+/// Round 204: Computes the projection-stage spot metering EV delta on an emitted lightplate
+/// (`Rec.2020` linear `emitted` buffer) at normalized `(norm_x, norm_y)` with circular radius
+/// `radius_frac` of `min(width, height)`, relative to `target_y` (0.184 under Lock Restore).
+/// Positive EV means the tapped spot is darker than `target_y` and should be brightened.
+pub fn compute_spot_meter_delta_ev(
+    emitted: &[[f32; 4]],
+    width: u32,
+    height: u32,
+    norm_x: f32,
+    norm_y: f32,
+    radius_frac: f32,
+    target_y: f32,
+) -> f32 {
+    let w = width as usize;
+    let h = height as usize;
+    if w == 0 || h == 0 || emitted.len() < w * h || !target_y.is_finite() || target_y <= 1e-9 {
+        return 0.0;
+    }
+    let global_y = compute_winsorized_power_mean_luma_rec2020(emitted);
+    let auto_gain = if global_y > 1e-9 && global_y.is_finite() {
+        (target_y / global_y).clamp(1.0 / 1024.0, 1024.0)
+    } else {
+        1.0
+    };
+    let nx = if norm_x.is_finite() { norm_x.clamp(0.0, 1.0) } else { 0.5 };
+    let ny = if norm_y.is_finite() { norm_y.clamp(0.0, 1.0) } else { 0.5 };
+    let rf = if radius_frac.is_finite() { radius_frac.clamp(0.02, 0.5) } else { 0.15 };
+
+    let cx = nx * (w.saturating_sub(1) as f32);
+    let cy = ny * (h.saturating_sub(1) as f32);
+    let r = (w.min(h) as f32 * rf).max(2.0);
+    let r2 = r * r;
+
+    let x0 = (cx - r).floor().max(0.0) as usize;
+    let x1 = (cx + r).ceil().min((w - 1) as f32) as usize;
+    let y0 = (cy - r).floor().max(0.0) as usize;
+    let y1 = (cy + r).ceil().min((h - 1) as f32) as usize;
+
+    let mut spot_lumas: Vec<f32> = Vec::with_capacity(((x1 - x0 + 1) * (y1 - y0 + 1)).min(65536));
+    for y in y0..=y1 {
+        let dy = y as f32 - cy;
+        let dy2 = dy * dy;
+        let row = y * w;
+        for x in x0..=x1 {
+            let dx = x as f32 - cx;
+            if dx * dx + dy2 <= r2 {
+                let p = emitted[row + x];
+                let y_lin = (0.26270021 * p[0] + 0.67799807 * p[1] + 0.05930172 * p[2]).max(0.0)
+                    * auto_gain;
+                spot_lumas.push(y_lin);
+            }
+        }
+    }
+    if spot_lumas.is_empty() {
+        return 0.0;
+    }
+    let spot_y = compute_winsorized_power_mean_luma_from_iter(spot_lumas.len(), |i| spot_lumas[i]);
+    if spot_y <= 1e-9 || !spot_y.is_finite() {
+        return 0.0;
+    }
+    (target_y / spot_y.max(1e-6)).log2().clamp(-5.0, 5.0)
 }
 
 pub fn compute_input_meter_gain(img: &DecodedImage, doc: &EditDocument) -> f32 {
@@ -9390,5 +9495,32 @@ mod round183_export_perf_tests {
             ev_diff < 0.002,
             "strided={strided} exact={exact} ev_diff={ev_diff}"
         );
+    }
+
+    #[test]
+    fn round204_compute_spot_meter_delta_ev_signs_and_clamping() {
+        let w = 64_u32;
+        let h = 64_u32;
+        let uniform = vec![[0.184_f32, 0.184, 0.184, 1.0]; (w * h) as usize];
+        let ev0 = compute_spot_meter_delta_ev(&uniform, w, h, 0.5, 0.5, 0.15, 0.184);
+        assert!(ev0.abs() < 0.05, "expected ~0 EV on uniform plate, got {ev0}");
+
+        let mut split = vec![[0.184_f32, 0.184, 0.184, 1.0]; (w * h) as usize];
+        for y in 0..32 {
+            for x in 0..32 {
+                split[(y * w + x) as usize] = [0.046, 0.046, 0.046, 1.0];
+            }
+        }
+        let ev_dark = compute_spot_meter_delta_ev(&split, w, h, 0.2, 0.2, 0.15, 0.184);
+        assert!(ev_dark > 1.2 && ev_dark < 2.6, "dark spot should brighten (+EV), got {ev_dark}");
+
+        let mut bright_spot = vec![[0.184_f32, 0.184, 0.184, 1.0]; (w * h) as usize];
+        for y in 0..32 {
+            for x in 0..32 {
+                bright_spot[(y * w + x) as usize] = [0.736, 0.736, 0.736, 1.0];
+            }
+        }
+        let ev_bright = compute_spot_meter_delta_ev(&bright_spot, w, h, 0.2, 0.2, 0.15, 0.184);
+        assert!(ev_bright < -1.0 && ev_bright > -2.6, "bright spot should darken (-EV), got {ev_bright}");
     }
 }

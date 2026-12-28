@@ -18,7 +18,11 @@ import android.media.MediaScannerConnection
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.content.Context
 import android.os.Environment
+import android.os.Handler
+import android.os.Looper
+import android.os.PowerManager
 import android.os.ext.SdkExtensions
 import android.provider.MediaStore
 import android.provider.OpenableColumns
@@ -129,12 +133,13 @@ class MainActivity : FlutterActivity() {
                         result.error("ARG_ERROR", "Missing tempPath or fileName", null)
                         return@setMethodCallHandler
                     }
+                    val mainHandler = Handler(Looper.getMainLooper())
                     Thread {
                         try {
                             val saved = saveToPicturesPhotonMeteor(tempPath, fileName, mimeType, subDir, dateTakenMs)
-                            runOnUiThread { result.success(saved) }
+                            mainHandler.post { result.success(saved) }
                         } catch (e: Exception) {
-                            runOnUiThread {
+                            mainHandler.post {
                                 result.error("SAVE_ERROR", e.message ?: e.toString(), null)
                             }
                         }
@@ -646,10 +651,19 @@ class MainActivity : FlutterActivity() {
                 }
                 "updateNotification" -> {
                     val remaining = call.argument<Int>("remaining") ?: 0
+                    val total = call.argument<Int>("total") ?: 0
+                    val completed = call.argument<Int>("completed") ?: 0
                     val title = call.argument<String>("title") ?: "Photon Meteor"
                     val body = call.argument<String>("body") ?: ""
                     try {
-                        ExportForegroundService.updateProgress(this, remaining, title, body)
+                        ExportForegroundService.updateProgress(
+                            this,
+                            remaining,
+                            title,
+                            body,
+                            total,
+                            completed,
+                        )
                         result.success(true)
                     } catch (e: Exception) {
                         result.success(false)
@@ -658,6 +672,32 @@ class MainActivity : FlutterActivity() {
                 "stopNotification" -> {
                     ExportForegroundService.stop(this)
                     result.success(true)
+                }
+                "isIgnoringBatteryOptimizations" -> {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                        val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
+                        result.success(pm.isIgnoringBatteryOptimizations(packageName))
+                    } else {
+                        result.success(true)
+                    }
+                }
+                "requestIgnoreBatteryOptimizations" -> {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                        try {
+                            val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
+                            if (!pm.isIgnoringBatteryOptimizations(packageName)) {
+                                val intent = Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS).apply {
+                                    data = Uri.parse("package:$packageName")
+                                }
+                                startActivity(intent)
+                            }
+                            result.success(true)
+                        } catch (_: Exception) {
+                            result.success(false)
+                        }
+                    } else {
+                        result.success(true)
+                    }
                 }
                 else -> result.notImplemented()
             }

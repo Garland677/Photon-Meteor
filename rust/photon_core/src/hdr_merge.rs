@@ -103,6 +103,9 @@ pub struct HdrMergeReport {
     pub ref_noise_std: f32,
     #[serde(default)]
     pub merged_noise_std: f32,
+    /// Round 204: Full-image linear Bayer SNR (dB) measured on the post-merge Bayer buffer.
+    #[serde(default)]
+    pub post_merge_snr_db: f32,
     #[serde(default)]
     pub empirical_gain_ratios: Vec<f32>,
     #[serde(default)]
@@ -179,6 +182,7 @@ impl HdrMergeReport {
             frame_aligned_ratios: Vec::new(),
             ref_noise_std: 0.0,
             merged_noise_std: 0.0,
+            post_merge_snr_db: 99.0,
             empirical_gain_ratios: Vec::new(),
             dng_white_level: 0,
             dng_baseline_exposure: 0.0,
@@ -533,7 +537,7 @@ impl<'a> FastRawWindow<'a> {
 
     /// Round 114: Fast 2x2 bilinear subplane sampler for auxiliary Bayer channel peak checks.
     #[inline(always)]
-    #[allow(clippy::too_many_arguments)]
+    #[allow(dead_code, clippy::too_many_arguments)]
     fn sample_subplane_bilinear(
         &self,
         spy_f: f32,
@@ -1244,6 +1248,7 @@ pub struct MergedBayerResult {
     pub frame_aligned_ratios: Vec<f32>,
     pub ref_noise_std: f32,
     pub merged_noise_std: f32,
+    pub post_merge_snr_db: f32,
     pub empirical_gain_ratios: Vec<f32>,
     pub highlight_dropped: usize,
     pub shadow_dropped: usize,
@@ -1489,7 +1494,7 @@ impl TileAlignment {
         if self.blob_shifts.is_empty() {
             return (tile_dy, tile_dx, tile_conf);
         }
-        const FEATHER: f32 = 4.0;
+        const FEATHER: f32 = 8.0;
         let mut best_w = 0.0_f32;
         let mut best_dy = tile_dy;
         let mut best_dx = tile_dx;
@@ -3044,14 +3049,43 @@ pub(crate) fn align_half_luma_pyramid_with_prior(
         }
     }
 
-    // 3x3 spatial median regularization on tile shifts eliminates isolated tile shear
-    // and guarantees smooth continuity across adjacent 64x64 Bayer blocks.
-    if tiles_x >= 2 && tiles_y >= 2 {
-        let orig_shifts = shifts.clone();
+    // Round 199: Post-affine shift-deviation confidence gate for Base0Ev & ShadowPlusEv.
+    // Prevents isolated tiles on well-lit repetitive moving texture (e.g. cat fur) from locking
+    // onto a shifted patch with high confidence and creating rectangular seams, while leaving
+    // deep-dark high-ISO night tiles (tile_ref_mean < 0.06) unpenalized for full shadow denoise.
+    if !is_minus_ev && good_info_tiles >= 4 {
+        const MAX_LOCAL_JUMP: f32 = 2.5;
         for ty in 0..tiles_y {
             for tx in 0..tiles_x {
-                let mut dys = [0_isize; 9];
-                let mut dxs = [0_isize; 9];
+                let tid = ty * tiles_x + tx;
+                if !is_info_flags[tid]
+                    || confidences[tid] <= 1e-4
+                    || tile_ref_mean[tid] < 0.10
+                {
+                    continue;
+                }
+                let pred = predict_shift(ty, tx);
+                let dy_diff = shifts_f[tid].0 - pred.0 as f32;
+                let dx_diff = shifts_f[tid].1 - pred.1 as f32;
+                let jump = (dy_diff * dy_diff + dx_diff * dx_diff).sqrt();
+                if jump > MAX_LOCAL_JUMP {
+                    let ratio = MAX_LOCAL_JUMP / jump;
+                    confidences[tid] *= ratio * ratio;
+                }
+            }
+        }
+    }
+
+    // 3x3 spatial median regularization on tile shifts eliminates isolated tile shear
+    // and guarantees smooth continuity across adjacent 64x64 Bayer blocks.
+    // Round 199: Preserve sub-pixel precision via shifts_f and attenuate confidence when
+    // an outlier tile's shift is overwritten so rogue patches fall back cleanly to 0EV.
+    if tiles_x >= 2 && tiles_y >= 2 {
+        let orig_shifts_f = shifts_f.clone();
+        for ty in 0..tiles_y {
+            for tx in 0..tiles_x {
+                let mut dys = [0.0_f32; 9];
+                let mut dxs = [0.0_f32; 9];
                 let mut n = 0_usize;
                 for ny in ty.saturating_sub(1)..=(ty + 1).min(tiles_y - 1) {
                     for nx in tx.saturating_sub(1)..=(tx + 1).min(tiles_x - 1) {
@@ -3059,22 +3093,26 @@ pub(crate) fn align_half_luma_pyramid_with_prior(
                         let same_layer = !is_minus_ev
                             || (tile_ref_mean[nid] - tile_ref_mean[ty * tiles_x + tx]).abs() < 0.35;
                         if same_layer && is_info_flags[nid] && confidences[nid] >= 0.35 {
-                            dys[n] = orig_shifts[nid].0;
-                            dxs[n] = orig_shifts[nid].1;
+                            dys[n] = orig_shifts_f[nid].0;
+                            dxs[n] = orig_shifts_f[nid].1;
                             n += 1;
                         }
                     }
                 }
                 if n >= 3 {
-                    dys[..n].sort_unstable();
-                    dxs[..n].sort_unstable();
+                    dys[..n].sort_by(|a, b| a.total_cmp(b));
+                    dxs[..n].sort_by(|a, b| a.total_cmp(b));
                     let med_dy = dys[n / 2];
                     let med_dx = dxs[n / 2];
                     let tid = ty * tiles_x + tx;
-                    let (cur_dy, cur_dx) = orig_shifts[tid];
-                    if (cur_dy - med_dy).abs() > 1 || (cur_dx - med_dx).abs() > 1 {
-                        shifts[tid] = (med_dy, med_dx);
-                        shifts_f[tid] = (med_dy as f32, med_dx as f32);
+                    let (cur_dy, cur_dx) = orig_shifts_f[tid];
+                    let d_med = (cur_dy - med_dy).abs().max((cur_dx - med_dx).abs());
+                    if d_med > 1.5 {
+                        shifts_f[tid] = (med_dy, med_dx);
+                        shifts[tid] = (med_dy.round() as isize, med_dx.round() as isize);
+                        if is_info_flags[tid] && d_med > 2.0 && tile_ref_mean[tid] >= 0.10 {
+                            confidences[tid] *= 0.5;
+                        }
                     }
                 }
             }
@@ -3331,9 +3369,28 @@ pub(crate) fn align_half_luma_pyramid_with_prior(
                 conf: blob_conf,
             });
 
-            // Also update covered tiles so good_info_tiles & bridge warping stay consistent
+            // Also update covered tiles that actually overlap highlight pixels so dark
+            // surrounding texture (e.g. fur adjacent to a bright patch) is not box-stamped.
             for ty in ty0..=ty1 {
                 for tx in tx0..=tx1 {
+                    let y_start = (ty * tile_size).max(by0);
+                    let y_end = ((ty + 1) * tile_size).min(by1 + 1).min(hh);
+                    let x_start = (tx * tile_size).max(bx0);
+                    let x_end = ((tx + 1) * tile_size).min(bx1 + 1).min(hw);
+                    let mut tile_has_hl = false;
+                    'hl_scan: for sy in y_start..y_end {
+                        let row_off = sy * hw;
+                        for sx in x_start..x_end {
+                            let idx = row_off + sx;
+                            if ref_s0[idx] != 0 || ref_l0[idx] >= 0.82 {
+                                tile_has_hl = true;
+                                break 'hl_scan;
+                            }
+                        }
+                    }
+                    if !tile_has_hl {
+                        continue;
+                    }
                     let tid = ty * tiles_x + tx;
                     shifts[tid] = (f_best_dy, f_best_dx);
                     shifts_f[tid] = (final_dy, final_dx);
@@ -3701,23 +3758,39 @@ fn prepare_tile_fusion_confs(align: &TileAlignment, role: FrameRole) -> Vec<f32>
             let mut w_c = smoothstep(lo_c, hi_c, align.confidences[tid]);
             if w_c > 0.0 {
                 let mut touches_motion = false;
-                let neighbors = [
-                    (ty.wrapping_sub(1), tx, ty > 0),
-                    (ty + 1, tx, ty + 1 < align.tiles_y),
-                    (ty, tx.wrapping_sub(1), tx > 0),
-                    (ty, tx + 1, tx + 1 < align.tiles_x),
-                ];
-                for (ny, nx, ok) in neighbors {
-                    if ok {
+                let mut touches_shear = false;
+                let (cur_dy, cur_dx) = align.shifts_f[tid];
+                for ny in ty.saturating_sub(1)..=(ty + 1).min(align.tiles_y - 1) {
+                    for nx in tx.saturating_sub(1)..=(tx + 1).min(align.tiles_x - 1) {
+                        if ny == ty && nx == tx {
+                            continue;
+                        }
                         let nid = ny * align.tiles_x + nx;
-                        if align.is_info_flags[nid] && align.confidences[nid] < 0.35 {
+                        if !align.is_info_flags[nid] {
+                            continue;
+                        }
+                        let is_ortho = ny == ty || nx == tx;
+                        if is_ortho && align.confidences[nid] < 0.35 {
                             touches_motion = true;
-                            break;
+                        } else if role != FrameRole::HighlightMinusEv
+                            && align.is_info_flags[tid]
+                            && align.confidences[tid] >= 0.50
+                            && align.confidences[nid] >= 0.50
+                        {
+                            let (ndy, ndx) = align.shifts_f[nid];
+                            let d2 = (cur_dy - ndy) * (cur_dy - ndy)
+                                + (cur_dx - ndx) * (cur_dx - ndx);
+                            if d2 > 2.5 * 2.5 {
+                                touches_shear = true;
+                            }
                         }
                     }
                 }
                 if touches_motion {
                     w_c *= 0.45;
+                }
+                if touches_shear {
+                    w_c *= 0.35;
                 }
             }
             fusion_confs[tid] = w_c;
@@ -4283,6 +4356,12 @@ fn run_streaming_wola_slab<R: RawFramePixels + Sync>(
                                     + w10_b * m.align.tile_errs[id10]
                                     + w11_b * m.align.tile_errs[id11];
                                 let hf_err_comp = 0.65 * smoothstep(0.015, 0.045, tile_err);
+                                // Round 199: Precompute per-frequency normalized mismatch r2 across
+                                // all 4 Bayer subplanes. When >30% of AC frequencies strongly disagree
+                                // with the 0EV reference (e.g. moving cat fur with similar DC luma),
+                                // smoothly reject the whole block so it falls back cleanly to 0EV.
+                                let mut r2_arr = [0.0_f32; 64];
+                                let mut mismatch_ac = 0_u32;
                                 for k in 0..64 {
                                     let cf = c_k_arr[k];
                                     let d0 = alt_dcts[0][k] - ref_dcts[0][k];
@@ -4293,20 +4372,39 @@ fn run_streaming_wola_slab<R: RawFramePixels + Sync>(
                                         .max((d1 * d1) / (cf * diff_var[1]))
                                         .max((d2 * d2) / (cf * diff_var[2]))
                                         .max((d3 * d3) / (cf * diff_var[3]));
-                                    let freq_scale = if is_plus_ev {
-                                        plus_scale_arr[k] * (1.0 - hf_tex_arr[k] * hf_err_comp)
-                                    } else {
-                                        1.0 - hf_tex_arr[k] * hf_err_comp
-                                    };
-                                    let wk = (base_w * freq_scale) / (1.0 + r2);
-                                    if k == 0 {
-                                        dc_wk = wk;
+                                    r2_arr[k] = r2;
+                                    if k > 0 && r2 > 25.0 {
+                                        mismatch_ac += 1;
                                     }
-                                    sum_dcts[0][k] += wk * alt_dcts[0][k];
-                                    sum_dcts[1][k] += wk * alt_dcts[1][k];
-                                    sum_dcts[2][k] += wk * alt_dcts[2][k];
-                                    sum_dcts[3][k] += wk * alt_dcts[3][k];
-                                    wgt_dct[k] += wk;
+                                }
+                                let blk_luma_max = mean_v0[0]
+                                    .max(mean_v0[1])
+                                    .max(mean_v0[2])
+                                    .max(mean_v0[3]);
+                                let block_coherence = if blk_luma_max >= 0.10 {
+                                    1.0 - smoothstep(18.0, 32.0, mismatch_ac as f32)
+                                } else {
+                                    1.0
+                                };
+                                if block_coherence > 1e-4 {
+                                    let eff_base_w = base_w * block_coherence;
+                                    for k in 0..64 {
+                                        let r2 = r2_arr[k];
+                                        let freq_scale = if is_plus_ev {
+                                            plus_scale_arr[k] * (1.0 - hf_tex_arr[k] * hf_err_comp)
+                                        } else {
+                                            1.0 - hf_tex_arr[k] * hf_err_comp
+                                        };
+                                        let wk = (eff_base_w * freq_scale) / (1.0 + r2);
+                                        if k == 0 {
+                                            dc_wk = wk;
+                                        }
+                                        sum_dcts[0][k] += wk * alt_dcts[0][k];
+                                        sum_dcts[1][k] += wk * alt_dcts[1][k];
+                                        sum_dcts[2][k] += wk * alt_dcts[2][k];
+                                        sum_dcts[3][k] += wk * alt_dcts[3][k];
+                                        wgt_dct[k] += wk;
+                                    }
                                 }
                             }
 
@@ -4539,39 +4637,44 @@ fn run_streaming_wola_slab<R: RawFramePixels + Sync>(
                             let spy_f = py as f32 + dy_f;
                             let spx_f = px as f32 + dx_f;
                             let view = af.view;
-                            let Some((vn_raw, _)) = view.sample_subplane_catmull_rom(
-                                spy_f, spx_f, oy, ox, sub_idx, sh, sw, h, w,
-                            ) else {
-                                continue;
-                            };
-
-                            let mut alt_peak_ch_vn = vn_raw;
-                            let alt_cell_max_vn = {
-                                let mut c_max = vn_raw;
+                            // Round 199: Use coupled 4-subplane Catmull-Rom sampling on normal
+                            // -EV brackets (gain <= 64) so all 4 Bayer channels share identical
+                            // interpolation kernel weights on steep moving edges, eliminating
+                            // false-color CFA zipper/confetti artifacts. For extreme -8EV/-10EV
+                            // brackets (gain > 64), keep per-subplane bilinear/CR fallback so
+                            // near-black channels do not pick up cubic quantization jitter.
+                            let alt_cell_vals = if m.gain_to_ref <= 64.0 {
+                                let Some(vals) = view.sample_cell_catmull_rom_coupled(
+                                    spy_f, spx_f, sh, sw, h, w,
+                                ) else {
+                                    continue;
+                                };
+                                vals
+                            } else {
+                                let Some((vn_s, _)) = view.sample_subplane_catmull_rom(
+                                    spy_f, spx_f, oy, ox, sub_idx, sh, sw, h, w,
+                                ) else {
+                                    continue;
+                                };
+                                let mut vals = [vn_s; 4];
                                 for c_sub in 0..4_usize {
                                     if c_sub == sub_idx {
-                                        if c_sub == cell_peak_sub {
-                                            alt_peak_ch_vn = vn_raw;
-                                        }
                                         continue;
                                     }
-                                    let coy = c_sub / 2;
-                                    let cox = c_sub % 2;
-                                    // Round 114: Fast 2x2 bilinear for auxiliary 2x2-cell peak checks
-                                    // (4x fewer reads than 3 extra 4x4 Catmull-Rom calls per pixel).
                                     if let Some(cv) = view.sample_subplane_bilinear(
-                                        spy_f, spx_f, coy, cox, c_sub, sh, sw, h, w,
+                                        spy_f, spx_f, c_sub / 2, c_sub % 2, c_sub, sh, sw, h, w,
                                     ) {
-                                        if cv > c_max {
-                                            c_max = cv;
-                                        }
-                                        if c_sub == cell_peak_sub {
-                                            alt_peak_ch_vn = cv;
-                                        }
+                                        vals[c_sub] = cv;
                                     }
                                 }
-                                c_max
+                                vals
                             };
+                            let vn_raw = alt_cell_vals[sub_idx];
+                            let alt_peak_ch_vn = alt_cell_vals[cell_peak_sub];
+                            let alt_cell_max_vn = alt_cell_vals[0]
+                                .max(alt_cell_vals[1])
+                                .max(alt_cell_vals[2])
+                                .max(alt_cell_vals[3]);
 
                             // Round 106/110/114: High-gain -EV highlight frames carry independent read noise.
                             // Short-circuit immediately when cell_peak_for_keep >= 0.14 (bright_peak_keep == 1.0,
@@ -4724,7 +4827,46 @@ fn run_streaming_wola_slab<R: RawFramePixels + Sync>(
                             } else {
                                 1.0
                             };
-                            let consist_w = consist_lo * consist_hi * alt_sig_w * ch_sat_consist;
+                            // Round 199: On unclipped/shoulder high-contrast edges (cell_v0_raw < 0.92),
+                            // verify normalized 4-channel Bayer ratio agreement between warped -EV and
+                            // 0EV reference so 1-3px misaligned moving boundaries fall back cleanly to 0EV.
+                            let ch_ratio_consist = if cell_v0_raw >= 0.35
+                                && cell_v0_raw < 0.92
+                                && alt_cell_max_vn >= 0.06
+                                && m.gain_to_ref <= 16.0
+                            {
+                                let by0 = (py * 2).min(h.saturating_sub(2));
+                                let bx0 = (px * 2).min(w.saturating_sub(2));
+                                let mut ref_cell = [0.0_f32; 4];
+                                for c_sub in 0..4_usize {
+                                    let ry = by0 + c_sub / 2;
+                                    let rx = bx0 + c_sub % 2;
+                                    ref_cell[c_sub] =
+                                        ((ref_f.sample_f32(ry * w + rx) - ref_black_arr[c_sub])
+                                            * ref_inv_arr[c_sub])
+                                        .max(0.0);
+                                }
+                                let ref_max = ref_cell[0]
+                                    .max(ref_cell[1])
+                                    .max(ref_cell[2])
+                                    .max(ref_cell[3])
+                                    .max(1e-4);
+                                let mut max_rdiff = 0.0_f32;
+                                for c_sub in 0..4_usize {
+                                    let r_ref = ref_cell[c_sub] / ref_max;
+                                    let r_alt = alt_cell_vals[c_sub].max(0.0) / alt_cell_max_vn;
+                                    let d = (r_ref - r_alt).abs();
+                                    if d > max_rdiff {
+                                        max_rdiff = d;
+                                    }
+                                }
+                                let shoulder_relax = smoothstep(0.84, 0.92, cell_v0_raw);
+                                (1.0 - smoothstep(0.30, 0.58, max_rdiff)).max(shoulder_relax)
+                            } else {
+                                1.0
+                            };
+                            let consist_w =
+                                consist_lo * consist_hi * alt_sig_w * ch_sat_consist * ch_ratio_consist;
                             if consist_w > 1e-4 {
                                 let cell_floor = if cell_v0_raw >= 0.78 {
                                     cell_v0_raw * (0.82 + 0.12 * smoothstep(0.78, 0.96, cell_v0_raw))
@@ -6199,6 +6341,8 @@ fn finalize_merged_bayer_result(
     };
     let (merged_read_var, _) = estimate_bayer_noise_model(&merged_probe_frame);
     let merged_noise_std = merged_read_var.sqrt();
+    let (post_merge_snr_db, _, _, _) =
+        crate::decode::estimate_bayer_snr_from_linear_slice(&merged, w, h, false, None);
 
     // Round 110: Lightweight post-merge highlight health audit (black holes, 2px Bayer zipper, magenta cells).
     let (highlight_black_hole_px, highlight_zipper_score, highlight_magenta_cells) =
@@ -6214,6 +6358,7 @@ fn finalize_merged_bayer_result(
         frame_aligned_ratios,
         ref_noise_std,
         merged_noise_std,
+        post_merge_snr_db,
         empirical_gain_ratios,
         highlight_dropped,
         shadow_dropped,
@@ -9573,6 +9718,7 @@ pub fn merge_raw_dng_burst_with_meta(
             frame_aligned_ratios: Vec::new(),
             ref_noise_std: 0.0,
             merged_noise_std: 0.0,
+            post_merge_snr_db: 99.0,
             empirical_gain_ratios: Vec::new(),
             dng_white_level: 0,
             dng_baseline_exposure: 0.0,
@@ -10420,6 +10566,7 @@ pub fn merge_raw_dng_burst_with_meta(
             frame_aligned_ratios,
             ref_noise_std,
             merged_noise_std: ref_noise_std,
+            post_merge_snr_db: 99.0,
             empirical_gain_ratios,
             dng_white_level: 0,
             dng_baseline_exposure: 0.0,
@@ -10648,6 +10795,7 @@ pub fn merge_raw_dng_burst_with_meta(
             frame_aligned_ratios: merged.frame_aligned_ratios,
             ref_noise_std: merged.ref_noise_std,
             merged_noise_std: merged.merged_noise_std,
+            post_merge_snr_db: merged.post_merge_snr_db,
             empirical_gain_ratios: merged.empirical_gain_ratios,
             dng_white_level: 0,
             dng_baseline_exposure: 0.0,
@@ -10718,6 +10866,7 @@ pub fn merge_raw_dng_burst_with_meta(
                 frame_aligned_ratios: Vec::new(),
                 ref_noise_std: 0.0,
                 merged_noise_std: 0.0,
+                post_merge_snr_db: 99.0,
                 empirical_gain_ratios: Vec::new(),
                 dng_white_level: 0,
                 dng_baseline_exposure: 0.0,
@@ -10780,6 +10929,7 @@ pub fn merge_raw_dng_burst_with_meta(
             frame_aligned_ratios: merged.frame_aligned_ratios,
             ref_noise_std: merged.ref_noise_std,
             merged_noise_std: merged.merged_noise_std,
+            post_merge_snr_db: merged.post_merge_snr_db,
             empirical_gain_ratios: merged.empirical_gain_ratios,
             dng_white_level: patched_white_level,
             dng_baseline_exposure: patched_baseline_ev,
@@ -15678,5 +15828,235 @@ mod tests {
         apply_rolling_shutter_confidence_gate(&mut confs_slow, Some(&extra), 1);
         assert!((confs_slow[0] - 0.44).abs() < 1e-6);
         assert_eq!(confs_slow[1], 1.0);
+    }
+
+    #[test]
+    fn round199_moving_fur_tile_mismatch_no_rectangular_patch() {
+        // Simulate a 256x256 daylight scene with a static textured brick background
+        // and a central 80x80 moving cat-fur patch (high-frequency warm/white stripes)
+        // that shifts by (10, 8) Bayer pixels in alt frames 1..3.
+        let w = 256_usize;
+        let h = 256_usize;
+        let black = 64.0_f32;
+        let white = 4095.0_f32;
+        let denom = white - black;
+
+        let make_frame = |seed: u64, fur_dy: isize, fur_dx: isize| -> RawBurstFrame {
+            let mut rng = seed;
+            let mut next_g = || -> f32 {
+                rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                let u1 = ((rng >> 33) as f32 / (u32::MAX as f32 / 2.0)).clamp(1e-6, 1.0);
+                rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                let u2 = (rng >> 33) as f32 / (u32::MAX as f32 / 2.0);
+                (-2.0 * u1.ln()).sqrt() * (std::f32::consts::TAU * u2).cos() * 0.012
+            };
+            let mut data = vec![0.0_f32; w * h];
+            for y in 0..h {
+                for x in 0..w {
+                    // Static textured background (brick grid)
+                    let mortar = (y % 24 < 3) || ((x + (y / 24) * 16) % 32 < 3);
+                    let mut r = if mortar { 0.34_f32 } else { 0.42 };
+                    let mut g = if mortar { 0.32 } else { 0.24 };
+                    let mut b = if mortar { 0.30 } else { 0.18 };
+
+                    // Moving fur region centered around (128, 128)
+                    let fy = y as isize - fur_dy;
+                    let fx = x as isize - fur_dx;
+                    if (88..168).contains(&fy) && (88..168).contains(&fx) {
+                        // High-frequency repeating fur strands
+                        let strand = ((fx as f32 * 0.75 + fy as f32 * 0.22).sin() * 0.5 + 0.5)
+                            * ((fy as f32 * 0.45).cos() * 0.5 + 0.5);
+                        r = 0.22 + 0.44 * strand;
+                        g = 0.16 + 0.30 * strand;
+                        b = 0.10 + 0.20 * strand;
+                    }
+                    let ch = match (y % 2, x % 2) {
+                        (0, 0) => r,
+                        (0, 1) | (1, 0) => g,
+                        _ => b,
+                    };
+                    let v = (ch + next_g()).clamp(0.0, 1.0);
+                    data[y * w + x] = black + v * denom;
+                }
+            }
+            RawBurstFrame {
+                width: w,
+                height: h,
+                data,
+                black: [black; 4],
+                white: [white; 4],
+                exposure_product: 1.0,
+            }
+        };
+
+        let frames = vec![
+            make_frame(101, 0, 0),
+            make_frame(202, 10, 8),
+            make_frame(303, 10, 8),
+            make_frame(404, 10, 8),
+        ];
+        let merged = merge_bayer_burst_in_memory(&frames, 1.0);
+
+        // 1. Static background corner (16..72, 16..72) must still denoise vs ref
+        let mut bg_ref_sq = 0.0_f64;
+        let mut bg_mrg_sq = 0.0_f64;
+        let mut bg_cnt = 0_usize;
+        for y in 16..72 {
+            for x in 16..72 {
+                let mortar = (y % 24 < 3) || ((x + (y / 24) * 16) % 32 < 3);
+                let clean = match (y % 2, x % 2) {
+                    (0, 0) => if mortar { 0.34_f32 } else { 0.42 },
+                    (0, 1) | (1, 0) => if mortar { 0.32 } else { 0.24 },
+                    _ => if mortar { 0.30 } else { 0.18 },
+                };
+                let rv = (frames[0].data[y * w + x] - black) / denom;
+                let mv = merged.linear_bayer[y * w + x];
+                bg_ref_sq += ((rv - clean) as f64).powi(2);
+                bg_mrg_sq += ((mv - clean) as f64).powi(2);
+                bg_cnt += 1;
+            }
+        }
+        let bg_ref_rmse = (bg_ref_sq / bg_cnt as f64).sqrt();
+        let bg_mrg_rmse = (bg_mrg_sq / bg_cnt as f64).sqrt();
+        assert!(
+            bg_mrg_rmse < bg_ref_rmse * 0.78,
+            "static background must stay denoised: merged={bg_mrg_rmse:.5} vs ref={bg_ref_rmse:.5}"
+        );
+
+        // 2. Moving fur interior must reject misaligned frames and stay close to 0EV reference
+        // with no hard tile-boundary rectangular patch discontinuity.
+        let mut fur_diff_sq = 0.0_f64;
+        let mut fur_cnt = 0_usize;
+        for y in 96..160 {
+            for x in 96..160 {
+                let rv = (frames[0].data[y * w + x] - black) / denom;
+                let mv = merged.linear_bayer[y * w + x];
+                fur_diff_sq += ((mv - rv) as f64).powi(2);
+                fur_cnt += 1;
+            }
+        }
+        let fur_rmse = (fur_diff_sq / fur_cnt as f64).sqrt();
+        assert!(
+            fur_rmse < 0.032,
+            "moving fur must fall back cleanly to 0EV without ghosting/patch seams: fur_rmse={fur_rmse:.5}"
+        );
+    }
+
+    #[test]
+    fn round199_high_contrast_moving_edge_no_bayer_cfa_confetti() {
+        // High-contrast neutral black-vs-white moving boundary (cat fur / bright mat)
+        // with 0EV + -2EV + -4EV brackets shifted by 4 Bayer pixels along the moving object.
+        let w = 192_usize;
+        let h = 192_usize;
+        let black = 64.0_f32;
+        let white = 4095.0_f32;
+        let denom = white - black;
+
+        let make_frame = |exp_scale: f32, edge_shift_x: isize| -> RawBurstFrame {
+            let mut data = vec![0.0_f32; w * h];
+            for y in 0..h {
+                for x in 0..w {
+                    // Static alignment checkerboard on top strip (y < 48)
+                    let val = if y < 48 {
+                        if ((x / 8) + (y / 8)) % 2 == 0 { 0.45_f32 } else { 0.15 }
+                    } else if (64..160).contains(&y) {
+                        // Neutral moving high-contrast fur/mat boundary
+                        let ex = 96 + edge_shift_x;
+                        if (x as isize) < ex {
+                            0.06_f32
+                        } else if (x as isize) < ex + 24 {
+                            0.86_f32
+                        } else {
+                            1.35_f32
+                        }
+                    } else {
+                        0.20_f32
+                    };
+                    let v = (val * exp_scale).clamp(0.0, 1.0);
+                    data[y * w + x] = black + v * denom;
+                }
+            }
+            RawBurstFrame {
+                width: w,
+                height: h,
+                data,
+                black: [black; 4],
+                white: [white; 4],
+                exposure_product: exp_scale,
+            }
+        };
+
+        let frames = vec![
+            make_frame(1.0, 0),
+            make_frame(1.0, 0),
+            make_frame(0.25, 4),   // -2 EV with 4px local motion
+            make_frame(0.0625, 6), // -4 EV with 6px local motion
+        ];
+        let merged = merge_bayer_burst_in_memory(&frames, 4.0);
+
+        // Along the neutral moving boundary (y in 80..144, x in 86..126),
+        // R, G, B in every 2x2 Bayer cell must remain tightly neutral (zero rainbow CFA confetti).
+        let mut max_chroma_err = 0.0_f32;
+        for y in (80..144).step_by(2) {
+            for x in (86..126).step_by(2) {
+                let r = merged.linear_bayer[y * w + x];
+                let gr = merged.linear_bayer[y * w + x + 1];
+                let gb = merged.linear_bayer[(y + 1) * w + x];
+                let b = merged.linear_bayer[(y + 1) * w + x + 1];
+                let c_min = r.min(gr).min(gb).min(b);
+                let c_max = r.max(gr).max(gb).max(b);
+                let err = c_max - c_min;
+                if err > max_chroma_err {
+                    max_chroma_err = err;
+                }
+            }
+        }
+        assert!(
+            max_chroma_err < 0.08,
+            "neutral moving high-contrast boundary must have zero rainbow CFA confetti: max_chroma_err={max_chroma_err:.4}"
+        );
+    }
+
+    #[test]
+    fn round199_highlight_blob_shift_feathers_without_box_seam() {
+        let align = TileAlignment {
+            tiles_x: 2,
+            tiles_y: 2,
+            tile_size: 32,
+            shifts: vec![(0, 0); 4],
+            shifts_f: vec![(0.0, 0.0); 4],
+            confidences: vec![1.0; 4],
+            tile_errs: vec![0.0; 4],
+            is_info_flags: vec![true; 4],
+            aligned_ratio: 1.0,
+            good_info_tiles: 4,
+            highlight_zone_ratio: 0.25,
+            shadow_zone_ratio: 0.0,
+            shadow_info_tiles: 0,
+            highlight_silhouette_overlap: 1.0,
+            blob_shifts: vec![HighlightBlobShift {
+                y0: 20,
+                x0: 20,
+                y1: 44,
+                x1: 44,
+                dy: 0.0,
+                dx: 8.0,
+                conf: 1.0,
+            }],
+        };
+        let mut prev_dx = align.sample_shift_with_blobs(32.0, 8.0, 0.0, 0.0, 1.0).1;
+        let mut max_step = 0.0_f32;
+        for sx in 9..=32 {
+            let (_, dx, _) = align.sample_shift_with_blobs(32.0, sx as f32, 0.0, 0.0, 1.0);
+            let step = (dx - prev_dx).abs();
+            if step > max_step {
+                max_step = step;
+            }
+            prev_dx = dx;
+        }
+        assert!(
+            max_step <= 1.6,
+            "HighlightBlobShift feathering across 8px margin must be smooth without a box seam: max_step={max_step:.3}"
+        );
     }
 }

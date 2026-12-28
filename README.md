@@ -3,7 +3,7 @@
   <h1>Photon Meteor (光子流星)</h1>
   <p><strong>Forward Physical-Spectral Photo Grading Pipeline &amp; RAW Camera for Android &amp; Windows</strong></p>
   <p>
-    <img alt="Version" src="https://img.shields.io/badge/version-1.3.5-blue.svg" />
+    <img alt="Version" src="https://img.shields.io/badge/version-1.3.6-blue.svg" />
     <img alt="License" src="https://img.shields.io/badge/License-CC%20BY--NC--SA%204.0-lightgrey.svg" />
     <img alt="Platforms" src="https://img.shields.io/badge/Platforms-Android%20(arm64)%20%7C%20Windows%20(x64)-success.svg" />
   </p>
@@ -48,7 +48,7 @@ flowchart TD
     F --> G["Background Export Queue (JPG / PNG / 8 & 16-bit TIFF / Ultra HDR GainMap JPG)"]
 ```
 
-### Built-in Lightplate Presets (v1.3.5)
+### Built-in Lightplate Presets (v1.3.6)
 Photon Meteor ships with 16 built-in lightplates ready for grading and live Camera2 preview:
 - **Natural (`自然`)**: Neutral, color-accurate spectral baseline.
 - **Cold Water (`冷水`)**: The present moment rinsed once in clear water—slightly cool to the touch; things seem cleaner, yet nothing seems to have changed at all. You rinse it a second time: what was old remains old, and what was new remains new.
@@ -99,12 +99,12 @@ Prepares the raw physical light field before it enters the Lightplate stack.
 
 | Term | Meaning |
 | :--- | :--- |
-| **Exposure Metering (`光强测光`)** | Controls initial linear light calibration: **Original (`原始光强`)** (default for imported photos, `0 EV`) preserves raw decoded exposure and true scene dynamic range; **Average Metering (`平均测光`)** auto-normalizes scene luminance to middle grey (`0.184`) via scale-invariant P98-Winsorized power-mean metering. Photos captured by the built-in Camera2 camera automatically default to **Average Metering**; only flash shots taken with active tap-metering retain **Original**. |
+| **Exposure Metering (`光强测光`)** | Controls initial linear light calibration: **Original (`原始光强`)** (default for imported photos, `0 EV`) preserves raw decoded exposure and true scene dynamic range; **Average Metering (`平均测光`)** auto-normalizes scene luminance to middle grey (`0.184`) via scale-invariant P98-Winsorized power-mean metering. All photos captured by the built-in Camera2 camera unconditionally default to **Average Metering** (with Projection in **Lock Restore**), while tap-to-meter spot exposure and capture-time EV offsets are applied directly onto **Projection Exposure (EV)** post-capture. |
 | **Light Intensity (EV) (`光强 (EV)`)** | Linear exposure compensation (`-8.0` to `+8.0 EV`, default `0.0 EV`) applied to the incident light field. |
 | **Darks / Brights (`暗部 / 亮部`)** | Merged dual slider (`-1.0` to `+1.0` each) with a live composite energy-curve thumbnail, implemented as a pointwise 32-stop 3-layer additive linear energy-curve expansion (equivalent to Raw Engineer's 3-layer energy stacking and pre-baked with the Energy Curve) for smooth, halo-free highlight/shadow recovery. |
 | **Temperature (`色温`)** | Warm/cool white balance shift along the Planckian/Bradford axis (`-100` to `+100`). |
 | **Tint (`色调`)** | Green/magenta white balance shift perpendicular to Temperature (`-100` to `+100`). |
-| **Pixel Binning (`像素合并`)** | Available for **both RAW (CFA Bayer) and non-RAW (`JPG/PNG/TIFF`)** linear decoding (`Orig`, `1/4`, `1/9`, `1/16`), with optional automatic `1/4` binning for `>21 MP` photos, combining Poisson–Gaussian variance-weighted robust superpixel binning with separable Mitchell–Netravali anti-aliased resampling to trade spatial resolution for cleaner deep-shadow chroma noise. |
+| **Pixel Binning (`像素合并`)** | Available for **both RAW (CFA Bayer) and non-RAW (`JPG/PNG/TIFF`)** linear decoding (`Orig`, `1/4`, `1/9`, `1/16`), combining Poisson–Gaussian variance-weighted robust superpixel binning with separable Mitchell–Netravali anti-aliased resampling to trade spatial resolution for cleaner deep-shadow chroma noise. Settings provides two automatic toggles: **High-Res Pixel Binning** (automatic `1/4` for `>21 MP` photos) and **Low-SNR Pixel Binning** (automatic `1/4` for low-SNR camera RAWs via full-image Laplacian SNR estimation). |
 
 ### 2.2 Imaging (`成像`)
 Defines how incident spectra interact with the Lightplate stack, global lightplate curves, Style tools, and virtual laser emission. *(Since v1.2.0, **Energy Curve** and **Dynamic Range** reside in Imaging and are packaged directly inside lightplates.)*
@@ -153,7 +153,7 @@ Models the **Virtual Ideal Sensor** geometry, exposure trim, color encoding, and
 | **Crop & Orientation (`裁切与方向旋转`)** | Interactive **Crop (`裁切`)** with **Free / Original / `1:1` / `4:3` / `3:2` / `16:9`** aspect modes, fine **Rotation (`-45°` to `+45°`)**, and quick **Rotate Left/Right 90° (`左旋/右旋 90°`)**. |
 | **Distortion Correction (`畸变矫正强度`)** | Radial/tangential lens distortion correction (`0.0–1.0`, default `1.0`) from embedded camera profiles (Sony ARW `0x7037` & Adobe DNG `WarpRectilinear`); embedded DNG `GainMap` vignetting compensation & bad-pixel opcodes are applied automatically during RAW decode. |
 | **Output Color Space (`输出色彩空间`)** | Selects final primaries for preview and export: **sRGB**, **Display P3**, or **Rec.2020**. |
-| **Background Export Queue (`后台导出队列`)** | Runs on an isolated on-demand GPU export engine and worker so **exporting no longer blocks live photo editing or previewing** (with Android progress notification). Exports to **JPG**, **PNG**, **8-bit / 16-bit TIFF**, and **Ultra HDR GainMap JPG**, with independent **EXIF** and **GPS** preservation toggles. |
+| **Background Export Queue (`后台导出队列`)** | Runs on an isolated on-demand GPU export engine and worker so **exporting no longer blocks live photo editing or previewing**, backed by an Android **Foreground Service** keepalive (WakeLock + high-visibility progress notification) to prevent the OS from terminating background exports. Exports to **JPG**, **PNG**, **8-bit / 16-bit TIFF**, and **Ultra HDR GainMap JPG**, with independent **EXIF** and **GPS** preservation toggles. |
 
 ---
 
@@ -166,11 +166,11 @@ Models the **Virtual Ideal Sensor** geometry, exposure trim, color encoding, and
 ### Android Camera2 RAW & HDR Camera
 - **Live Lightplate Sub-Preview & Spectral Ribbon**: Shoot RAW with real-time Lightplate rendering, adjust Style lightplate parameters directly via the live spectral ribbon, click the sub-preview to toggle **left/right-handed layout**, and **long-press any lightplate card** to set it as the camera default.
 - **Horizon Level (`水平仪`) & Record Angle (`记录角度`)**: Live horizon line with side LED alignment grooves and zenith/nadir 2-axis vertical assist on the main preview. Single-tap **Record Angle** (symmetric to the front-camera toggle) to save the current orientation and align to it across lenses (including front/rear mirror-aware sync); double-tap to clear back to standard horizon mode.
-- **Full Manual, Flash & Front Screen Fill-Light**: Multi-lens switching, exact **Shutter / ISO / EV** exposure linkage, **split AF/AE lock** (tap for temporary lock, long-press for permanent lock), dedicated **Flash button** (pre-meters AF/AE before capture; also activates **front screen fill-light** on front-facing cameras), per-shot capture haptics, and hardware volume-key shutter.
-- **Camera2 Optical Compensation & Capture Metering**: Uses embedded Camera2/DNG metadata including **`GainMap` vignetting compensation**, `OpcodeList1` bad-pixel maps, and `NoiseProfile` gain soft-capping (re-running **Lens Calibration** once after upgrading is recommended). Photos captured by the camera automatically default Restore metering to **Average Metering**, while only flash shots with active tap-metering retain **Original**.
+- **Full Manual, Priority AE, Flash & Front Screen Fill-Light**: Multi-lens switching (automatically resetting per-lens manual capture parameters on switch), **P (Auto) / Tv (Shutter-Priority) / Av (ISO-Priority) / M (Full Manual)** closed-loop metering with exact **Shutter / ISO / EV** linkage, draggable outer **AE spot-metering ring** in P/Tv/Av modes (hidden only in full Manual M mode), **split AF/AE lock** (tap for temporary lock, long-press for permanent lock), dedicated **Flash button** (pre-meters AF/AE before capture; also activates **front screen fill-light** on front-facing cameras), per-shot capture haptics, and hardware volume-key shutter.
+- **Camera2 Optical Compensation & Capture Metering**: Uses embedded Camera2/DNG metadata including **`GainMap` vignetting compensation**, `OpcodeList1` bad-pixel maps, and `NoiseProfile` gain soft-capping (re-running **Lens Calibration** once after upgrading is recommended). All photos captured by the camera unconditionally default Restore metering to **Average Metering** (Projection in **Lock Restore**); tap-to-meter spot exposure and capture-time EV offsets are applied directly onto **Projection Exposure (EV)** post-capture.
 - **Multi-Frame Burst HDR & 32-Bit `.pmdng` Synthesis**: Powered by an independent Rust implementation of **Hasinoff et al. (SIGGRAPH Asia 2016)** pyramid alignment + 8×8 DCT fusion, outputting 32-bit IEEE float `.pmdng` negatives with embedded previews (rename to `.dng` to view directly) under `PMCamera/`. For JPEG-only sensors with HDR enabled, bracketed captures are merged into high-bit-depth `.pmdng` negatives for full spectral grading.
 - **Export Pixels & Camera Reset**: Choose **None / Half / Full** automatic post-capture export resolution (disable auto-export for maximum burst speed), or reset camera settings to defaults while preserving lens calibration profiles.
-- **Auto Lens Calibration & Diagnostics**: On first launch, only the main camera is enabled to avoid uncalibrated multi-lens HAL issues; the built-in **Lens Calibration** tool (`LensCalibrationPage`) probes and calibrates per-lens white balance, tone parity, capture latency, and distortion opcodes, plus unified Debug diagnostic export.
+- **Auto Lens Calibration & Diagnostics**: On first launch, only the main camera is enabled to avoid uncalibrated multi-lens HAL issues; features upgraded OEM hidden multi-lens discovery, non-Qualcomm Camera2 platform compatibility policies, per-lens preview orientation calibration, and the built-in **Lens Calibration** tool (`LensCalibrationPage`) probing white balance, tone parity, capture latency, and distortion opcodes, plus unified single-TXT Debug diagnostic export.
   > **Device Compatibility Note**: The camera pipeline has been tested primarily on select Samsung, Xiaomi, and vivo devices; behavior on all Android models (especially some non-Qualcomm SoCs) cannot be guaranteed due to OEM Camera2 HAL differences. Please attach the calibrated Debug diagnostic report when reporting camera issues.
 
 ### Non-Destructive Library, File Workflow & In-App Updater
@@ -209,9 +209,9 @@ copy app\android\key.properties.example app\android\key.properties
 .\scripts\package_release.ps1 -Target android -AllowDebugReleaseSigning
 ```
 
-Packaged outputs are placed in `dist/v1.3.5/`:
-- `Photon-Meteor-v1.3.5-android-arm64.apk`
-- `Photon-Meteor-v1.3.5-windows-x64.zip` (extract and run `photon_meteor.exe`)
+Packaged outputs are placed in `dist/v1.3.6/`:
+- `Photon-Meteor-v1.3.6-android-arm64.apk`
+- `Photon-Meteor-v1.3.6-windows-x64.zip` (extract and run `photon_meteor.exe`)
 - `SHA256SUMS.txt`
 
 ---

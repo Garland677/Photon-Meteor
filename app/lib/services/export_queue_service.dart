@@ -1,9 +1,11 @@
 import 'dart:async';
 import 'dart:collection';
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
+import 'package:path_provider/path_provider.dart';
 
 import '../models/edit_document.dart';
 import 'export_service.dart';
@@ -210,15 +212,31 @@ class ExportQueueService {
     return out;
   }
 
+  int _batchTotal = 0;
+  int _batchCompleted = 0;
+  Directory? _persistenceDirOverrideForTest;
+  bool _restoredPendingOnce = false;
+  Future<void> _persistChain = Future<void>.value();
+
+  int get batchTotal => _batchTotal;
+  int get batchCompleted => _batchCompleted;
+
   @visibleForTesting
   void configureForTest({
     ExportTaskRunner? runner,
     void Function(bool throttled)? throttleObserver,
+    Directory? persistenceDirOverride,
   }) {
     _unthrottleTimer?.cancel();
     _unthrottleTimer = null;
+    _interactiveYieldTimer?.cancel();
+    _interactiveYieldTimer = null;
+    _releaseEngineTimer?.cancel();
+    _releaseEngineTimer = null;
     _runnerOverride = runner;
     _throttleObserverForTest = throttleObserver;
+    _persistenceDirOverrideForTest = persistenceDirOverride;
+    _restoredPendingOnce = false;
     _queue.clear();
     _prepareCompleters.clear();
     _queuedPrepareTasks.clear();
@@ -229,8 +247,14 @@ class ExportQueueService {
     _interactiveSessionCount = 0;
     _interactiveHoldUntil = null;
     _captureInProgress = false;
+    _batchTotal = 0;
+    _batchCompleted = 0;
+    _appForeground = true;
     _syncPendingState();
   }
+
+  @visibleForTesting
+  Future<void> flushPendingPersistenceForTest() => _persistChain;
 
   void configureNotificationLabels({
     required String title,
@@ -241,19 +265,30 @@ class ExportQueueService {
   }
 
   Timer? _unthrottleTimer;
+  Timer? _interactiveYieldTimer;
+  Timer? _releaseEngineTimer;
   bool _appForeground = true;
 
+  bool get _hasActiveInteraction =>
+      _cameraActive ||
+      (_interactiveHoldUntil != null && DateTime.now().isBefore(_interactiveHoldUntil!));
+
   /// Pure helper for determining whether GPU yield mode should be active.
-  /// On Android, keep GPU yield enabled whenever an export is running — even in background —
-  /// so system SurfaceFlinger / launcher / other apps never stall during background export.
+  /// Round 204: On Android, only yield GPU when actively interacting (camera preview /
+  /// touch-slider burst) or when the app is backgrounded (protecting launcher / other apps).
+  /// Staying idle inside Photon Meteor runs at full speed (~3-4s on 12MP).
   @visibleForTesting
   static bool shouldEnableUiYieldMode({
     required bool isAndroid,
     required bool appForeground,
     required bool running,
+    bool activeInteraction = false,
   }) {
     if (!running) return false;
-    return isAndroid ? true : appForeground;
+    if (isAndroid) {
+      return activeInteraction || !appForeground;
+    }
+    return appForeground;
   }
 
   void _syncUiYieldMode() {
@@ -263,13 +298,68 @@ class ExportQueueService {
         isAndroid: Platform.isAndroid,
         appForeground: _appForeground,
         running: _running,
+        activeInteraction: _hasActiveInteraction,
       ),
     );
   }
 
+  void _cancelPendingEngineRelease() {
+    _releaseEngineTimer?.cancel();
+    _releaseEngineTimer = null;
+  }
+
+  void _scheduleEngineRelease() {
+    _releaseEngineTimer?.cancel();
+    if (_runnerOverride != null) return;
+    // Round 204: Keep EXPORT_ENGINE warm for 45s after queue drains so consecutive
+    // single-photo exports avoid Vulkan device & 38-pipeline cold-start recompilation.
+    _releaseEngineTimer = Timer(const Duration(seconds: 45), () {
+      _releaseEngineTimer = null;
+      if (!_running && _queue.isEmpty && _runnerOverride == null) {
+        unawaited(PhotonExportWorker.instance.releaseExportEngine());
+      }
+    });
+  }
+
+  /// Immediately releases the idle export GPU engine (e.g. on OS memory pressure).
+  void releaseExportEngineIfIdle() {
+    _cancelPendingEngineRelease();
+    if (!_running && _queue.isEmpty && _runnerOverride == null) {
+      unawaited(PhotonExportWorker.instance.releaseExportEngine());
+    }
+  }
+
   void setAppForeground(bool foreground) {
     _appForeground = foreground;
+    if (!foreground) {
+      // Round 199: Clear any interactive editing hold immediately on screen-off /
+      // backgrounding so the export drain loop never stalls waiting for a UI gesture.
+      _interactiveHoldUntil = null;
+      _interactiveYieldTimer?.cancel();
+      _interactiveYieldTimer = null;
+      // Release idle export GPU engine promptly when backgrounded with empty queue.
+      if (!_running && _queue.isEmpty && _runnerOverride == null) {
+        releaseExportEngineIfIdle();
+      }
+    }
     _syncUiYieldMode();
+  }
+
+  Future<bool> isIgnoringBatteryOptimizations() async {
+    if (!Platform.isAndroid || _runnerOverride != null) return true;
+    try {
+      final res = await _serviceChannel.invokeMethod<bool>('isIgnoringBatteryOptimizations');
+      return res ?? true;
+    } catch (_) {
+      return true;
+    }
+  }
+
+  Future<void> requestIgnoreBatteryOptimizations() async {
+    if (!Platform.isAndroid || _runnerOverride != null) return;
+    try {
+      await _serviceChannel.invokeMethod('requestIgnoreBatteryOptimizations');
+    } catch (_) {}
   }
 
   void _applyBackgroundThrottle(bool throttled) {
@@ -288,10 +378,11 @@ class ExportQueueService {
     if (shouldThrottle) {
       _applyBackgroundThrottle(true);
     } else if (deferUnthrottle) {
-      // Keep brief CPU/GPU throttle for 4s after leaving Camera/Editor so return transition is smooth.
-      _unthrottleTimer = Timer(const Duration(seconds: 4), () {
+      // Round 204: Keep brief CPU/GPU throttle for 1.2s after leaving Camera/Editor for smooth pop transition.
+      _unthrottleTimer = Timer(const Duration(milliseconds: 1200), () {
         if (!_cameraActive && _interactiveSessionCount == 0) {
           _applyBackgroundThrottle(false);
+          _syncUiYieldMode();
         }
       });
     } else {
@@ -302,6 +393,7 @@ class ExportQueueService {
   void setCameraActive(bool active, {bool deferUnthrottle = false}) {
     _cameraActive = active;
     _syncBackgroundThrottle(deferUnthrottle: deferUnthrottle);
+    _syncUiYieldMode();
   }
 
   /// Registers an active interactive viewing/editing page (EditorPage, RawEngineerPage,
@@ -327,6 +419,12 @@ class ExportQueueService {
     if (cur == null || target.isAfter(cur)) {
       _interactiveHoldUntil = target;
     }
+    _syncUiYieldMode();
+    _interactiveYieldTimer?.cancel();
+    _interactiveYieldTimer = Timer(hold + const Duration(milliseconds: 50), () {
+      _interactiveYieldTimer = null;
+      _syncUiYieldMode();
+    });
   }
 
   void setCaptureInProgress(bool capturing) {
@@ -341,12 +439,15 @@ class ExportQueueService {
   }
 
   void enqueue(ExportQueueTask task) {
+    _cancelPendingEngineRelease();
     if (task.prepareItem != null) {
       _prepareCompleters[task.item.id] = Completer<void>();
       _queuedPrepareTasks[task.item.id] = task;
     }
     _queue.addLast(task);
+    _batchTotal += 1;
     _syncPendingState();
+    unawaited(_persistPendingQueue());
     unawaited(_syncNotification(pendingCount.value));
     if (!_running) {
       unawaited(_drainLoop());
@@ -356,10 +457,13 @@ class ExportQueueService {
   void enqueueBatch(Iterable<ExportQueueTask> tasks) {
     final list = tasks.toList();
     if (list.isEmpty) return;
+    _cancelPendingEngineRelease();
     for (final t in list) {
       _queue.addLast(t);
     }
+    _batchTotal += list.length;
     _syncPendingState();
+    unawaited(_persistPendingQueue());
     unawaited(_syncNotification(pendingCount.value));
     if (!_running) {
       unawaited(_drainLoop());
@@ -531,12 +635,19 @@ class ExportQueueService {
           }
         }
 
+        _batchCompleted += 1;
         _syncPendingState();
+        unawaited(_persistPendingQueue());
         await _syncNotification(pendingCount.value);
-        // Round 183 (v1.3.3): On Android batch exports, insert a brief 100ms breather
+        // Round 183 (v1.3.3): On Android foreground batch exports, insert a brief 100ms breather
         // between consecutive photos so Android GC, GPU memory reclamation, and system UI
-        // remain responsive across multi-photo queues.
-        if (Platform.isAndroid && _queue.isNotEmpty && _runnerOverride == null) {
+        // remain responsive. Round 199: Skip the breather while screen-off/backgrounded so
+        // lock-screen exports finish faster with minimal wake-lock duration.
+        if (Platform.isAndroid &&
+            _appForeground &&
+            _hasActiveInteraction &&
+            _queue.isNotEmpty &&
+            _runnerOverride == null) {
           await Future<void>.delayed(const Duration(milliseconds: 100));
         }
       }
@@ -545,11 +656,123 @@ class ExportQueueService {
       _syncUiYieldMode();
       _syncPendingState();
       if (_queue.isEmpty) {
+        _batchTotal = 0;
+        _batchCompleted = 0;
+        unawaited(_persistPendingQueue());
         if (_runnerOverride == null) {
-          unawaited(PhotonExportWorker.instance.releaseExportEngine());
+          if (_appForeground) {
+            _scheduleEngineRelease();
+          } else {
+            unawaited(PhotonExportWorker.instance.releaseExportEngine());
+          }
         }
         await _stopNotification();
       }
+    }
+  }
+
+  Future<File?> _pendingQueueFile() async {
+    try {
+      final override = _persistenceDirOverrideForTest;
+      if (override != null) {
+        return File('${override.path}${Platform.pathSeparator}export_queue_pending.json');
+      }
+      if (_runnerOverride != null) return null;
+      final dir = await getApplicationSupportDirectory();
+      return File('${dir.path}${Platform.pathSeparator}export_queue_pending.json');
+    } catch (_) {
+      return null;
+    }
+  }
+
+  Future<void> _persistPendingQueue() {
+    // Capture queue snapshot synchronously before chaining async file I/O so rapid
+    // enqueue/complete transitions never race on the temp file or delete out-of-order.
+    final entries = <Map<String, dynamic>>[];
+    void addTask(ExportQueueTask? t) {
+      if (t == null) return;
+      // Only persist standard library-item exports (skip ephemeral camera prepare / custom runners).
+      if (t.customRunner != null || t.skipExport || t.prepareItem != null) return;
+      entries.add(<String, dynamic>{
+        'item_id': t.item.id,
+        'settings': t.settings.toJson(),
+        if (t.exportBinningOverride != null) 'binning': t.exportBinningOverride!.wire,
+      });
+    }
+
+    addTask(_activeTask);
+    for (final t in _queue) {
+      addTask(t);
+    }
+    final next = _persistChain.then((_) async {
+      final file = await _pendingQueueFile();
+      if (file == null) return;
+      try {
+        if (entries.isEmpty) {
+          if (await file.exists()) {
+            await file.delete();
+          }
+        } else {
+          await file.parent.create(recursive: true);
+          final tmp = File('${file.path}.tmp');
+          await tmp.writeAsString(jsonEncode(entries), flush: true);
+          await tmp.rename(file.path);
+        }
+      } catch (e) {
+        debugPrint('[ExportQueueService] persist pending queue failed: $e');
+      }
+    });
+    _persistChain = next.catchError((_) {});
+    return next;
+  }
+
+  /// Round 199: Restores unfinished standard library exports if Android LMK terminated
+  /// the process while the screen was locked, and automatically resumes draining them.
+  Future<int> restorePendingExports(List<PhotoLibraryItem> libraryItems) async {
+    if (_restoredPendingOnce) return 0;
+    _restoredPendingOnce = true;
+    final file = await _pendingQueueFile();
+    if (file == null || !await file.exists()) return 0;
+    try {
+      final raw = await file.readAsString();
+      final decoded = jsonDecode(raw);
+      if (decoded is! List) {
+        await file.delete();
+        return 0;
+      }
+      final byId = <String, PhotoLibraryItem>{for (final it in libraryItems) it.id: it};
+      final existingIds = <String>{
+        if (_activeTask != null) _activeTask!.item.id,
+        for (final t in _queue) t.item.id,
+      };
+      final restored = <ExportQueueTask>[];
+      for (final entry in decoded) {
+        if (entry is! Map) continue;
+        final itemId = entry['item_id'] as String?;
+        final settingsMap = entry['settings'];
+        if (itemId == null || settingsMap is! Map) continue;
+        if (existingIds.contains(itemId)) continue;
+        final item = byId[itemId];
+        if (item == null) continue;
+        final settings = ExportSettings.fromJson(Map<String, dynamic>.from(settingsMap));
+        final binningWire = entry['binning'] as String?;
+        final binning = binningWire != null ? PixelBinningMode.fromWire(binningWire) : null;
+        restored.add(ExportQueueTask(
+          item: item,
+          settings: settings,
+          exportBinningOverride: binning,
+        ));
+        existingIds.add(itemId);
+      }
+      if (restored.isEmpty) {
+        await file.delete();
+        return 0;
+      }
+      enqueueBatch(restored);
+      return restored.length;
+    } catch (e) {
+      debugPrint('[ExportQueueService] restore pending queue failed: $e');
+      return 0;
     }
   }
 
@@ -559,8 +782,12 @@ class ExportQueueService {
       if (remaining <= 0) {
         await _serviceChannel.invokeMethod('stopNotification');
       } else {
+        final total = _batchTotal >= remaining ? _batchTotal : remaining;
+        final completed = (total - remaining).clamp(0, total);
         await _serviceChannel.invokeMethod('updateNotification', {
           'remaining': remaining,
+          'total': total,
+          'completed': completed,
           'title': _notifTitle,
           'body': _notifBodyBuilder(remaining),
         });

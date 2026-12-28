@@ -26,6 +26,7 @@ import '../widgets/copy_paste_sections_dialog.dart';
 import '../widgets/brushed_metal_surface.dart';
 import '../widgets/export_dialog.dart';
 import '../widgets/lightplate_preview_card.dart';
+import '../widgets/tactile_ruler_slider.dart';
 import '../widgets/two_tap_confirm_icon_button.dart';
 import 'camera_page.dart';
 import 'editor_page.dart';
@@ -122,6 +123,8 @@ class HomePage extends StatefulWidget {
     this.onPreviewQualityChanged,
     this.defaultBinning,
     this.onDefaultBinningChanged,
+    this.cameraAutoBinLowSnr,
+    this.onCameraAutoBinLowSnrChanged,
     this.windowsLightplateDir,
     this.onWindowsLightplateDirChanged,
     this.cameraSubpreviewFps,
@@ -144,6 +147,8 @@ class HomePage extends StatefulWidget {
   final ValueChanged<PreviewQuality>? onPreviewQualityChanged;
   final DefaultBinningPreference? defaultBinning;
   final ValueChanged<DefaultBinningPreference>? onDefaultBinningChanged;
+  final bool? cameraAutoBinLowSnr;
+  final ValueChanged<bool>? onCameraAutoBinLowSnrChanged;
   final String? windowsLightplateDir;
   final ValueChanged<String?>? onWindowsLightplateDirChanged;
   final int? cameraSubpreviewFps;
@@ -185,6 +190,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
       widget.previewQuality ?? PreviewQuality.platformDefault;
   late DefaultBinningPreference _defaultBinning =
       widget.defaultBinning ?? DefaultBinningPreference.auto12Mp;
+  late bool _cameraAutoBinLowSnr = widget.cameraAutoBinLowSnr ?? true;
   late String? _windowsLightplateDir = widget.windowsLightplateDir;
   late int _cameraSubpreviewFps = (widget.cameraSubpreviewFps ?? 10).clamp(5, 15);
   late bool _swapCameraPreviews = widget.swapCameraPreviews ?? false;
@@ -723,6 +729,10 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     if (widget.defaultBinning != null && widget.defaultBinning != _defaultBinning) {
       _defaultBinning = widget.defaultBinning!;
     }
+    if (widget.cameraAutoBinLowSnr != null &&
+        widget.cameraAutoBinLowSnr != _cameraAutoBinLowSnr) {
+      _cameraAutoBinLowSnr = widget.cameraAutoBinLowSnr!;
+    }
     if (widget.windowsLightplateDir != oldWidget.windowsLightplateDir) {
       _windowsLightplateDir = widget.windowsLightplateDir;
     }
@@ -760,6 +770,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
 
     if (widget.enableNativeBridge) {
       _listenSharedIntents();
+      unawaited(ExportQueueService.instance.restorePendingExports(_items));
     }
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (mounted) {
@@ -1706,8 +1717,11 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
         defaultColorSpace: targets.first.document.print.outputColorSpace,
       ),
     );
-    if (exported == true && mounted && widget.enableNativeBridge) {
-      _enqueueThumbnails(targets);
+    if (exported == true && mounted) {
+      _exitSelectionMode();
+      if (widget.enableNativeBridge) {
+        _enqueueThumbnails(targets);
+      }
     }
   }
 
@@ -1779,6 +1793,9 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
       _cameraOpen = false;
       return;
     }
+    if (_selectionMode) {
+      _exitSelectionMode();
+    }
     final latest = _items.isNotEmpty ? _items.first : null;
     try {
       await Navigator.of(context).push<void>(
@@ -1841,134 +1858,169 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
   }
 
   void _openSettingsDialog() {
-    final l10n = AppLocalizations.of(context)!;
     final version = widget.enableNativeBridge ? PhotonBridge.instance.engineVersion() : 'Test Mode';
     final gpu = widget.enableNativeBridge ? PhotonBridge.instance.probeGpu() : 'Test Mode';
+    const themeOptions = <ThemeMode>[ThemeMode.system, ThemeMode.light, ThemeMode.dark];
+    const localeOptions = <Locale?>[null, Locale('zh'), Locale('en')];
+    int themeIdx = themeOptions.indexOf(widget.themeMode).clamp(0, themeOptions.length - 1);
+    int langIdx = widget.overrideLocale == null
+        ? 0
+        : (widget.overrideLocale!.languageCode == 'zh' ? 1 : 2);
+    int qualityIdx = _previewQuality.index.clamp(0, PreviewQuality.values.length - 1);
 
     showDialog<void>(
       context: context,
-      builder: (ctx) => AlertDialog(
-        title: Text(l10n.settings),
-        content: SizedBox(
-          width: 380,
-          child: SingleChildScrollView(
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: [
-                Text(l10n.themeModeLabel),
-                const SizedBox(height: 8),
-                SegmentedButton<ThemeMode>(
-                  key: const ValueKey<String>('settings_theme_mode_segmented'),
-                  segments: [
-                    ButtonSegment(value: ThemeMode.system, label: Text(l10n.themeSystem)),
-                    ButtonSegment(value: ThemeMode.light, label: Text(l10n.themeLight)),
-                    ButtonSegment(value: ThemeMode.dark, label: Text(l10n.themeDark)),
-                  ],
-                  selected: {widget.themeMode},
-                  onSelectionChanged: (sel) {
-                    widget.onThemeChanged(sel.first);
-                    Navigator.of(ctx).pop();
-                  },
-                ),
-                const SizedBox(height: 14),
-                Text(l10n.languageLabel),
-                const SizedBox(height: 8),
-                DropdownButtonFormField<Locale?>(
-                  initialValue: widget.overrideLocale,
-                  items: [
-                    DropdownMenuItem(value: null, child: Text(l10n.languageSystem)),
-                    DropdownMenuItem(value: const Locale('zh'), child: Text(l10n.languageChinese)),
-                    DropdownMenuItem(value: const Locale('en'), child: Text(l10n.languageEnglish)),
-                  ],
-                  onChanged: (loc) {
-                    widget.onLocaleChanged(loc);
-                    Navigator.of(ctx).pop();
-                  },
-                ),
-                const SizedBox(height: 14),
-                Text(l10n.previewQualityLabel),
-                const SizedBox(height: 8),
-                DropdownButtonFormField<PreviewQuality>(
-                  key: const ValueKey<String>('settings_preview_quality_dropdown'),
-                  initialValue: _previewQuality,
-                  items: [
-                    DropdownMenuItem(
-                      value: PreviewQuality.performance,
-                      child: Text(l10n.previewQualityPerformance),
+      builder: (ctx) => StatefulBuilder(
+        builder: (dlgCtx, setDlgState) {
+          final l10n = AppLocalizations.of(dlgCtx)!;
+          final isZh = Localizations.localeOf(dlgCtx).languageCode == 'zh';
+          return AlertDialog(
+            title: Text(l10n.settings),
+            content: SizedBox(
+              width: 380,
+              child: SingleChildScrollView(
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    TactileRulerSlider(
+                      key: const ValueKey<String>('settings_theme_mode_slider'),
+                      label: l10n.themeModeLabel,
+                      value: themeIdx.toDouble(),
+                      min: 0,
+                      max: 2,
+                      defaultValue: 0,
+                      divisions: 2,
+                      precision: 0,
+                      valueFormatter: (v) {
+                        final idx = v.round().clamp(0, 2);
+                        return switch (idx) {
+                          0 => l10n.themeSystem,
+                          1 => l10n.themeLight,
+                          _ => l10n.themeDark,
+                        };
+                      },
+                      onChanged: (v) {
+                        final nextIdx = v.round().clamp(0, 2);
+                        if (nextIdx != themeIdx) {
+                          setDlgState(() => themeIdx = nextIdx);
+                        }
+                      },
+                      onChangeEnd: (v) {
+                        final nextIdx = v.round().clamp(0, 2);
+                        setDlgState(() => themeIdx = nextIdx);
+                        widget.onThemeChanged(themeOptions[nextIdx]);
+                      },
                     ),
-                    DropdownMenuItem(
-                      value: PreviewQuality.balanced,
-                      child: Text(l10n.previewQualityBalanced),
+                    const SizedBox(height: 12),
+                    TactileRulerSlider(
+                      key: const ValueKey<String>('settings_language_slider'),
+                      label: l10n.languageLabel,
+                      value: langIdx.toDouble(),
+                      min: 0,
+                      max: 2,
+                      defaultValue: 0,
+                      divisions: 2,
+                      precision: 0,
+                      valueFormatter: (v) {
+                        final idx = v.round().clamp(0, 2);
+                        return switch (idx) {
+                          0 => l10n.languageSystem,
+                          1 => l10n.languageChinese,
+                          _ => l10n.languageEnglish,
+                        };
+                      },
+                      onChanged: (v) {
+                        final nextIdx = v.round().clamp(0, 2);
+                        if (nextIdx != langIdx) {
+                          setDlgState(() => langIdx = nextIdx);
+                        }
+                      },
+                      onChangeEnd: (v) {
+                        final nextIdx = v.round().clamp(0, 2);
+                        setDlgState(() => langIdx = nextIdx);
+                        widget.onLocaleChanged(localeOptions[nextIdx]);
+                      },
                     ),
-                    DropdownMenuItem(
-                      value: PreviewQuality.high,
-                      child: Text(l10n.previewQualityHigh),
+                    const SizedBox(height: 12),
+                    TactileRulerSlider(
+                      key: const ValueKey<String>('settings_preview_quality_slider'),
+                      label: l10n.previewQualityLabel,
+                      value: qualityIdx.toDouble(),
+                      min: 0,
+                      max: 3,
+                      defaultValue: PreviewQuality.platformDefault.index.toDouble(),
+                      divisions: 3,
+                      precision: 0,
+                      valueFormatter: (v) {
+                        final idx = v.round().clamp(0, 3);
+                        return switch (idx) {
+                          0 => l10n.previewQualityPerformance,
+                          1 => l10n.previewQualityBalanced,
+                          2 => l10n.previewQualityHigh,
+                          _ => l10n.previewQualityUltra,
+                        };
+                      },
+                      onChanged: (v) {
+                        final nextIdx = v.round().clamp(0, 3);
+                        if (nextIdx != qualityIdx) {
+                          setDlgState(() => qualityIdx = nextIdx);
+                        }
+                      },
+                      onChangeEnd: (v) {
+                        final nextIdx = v.round().clamp(0, 3);
+                        final q = PreviewQuality.values[nextIdx];
+                        setDlgState(() => qualityIdx = nextIdx);
+                        setState(() => _previewQuality = q);
+                        widget.onPreviewQualityChanged?.call(q);
+                      },
                     ),
-                    DropdownMenuItem(
-                      value: PreviewQuality.ultra,
-                      child: Text(l10n.previewQualityUltra),
+                    const SizedBox(height: 6),
+                    Text(
+                      l10n.previewQualityHint,
+                      style: Theme.of(dlgCtx).textTheme.bodySmall?.copyWith(
+                            fontSize: 11,
+                            color: Theme.of(dlgCtx)
+                                .textTheme
+                                .bodySmall
+                                ?.color
+                                ?.withValues(alpha: 0.72),
+                          ),
                     ),
-                  ],
-                  onChanged: (q) {
-                    if (q == null) return;
-                    setState(() => _previewQuality = q);
-                    widget.onPreviewQualityChanged?.call(q);
-                    Navigator.of(ctx).pop();
-                  },
-                ),
-                const SizedBox(height: 6),
-                Text(
-                  l10n.previewQualityHint,
-                  style: Theme.of(ctx).textTheme.bodySmall?.copyWith(
-                        fontSize: 11,
-                        color: Theme.of(ctx).textTheme.bodySmall?.color?.withValues(alpha: 0.72),
+                    const SizedBox(height: 10),
+                    SwitchListTile.adaptive(
+                      key: const ValueKey<String>('settings_high_res_binning_switch'),
+                      contentPadding: EdgeInsets.zero,
+                      dense: true,
+                      title: Text(
+                        isZh ? '高分辨率像素合并' : 'High-Res Pixel Binning',
+                        style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w500),
                       ),
-                ),
-                const SizedBox(height: 14),
-                Text(l10n.defaultBinningLabel),
-                const SizedBox(height: 8),
-                DropdownButtonFormField<DefaultBinningPreference>(
-                  key: const ValueKey<String>('settings_default_binning_dropdown'),
-                  isExpanded: true,
-                  initialValue: _defaultBinning,
-                  items: [
-                    DropdownMenuItem(
-                      value: DefaultBinningPreference.auto12Mp,
-                      child: Text(l10n.defaultBinningAuto12Mp),
+                      value: _defaultBinning == DefaultBinningPreference.auto12Mp,
+                      onChanged: (val) {
+                        final next = val
+                            ? DefaultBinningPreference.auto12Mp
+                            : DefaultBinningPreference.original;
+                        setState(() => _defaultBinning = next);
+                        setDlgState(() {});
+                        widget.onDefaultBinningChanged?.call(next);
+                      },
                     ),
-                    DropdownMenuItem(
-                      value: DefaultBinningPreference.original,
-                      child: Text(l10n.pixelBinningOriginal),
-                    ),
-                    DropdownMenuItem(
-                      value: DefaultBinningPreference.bin2x2,
-                      child: Text(l10n.pixelBinning2x2),
-                    ),
-                    DropdownMenuItem(
-                      value: DefaultBinningPreference.bin3x3,
-                      child: Text(l10n.pixelBinning3x3),
-                    ),
-                    DropdownMenuItem(
-                      value: DefaultBinningPreference.bin4x4,
-                      child: Text(l10n.pixelBinning4x4),
-                    ),
-                  ],
-                  onChanged: (pref) {
-                    if (pref == null) return;
-                    setState(() => _defaultBinning = pref);
-                    widget.onDefaultBinningChanged?.call(pref);
-                    Navigator.of(ctx).pop();
-                  },
-                ),
-                const SizedBox(height: 6),
-                Text(
-                  l10n.defaultBinningHint,
-                  style: Theme.of(ctx).textTheme.bodySmall?.copyWith(
-                        fontSize: 11,
-                        color: Theme.of(ctx).textTheme.bodySmall?.color?.withValues(alpha: 0.72),
+                    SwitchListTile.adaptive(
+                      key: const ValueKey<String>('settings_camera_auto_bin_low_snr_switch'),
+                      contentPadding: EdgeInsets.zero,
+                      dense: true,
+                      title: Text(
+                        isZh ? '低信噪比像素合并' : 'Low-SNR Pixel Binning',
+                        style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w500),
                       ),
-                ),
+                      value: _cameraAutoBinLowSnr,
+                      onChanged: (val) {
+                        setState(() => _cameraAutoBinLowSnr = val);
+                        setDlgState(() {});
+                        widget.onCameraAutoBinLowSnrChanged?.call(val);
+                      },
+                    ),
                 if (Platform.isWindows) ...[
                   const SizedBox(height: 14),
                   StatefulBuilder(
@@ -2099,6 +2151,8 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
             child: Text(l10n.okBtn),
           ),
         ],
+          );
+        },
       ),
     );
   }
@@ -2513,8 +2567,8 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
           child: LayoutBuilder(
             builder: (context, constraints) {
               final isPortrait = constraints.maxWidth <= constraints.maxHeight;
-              final btnSize = isPortrait ? 31.0 : 34.0;
-              final btnIconSize = isPortrait ? 17.0 : 18.0;
+              const btnSize = 34.0;
+              const btnIconSize = 18.0;
               final btnGap = isPortrait ? 3.0 : 6.0;
 
               final selectionToolbar = SizedBox(
@@ -2760,6 +2814,42 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                             : Row(
                                 children: [
                                   Expanded(
+                                    child: Material(
+                                      color: Colors.transparent,
+                                      child: InkWell(
+                                        key: const ValueKey<String>('home_import_ref_btn'),
+                                        onTap: _importReference,
+                                        borderRadius: const BorderRadius.horizontal(
+                                          left: Radius.circular(10),
+                                        ),
+                                        child: Center(
+                                          child: Row(
+                                            mainAxisSize: MainAxisSize.min,
+                                            children: [
+                                              _BarcodeGlyphIcon(
+                                                key: const ValueKey<String>('home_import_ref_barcode_icon'),
+                                                size: 18,
+                                                color: theme.colorScheme.onSurface,
+                                              ),
+                                              const SizedBox(width: 6),
+                                              Text(
+                                                l10n.openSampleRiceBtn,
+                                                style: theme.textTheme.labelLarge?.copyWith(
+                                                  color: theme.colorScheme.onSurface,
+                                                ),
+                                              ),
+                                            ],
+                                          ),
+                                        ),
+                                      ),
+                                    ),
+                                  ),
+                                  Container(
+                                    width: 1,
+                                    height: 22,
+                                    color: theme.dividerColor.withValues(alpha: 0.65),
+                                  ),
+                                  Expanded(
                                     child: AppLongPressDetector(
                                       enableRightClickHold: false,
                                       behavior: HitTestBehavior.translucent,
@@ -2772,7 +2862,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                                           key: const ValueKey<String>('home_import_photos_btn'),
                                           onTap: () => _importPhotos(),
                                           borderRadius: const BorderRadius.horizontal(
-                                            left: Radius.circular(10),
+                                            right: Radius.circular(10),
                                           ),
                                           child: Center(
                                             child: Row(
@@ -2792,42 +2882,6 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                                                 ),
                                               ],
                                             ),
-                                          ),
-                                        ),
-                                      ),
-                                    ),
-                                  ),
-                                  Container(
-                                    width: 1,
-                                    height: 22,
-                                    color: theme.dividerColor.withValues(alpha: 0.65),
-                                  ),
-                                  Expanded(
-                                    child: Material(
-                                      color: Colors.transparent,
-                                      child: InkWell(
-                                        key: const ValueKey<String>('home_import_ref_btn'),
-                                        onTap: _importReference,
-                                        borderRadius: const BorderRadius.horizontal(
-                                          right: Radius.circular(10),
-                                        ),
-                                        child: Center(
-                                          child: Row(
-                                            mainAxisSize: MainAxisSize.min,
-                                            children: [
-                                              _BarcodeGlyphIcon(
-                                                key: const ValueKey<String>('home_import_ref_barcode_icon'),
-                                                size: 18,
-                                                color: theme.colorScheme.onSurface,
-                                              ),
-                                              const SizedBox(width: 6),
-                                              Text(
-                                                l10n.openSampleRiceBtn,
-                                                style: theme.textTheme.labelLarge?.copyWith(
-                                                  color: theme.colorScheme.onSurface,
-                                                ),
-                                              ),
-                                            ],
                                           ),
                                         ),
                                       ),

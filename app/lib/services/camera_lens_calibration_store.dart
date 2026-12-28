@@ -15,6 +15,8 @@ class RawCameraCandidate {
     required this.supportsRaw,
     required this.isLogical,
     required this.isPhysicalSub,
+    this.isHiddenId = false,
+    this.isZoomFallback = false,
     required this.label,
     this.facing = 'back',
   });
@@ -29,6 +31,8 @@ class RawCameraCandidate {
   final bool supportsRaw;
   final bool isLogical;
   final bool isPhysicalSub;
+  final bool isHiddenId;
+  final bool isZoomFallback;
   final String label;
   final String facing;
 
@@ -37,7 +41,11 @@ class RawCameraCandidate {
   String get subtitle {
     final parts = <String>[];
     if (isFront) parts.add('前置');
-    if (isPhysicalSub && physicalCameraId != null) {
+    if (isZoomFallback) {
+      parts.add('逻辑变焦 $openCameraId');
+    } else if (isHiddenId) {
+      parts.add('隐藏独立 $openCameraId');
+    } else if (isPhysicalSub && physicalCameraId != null) {
       parts.add('逻辑 $openCameraId→物理 $physicalCameraId');
     } else if (isLogical) {
       parts.add('逻辑 $openCameraId');
@@ -66,6 +74,8 @@ class RawCameraCandidate {
         'supportsRaw': supportsRaw,
         'isLogical': isLogical,
         'isPhysicalSub': isPhysicalSub,
+        'isHiddenId': isHiddenId,
+        'isZoomFallback': isZoomFallback,
         'label': label,
         'facing': facing,
       };
@@ -81,6 +91,8 @@ class RawCameraCandidate {
         supportsRaw: m['supportsRaw'] as bool? ?? false,
         isLogical: m['isLogical'] as bool? ?? false,
         isPhysicalSub: m['isPhysicalSub'] as bool? ?? false,
+        isHiddenId: m['isHiddenId'] as bool? ?? false,
+        isZoomFallback: m['isZoomFallback'] as bool? ?? false,
         label: m['label']?.toString() ?? '1x',
         facing: m['facing']?.toString() == 'front' ? 'front' : 'back',
       );
@@ -108,6 +120,7 @@ class CustomLensSlot {
     this.oisSupported = true,
     this.halMaxExpMs = 0.0,
     this.facing = 'back',
+    this.orientationFix = 'auto',
   });
 
   final String id;
@@ -130,6 +143,8 @@ class CustomLensSlot {
   final bool oisSupported;
   final double halMaxExpMs;
   final String facing;
+  /// Per-lens orientation override: 'auto' | 'flipV' | 'rotate180' | 'flipH'
+  final String orientationFix;
 
   bool get isFront => facing == 'front';
 
@@ -171,6 +186,7 @@ class CustomLensSlot {
     bool? oisSupported,
     double? halMaxExpMs,
     String? facing,
+    String? orientationFix,
   }) =>
       CustomLensSlot(
         id: id ?? this.id,
@@ -195,6 +211,7 @@ class CustomLensSlot {
         oisSupported: oisSupported ?? this.oisSupported,
         halMaxExpMs: halMaxExpMs ?? this.halMaxExpMs,
         facing: facing ?? this.facing,
+        orientationFix: orientationFix ?? this.orientationFix,
       );
 
   CustomLensSlot bindCandidate(RawCameraCandidate cand) => CustomLensSlot(
@@ -247,6 +264,7 @@ class CustomLensSlot {
         'oisSupported': oisSupported,
         'halMaxExpMs': halMaxExpMs,
         'facing': facing,
+        'orientationFix': orientationFix,
       };
 
   factory CustomLensSlot.fromMap(Map<dynamic, dynamic> m) => CustomLensSlot(
@@ -270,6 +288,9 @@ class CustomLensSlot {
         oisSupported: m['oisSupported'] as bool? ?? true,
         halMaxExpMs: ((m['halMaxExpMs'] as num?)?.toDouble() ?? 0.0).clamp(0.0, 2000.0),
         facing: m['facing']?.toString() == 'front' ? 'front' : 'back',
+        orientationFix: const {'auto', 'flipV', 'rotate180', 'flipH'}.contains(m['orientationFix']?.toString())
+            ? m['orientationFix'].toString()
+            : 'auto',
       );
 }
 

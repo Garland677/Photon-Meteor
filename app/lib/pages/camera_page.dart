@@ -107,6 +107,7 @@ class CameraPage extends StatefulWidget {
     this.onSubpreviewFpsChanged,
     this.onSwapPreviewsChanged,
     this.doubleExposureOverlayImage,
+    this.initialSessionForTest,
   });
 
   final PhotoLibraryItem? latestItem;
@@ -123,6 +124,8 @@ class CameraPage extends StatefulWidget {
   /// Optional preview-resolution reference image overlaid at 50% opacity on main preview
   /// for Double Exposure assist shooting. Ownership is transferred to CameraPage (disposed on exit).
   final ui.Image? doubleExposureOverlayImage;
+  @visibleForTesting
+  final CameraSessionInfo? initialSessionForTest;
 
   /// Resolves RotatedBox quarterTurns for Double Exposure assist overlay:
   /// - Portrait photo stays portrait (0° upright when deg==0, 180° inverted when deg==180).
@@ -166,6 +169,24 @@ class CameraPage extends StatefulWidget {
   /// Close the hardware camera ONLY when the app actually leaves the foreground
   /// (`paused` / `hidden`), never on `inactive` (split-screen, floating windows,
   /// notification shade, or system overlays where the camera stays visible).
+  /// Applies per-lens preview orientation override ('auto' | 'flipV' | 'rotate180' | 'flipH')
+  /// to handle folded-prism periscope telephoto sensors whose HAL omits prism un-flip.
+  static Widget wrapPreviewWithOrientationFix({
+    required Widget child,
+    required String orientationFix,
+  }) {
+    switch (orientationFix) {
+      case 'flipV':
+        return Transform.flip(flipY: true, child: child);
+      case 'flipH':
+        return Transform.flip(flipX: true, child: child);
+      case 'rotate180':
+        return RotatedBox(quarterTurns: 2, child: child);
+      default:
+        return child;
+    }
+  }
+
   static bool shouldCloseCameraForLifecycle(AppLifecycleState state) {
     return state == AppLifecycleState.paused || state == AppLifecycleState.hidden;
   }
@@ -187,15 +208,150 @@ class CameraPage extends StatefulWidget {
     return (shortSide * kSpotAeRadiusFrac).clamp(32.0, 120.0);
   }
 
+  /// Round 208: Whether the outer AE spot-metering ring should be shown and draggable.
+  /// Active in P (auto), Tv (shutter-priority), and Av (ISO-priority) modes;
+  /// hidden only in full Manual (M) mode when both shutter and ISO are locked.
+  @visibleForTesting
+  static bool shouldShowAeRing({
+    required int? manualShutterNs,
+    required int? manualIso,
+  }) =>
+      !(manualShutterNs != null && manualIso != null);
+
+  /// Round 204: All camera captures unconditionally use `InputMeteringMode.sceneAverage`
+  /// for Restore (and Lock Restore for Projection). Tap-to-meter and EV adjustments are
+  /// applied onto Projection exposure post-capture.
   @visibleForTesting
   static InputMeteringMode resolveCameraCaptureInputMeteringMode({
     required bool capturedWithFlash,
     required bool pointMeteringActive,
   }) {
-    if (capturedWithFlash && pointMeteringActive) {
-      return InputMeteringMode.manual;
-    }
     return InputMeteringMode.sceneAverage;
+  }
+
+  /// Round 205: Maps a normalized point in the portrait preview texture (`[0..1, 0..1]`) to the
+  /// corresponding normalized point in the EXIF-oriented captured photo, accounting for front
+  /// camera preview mirroring and physical device orientation (`0`/`90`/`180`/`270` deg CW).
+  @visibleForTesting
+  static Offset mapPreviewTextureNormToPhotoNorm(
+    Offset texNorm, {
+    required int deviceOrientationDeg,
+    required bool isFrontCamera,
+  }) {
+    final x0 = (isFrontCamera ? (1.0 - texNorm.dx) : texNorm.dx).clamp(0.01, 0.99);
+    final y0 = texNorm.dy.clamp(0.01, 0.99);
+    final deg = ((deviceOrientationDeg % 360) + 360) % 360;
+    switch (deg) {
+      case 90:
+        // Phone rotated 90 deg CW: portrait bottom-left (0,1) -> upright photo top-left (0,0).
+        return Offset((1.0 - y0).clamp(0.01, 0.99), x0);
+      case 180:
+        return Offset((1.0 - x0).clamp(0.01, 0.99), (1.0 - y0).clamp(0.01, 0.99));
+      case 270:
+        // Phone rotated 90 deg CCW: portrait top-right (1,0) -> upright photo top-left (0,0).
+        return Offset(y0, (1.0 - x0).clamp(0.01, 0.99));
+      default:
+        return Offset(x0, y0);
+    }
+  }
+
+  /// Round 205: Picks a real local filesystem path (never a `content://` URI) for Rust FFI
+  /// analysis (`estimateRawSnr`, `measureProjectionSpotMeterEv`). Returns `null` when callers
+  /// must lease a readable copy via `StorageService.instance.acquireReadablePath`.
+  @visibleForTesting
+  static String? resolveLocalReadablePathForAnalysis({
+    required String? preferredLocalPath,
+    required String sourcePath,
+  }) {
+    if (preferredLocalPath != null &&
+        preferredLocalPath.isNotEmpty &&
+        !preferredLocalPath.startsWith('content://')) {
+      return preferredLocalPath;
+    }
+    if (sourcePath.isNotEmpty && !sourcePath.startsWith('content://')) {
+      return sourcePath;
+    }
+    return null;
+  }
+
+  /// Round 204: Combines post-capture projection spot-metering EV delta and capture-time EV
+  /// adjustment onto the base projection exposure, clamped to the editor slider range `[-5, 5]`.
+  @visibleForTesting
+  static double computePostCaptureProjectionEv({
+    required double baseProjectionEv,
+    required double spotMeterDeltaEv,
+    required double cameraEvOffset,
+  }) {
+    final sum = baseProjectionEv + spotMeterDeltaEv + cameraEvOffset;
+    return sum.isFinite ? sum.clamp(-5.0, 5.0) : 0.0;
+  }
+
+  /// Round 204: Unified full-image SNR auto 1/4 (2x2) pixel binning resolver for camera RAWs.
+  /// Resolution-agnostic and shadow-fraction-agnostic: whenever `defaultBinning` is Auto,
+  /// `autoBinLowSnr` is enabled, the shot is RAW, and full-image `snrDb < 18.0 dB`, upgrades
+  /// `original` to `bin2x2`.
+  @visibleForTesting
+  /// Round 207: Reference log-EV damped step solver mirroring Kotlin's continuous
+  /// Tv (Shutter-Priority) / Av (ISO-Priority) closed-loop metering controller.
+  /// Returns `(stepEv, newLastDir, enterHoldWindow)`.
+  static ({double stepEv, int nextDir, bool enterHold}) computePriorityAeStep({
+    required double targetLinY,
+    required double measuredLinY,
+    required double clippedFrac,
+    required bool isSpotMode,
+    required int lastDir,
+    required int msSinceLastDir,
+  }) {
+    double errEv;
+    if (measuredLinY >= 0.90 || clippedFrac > 0.10) {
+      errEv = clippedFrac > 0.18 ? -1.5 : -1.0;
+    } else if (measuredLinY <= 0.005) {
+      errEv = 1.2;
+    } else {
+      errEv = math.log(targetLinY.clamp(0.015, 0.65) / measuredLinY) / math.ln2;
+    }
+    if (!isSpotMode && errEv > 0.0 && clippedFrac > 0.06) {
+      return (stepEv: 0.0, nextDir: lastDir, enterHold: false);
+    }
+    final absErr = errEv.abs();
+    if (absErr <= 0.12) {
+      return (stepEv: 0.0, nextDir: lastDir, enterHold: false);
+    }
+    double stepEv;
+    if (absErr > 1.2) {
+      stepEv = (errEv * 0.80).clamp(-2.0, 2.0).toDouble();
+    } else if (absErr > 0.5) {
+      stepEv = (errEv * 0.68).clamp(-1.2, 1.2).toDouble();
+    } else {
+      stepEv = (errEv * 0.52).clamp(-0.45, 0.45).toDouble();
+    }
+    final dir = stepEv > 0 ? 1 : -1;
+    final reversed = lastDir != 0 && dir != lastDir && msSinceLastDir < 2000;
+    if (reversed) {
+      stepEv *= 0.5;
+      return (stepEv: stepEv, nextDir: dir, enterHold: true);
+    }
+    return (stepEv: stepEv, nextDir: dir, enterHold: false);
+  }
+
+  static PixelBinningMode resolveCameraCaptureBinning({
+    required DefaultBinningPreference defaultBinning,
+    required int width,
+    required int height,
+    required bool isRaw,
+    required bool autoBinLowSnr,
+    required double? snrDb,
+  }) {
+    final base = defaultBinning.resolveForImageSize(width, height);
+    if (base == PixelBinningMode.original &&
+        isRaw &&
+        autoBinLowSnr &&
+        snrDb != null &&
+        snrDb.isFinite &&
+        snrDb < AppSettings.kAutoBinLowSnrThresholdDb) {
+      return PixelBinningMode.bin2x2;
+    }
+    return base;
   }
 
   @override
@@ -233,9 +389,14 @@ class _CameraPageState extends State<CameraPage> with WidgetsBindingObserver, Ti
   int? _isoAnchor;
   double _isoOffsetStops = 0.0;
   int _liveIso = 200; // default until first frame telemetry
-  double? _manualLinkProduct; // liveExposureNs * liveIso snapshot at manual entry
+  double? _manualLinkProduct; // optimistic local exposure product during slider drag
+  String _meterStatus = 'ok'; // 'ok' | 'over_clamped' | 'under_clamped'
+  double _meterDeltaEv = 0.0;
+  int _lastShutterDragMs = 0;
+  int _lastIsoDragMs = 0;
   CustomLensSlot? _activeCalibSlot;
   DefaultBinningPreference _defaultBinning = DefaultBinningPreference.auto12Mp;
+  bool _cameraAutoBinLowSnr = true;
   int _evSteps = 0;
   ExportSettings _exportSettings = ExportService.defaultCameraSettings;
 
@@ -345,6 +506,9 @@ class _CameraPageState extends State<CameraPage> with WidgetsBindingObserver, Ti
     )..addListener(_onScreenFillAnimTick);
     WidgetsBinding.instance.addObserver(this);
     _latestItem = widget.latestItem;
+    if (!widget.enableNativeCamera && widget.initialSessionForTest != null) {
+      _session = widget.initialSessionForTest;
+    }
     _deviceOrientationDeg = widget.initialDeviceOrientationDeg;
     _deOverlayImage = widget.doubleExposureOverlayImage;
     if (_deOverlayImage != null) {
@@ -361,7 +525,7 @@ class _CameraPageState extends State<CameraPage> with WidgetsBindingObserver, Ti
     CameraBridge.instance.onOrientationChanged = _handleNativeOrientationChanged;
     CameraBridge.instance.onGravityChanged = _handleNativeGravityChanged;
     CameraBridge.instance.onPreviewFirstFrame = _handleNativePreviewFirstFrame;
-    CameraBridge.instance.onExposureTelemetry = _handleNativeExposureTelemetry;
+    CameraBridge.instance.onExposureMeterTelemetry = _handleNativeExposureMeterTelemetry;
     CameraBridge.instance.onVolumeShutterRelease = _handleVolumeShutterRelease;
     CameraBridge.instance.onFlashStateChanged = _handleFlashStateChanged;
     if (widget.enableNativeCamera && Platform.isAndroid) {
@@ -427,7 +591,7 @@ class _CameraPageState extends State<CameraPage> with WidgetsBindingObserver, Ti
     if (!mounted || !widget.enableNativeCamera || !Platform.isAndroid) return;
     if (_opening && !force) return;
     final mySeq = ++_openSeq;
-    CameraBridge.instance.onExposureTelemetry = _handleNativeExposureTelemetry;
+    CameraBridge.instance.onExposureMeterTelemetry = _handleNativeExposureMeterTelemetry;
     final prevLensId = _session?.activeLensId;
     _subPreviewImage?.dispose();
     setState(() {
@@ -453,19 +617,27 @@ class _CameraPageState extends State<CameraPage> with WidgetsBindingObserver, Ti
         lensId: hasPrevLens ? prevLensId : null,
       );
       if (!mounted || mySeq != _openSeq) return;
-      if (_manualIso != null) {
-        final clamped = _manualIso!.clamp(info.minIso, info.maxTotalIso);
-        if (clamped != _manualIso) {
-          _manualIso = clamped;
-          if (widget.enableNativeCamera && Platform.isAndroid) {
-            unawaited(CameraBridge.instance.setManualIso(clamped));
-          }
-        }
-      }
       setState(() {
         _session = info;
         _opening = false;
         _cameraError = null;
+        _manualShutterNs = null;
+        _shutterAnchorNs = null;
+        _shutterOffsetStops = 0.0;
+        _manualIso = null;
+        _isoAnchor = null;
+        _isoOffsetStops = 0.0;
+        _manualLinkProduct = null;
+        _evSteps = 0;
+        _meterStatus = 'ok';
+        _meterDeltaEv = 0.0;
+        _activeParamPanel = _ActiveParamPanel.none;
+        _afAeState = _AfAeLockState.auto;
+        _afNorm = null;
+        _aeNorm = null;
+        _draggingAeRing = false;
+        _draggingAfRing = false;
+        _flashState = CameraFlashState.off;
       });
       unawaited(CameraBridge.instance.setVolumeShutterEnabled(true));
       unawaited(_refreshActiveCalibSlot());
@@ -513,8 +685,8 @@ class _CameraPageState extends State<CameraPage> with WidgetsBindingObserver, Ti
     if (CameraBridge.instance.onPreviewFirstFrame == _handleNativePreviewFirstFrame) {
       CameraBridge.instance.onPreviewFirstFrame = null;
     }
-    if (CameraBridge.instance.onExposureTelemetry == _handleNativeExposureTelemetry) {
-      CameraBridge.instance.onExposureTelemetry = null;
+    if (CameraBridge.instance.onExposureMeterTelemetry == _handleNativeExposureMeterTelemetry) {
+      CameraBridge.instance.onExposureMeterTelemetry = null;
     }
     if (CameraBridge.instance.onVolumeShutterRelease == _handleVolumeShutterRelease) {
       CameraBridge.instance.onVolumeShutterRelease = null;
@@ -577,7 +749,12 @@ class _CameraPageState extends State<CameraPage> with WidgetsBindingObserver, Ti
     return !opening && sessionGeneration > 0 && readyGeneration < sessionGeneration;
   }
 
-  void _handleNativeExposureTelemetry(int exposureNs, int iso) {
+  void _handleNativeExposureMeterTelemetry(
+    int exposureNs,
+    int iso,
+    String meterStatus,
+    double meterDeltaEv,
+  ) {
     if (!mounted) return;
     final sessGen = _session?.sessionGeneration ?? 0;
     if (shouldAllowTelemetryFallback(
@@ -587,15 +764,47 @@ class _CameraPageState extends State<CameraPage> with WidgetsBindingObserver, Ti
     )) {
       setState(() => _readyPreviewGeneration = sessGen);
     }
-    // In single-manual mode, Shutter <-> ISO are mathematically locked from entry anchor;
-    // ignore delayed in-flight native AE telemetry so UI updates at 0ms without jitter.
-    if (_manualShutterNs != null || _manualIso != null) return;
-    final nextExp = exposureNs > 0 ? exposureNs : _liveExposureNs;
-    final nextIso = iso > 0 ? iso : _liveIso;
-    if (nextExp == _liveExposureNs && nextIso == _liveIso) return;
+    final nowMs = DateTime.now().millisecondsSinceEpoch;
+    final shutterLocked = _manualShutterNs != null;
+    final isoLocked = _manualIso != null;
+    var nextExp = _liveExposureNs;
+    var nextIso = _liveIso;
+    var nextStatus = 'ok';
+    var nextDeltaEv = 0.0;
+    if (!shutterLocked && !isoLocked) {
+      // Auto (P): update both live exposure & ISO.
+      if (exposureNs > 0) nextExp = exposureNs;
+      if (iso > 0) nextIso = iso;
+    } else if (shutterLocked && !isoLocked) {
+      // Shutter-Priority (Tv): never overwrite locked shutter; update free ISO from closed-loop meter.
+      if (iso > 0 && (nowMs - _lastShutterDragMs) >= 250) {
+        nextIso = iso;
+      }
+      nextStatus = meterStatus;
+      nextDeltaEv = meterDeltaEv;
+    } else if (!shutterLocked && isoLocked) {
+      // ISO-Priority (Av): never overwrite locked ISO; update free shutter from closed-loop meter.
+      if (exposureNs > 0 && (nowMs - _lastIsoDragMs) >= 250) {
+        nextExp = exposureNs;
+      }
+      nextStatus = meterStatus;
+      nextDeltaEv = meterDeltaEv;
+    } else {
+      // Full Manual (M): keep both locked values; only update live meter deviation.
+      nextStatus = meterStatus;
+      nextDeltaEv = meterDeltaEv;
+    }
+    if (nextExp == _liveExposureNs &&
+        nextIso == _liveIso &&
+        nextStatus == _meterStatus &&
+        (nextDeltaEv - _meterDeltaEv).abs() < 0.05) {
+      return;
+    }
     setState(() {
       _liveExposureNs = nextExp;
       _liveIso = nextIso;
+      _meterStatus = nextStatus;
+      _meterDeltaEv = nextDeltaEv;
     });
   }
 
@@ -657,6 +866,7 @@ class _CameraPageState extends State<CameraPage> with WidgetsBindingObserver, Ti
     final initialPreset = _resolveDefaultPreset(appSettings.cameraDefaultPresetId, loadedPresets);
     setState(() {
       _defaultBinning = appSettings.defaultBinning;
+      _cameraAutoBinLowSnr = appSettings.cameraAutoBinLowSnr;
       _subpreviewFps = nextFps;
       _swapPreviews = nextSwap;
       _hdrEnabled = appSettings.cameraHdrEnabled;
@@ -937,7 +1147,11 @@ class _CameraPageState extends State<CameraPage> with WidgetsBindingObserver, Ti
           .grabSubpreviewFrame()
           .timeout(const Duration(seconds: 2), onTimeout: () => null);
       if (raw == null || !mounted || _capturing) return;
-      if (raw.exposureNs != null && raw.exposureNs! > 0 && raw.exposureNs != _liveExposureNs) {
+      if (_manualShutterNs == null &&
+          _manualIso == null &&
+          raw.exposureNs != null &&
+          raw.exposureNs! > 0 &&
+          raw.exposureNs != _liveExposureNs) {
         setState(() => _liveExposureNs = raw.exposureNs!);
       }
       final docJson = _getCachedSubPreviewDocJson();
@@ -1193,6 +1407,16 @@ class _CameraPageState extends State<CameraPage> with WidgetsBindingObserver, Ti
       setState(() {
         _session = info;
         _opening = false;
+        // Round 205: Reset all per-lens manual capture parameters to defaults on lens switch.
+        _manualShutterNs = null;
+        _shutterAnchorNs = null;
+        _shutterOffsetStops = 0.0;
+        _manualIso = null;
+        _isoAnchor = null;
+        _isoOffsetStops = 0.0;
+        _manualLinkProduct = null;
+        _evSteps = 0;
+        _activeParamPanel = _ActiveParamPanel.none;
         _afAeState = _AfAeLockState.auto;
         _afNorm = null;
         _aeNorm = null;
@@ -1591,7 +1815,10 @@ class _CameraPageState extends State<CameraPage> with WidgetsBindingObserver, Ti
 
   void _onPreviewPanStart(DragStartDetails details, Size boxSize) {
     if (_afAeState != _AfAeLockState.permanent || _afNorm == null) return;
-    final hasAeRing = _manualShutterNs == null && _manualIso == null;
+    final hasAeRing = CameraPage.shouldShowAeRing(
+      manualShutterNs: _manualShutterNs,
+      manualIso: _manualIso,
+    );
     // Prioritize AE ring when AF and AE overlap at the tapped point.
     if (hasAeRing) {
       final aeAnchor = _aeNorm ?? _afNorm!;
@@ -1646,6 +1873,10 @@ class _CameraPageState extends State<CameraPage> with WidgetsBindingObserver, Ti
   }
 
   void _onPreviewPanEnd(DragEndDetails details, Size boxSize) {
+    _finishPreviewPan(boxSize);
+  }
+
+  void _finishPreviewPan(Size boxSize) {
     if (!_draggingAeRing && !_draggingAfRing) return;
     _lastPreviewBoxSize = boxSize;
     final wasDraggingAf = _draggingAfRing;
@@ -1775,6 +2006,15 @@ class _CameraPageState extends State<CameraPage> with WidgetsBindingObserver, Ti
       final snapHdrStops = _hdrExtendStops.clamp(1, 10);
       final snapCapturedWithFlash = _flashState != CameraFlashState.off;
       final snapPointMeteringActive = _afAeState != _AfAeLockState.auto;
+      final snapAutoBinLowSnr = _cameraAutoBinLowSnr;
+      final snapCameraEv = _evSteps * (_session?.evStep ?? (1.0 / 3.0));
+      final Offset? snapSpotNorm = (snapPointMeteringActive && (_aeNorm ?? _afNorm) != null)
+          ? CameraPage.mapPreviewTextureNormToPhotoNorm(
+              _boxNormToTextureNorm((_aeNorm ?? _afNorm)!, _lastPreviewBoxSize),
+              deviceOrientationDeg: _deviceOrientationDeg,
+              isFrontCamera: _isFrontCamera,
+            )
+          : null;
 
       final cap = await CameraBridge.instance.capturePhoto(
         includeGps: snapExportSettings.keepGps,
@@ -1801,12 +2041,15 @@ class _CameraPageState extends State<CameraPage> with WidgetsBindingObserver, Ti
       unawaited(_finalizeCapturedPhoto(
         cap: cap,
         defaultBinning: snapBinning,
+        autoBinLowSnr: snapAutoBinLowSnr,
         activeLensId: snapLensId,
         cachedCalibSlot: snapCalibSlot,
         exportSettings: snapExportSettings,
         exportPixels: snapExportPixels,
         initialDoc: snapBaseDoc,
         capturedWithFlash: snapCapturedWithFlash,
+        spotMeterNorm: snapSpotNorm,
+        cameraEvOffset: snapCameraEv,
       ));
     } catch (e) {
       ExportQueueService.instance.setCaptureInProgress(false);
@@ -1826,12 +2069,15 @@ class _CameraPageState extends State<CameraPage> with WidgetsBindingObserver, Ti
   Future<void> _finalizeCapturedPhoto({
     required CameraCaptureResult cap,
     required DefaultBinningPreference defaultBinning,
+    bool autoBinLowSnr = true,
     required String? activeLensId,
     required CustomLensSlot? cachedCalibSlot,
     required ExportSettings exportSettings,
     required CameraExportPixels exportPixels,
     required EditDocument initialDoc,
     bool capturedWithFlash = false,
+    Offset? spotMeterNorm,
+    double cameraEvOffset = 0.0,
   }) async {
     final canCleanTempCapture = cap.readablePath.isNotEmpty &&
         cap.uri.isNotEmpty &&
@@ -1880,6 +2126,11 @@ class _CameraPageState extends State<CameraPage> with WidgetsBindingObserver, Ti
       widget.onPhotoCaptured(item);
 
       Future<PhotoLibraryItem> prepareItemInQueue(PhotoLibraryItem queuedItem) async {
+        double? mergedRawSnrDb;
+        String? localAnalysisPath =
+            (cap.readablePath.isNotEmpty && !cap.readablePath.startsWith('content://'))
+                ? cap.readablePath
+                : null;
         if (cap.isRaw && cap.hdrFramePaths.length > 1 && cap.readablePath.isNotEmpty) {
           bool mergedMultiFrameOk = false;
           try {
@@ -1905,6 +2156,9 @@ class _CameraPageState extends State<CameraPage> with WidgetsBindingObserver, Ti
             );
             final mergedFrames = (mergeRes['merged_frames'] as num?)?.toInt() ?? 0;
             mergedMultiFrameOk = mergeRes['ok'] == true && mergedFrames > 1;
+            if (mergedMultiFrameOk) {
+              mergedRawSnrDb = (mergeRes['post_merge_snr_db'] as num?)?.toDouble();
+            }
             debugPrint(
               '[PhotonHDR] lens=$activeLensId ${mergeRes['width']}x${mergeRes['height']} '
               'ok=${mergeRes['ok']} merged=$mergedFrames/${mergeRes['input_frames']} '
@@ -1989,6 +2243,7 @@ class _CameraPageState extends State<CameraPage> with WidgetsBindingObserver, Ti
               if (committedUri.isNotEmpty) {
                 await StorageService.instance.invalidateCachedUri(committedUri);
               }
+              localAnalysisPath = outPmdngPath;
               queuedItem = queuedItem.copyWith(
                 isRaw: true,
                 displayName: outDisplayName,
@@ -2039,42 +2294,140 @@ class _CameraPageState extends State<CameraPage> with WidgetsBindingObserver, Ti
             }
           } catch (_) {}
         }
-        final resolvedBinning = defaultBinning.resolveForImageSize(imgW, imgH);
-        var doc = queuedItem.document.copyWith(
-          input: queuedItem.document.input.copyWith(
-            pixelBinning: resolvedBinning,
-          ),
-          print: queuedItem.document.print.copyWith(
-            outputColorSpace: detectedCs ?? queuedItem.document.print.outputColorSpace,
-          ),
+        // Round 205: Resolve a real local filesystem path (never pass `content://` URIs to Rust FFI).
+        String? leasedReadablePath;
+        String? resolvedLocalPath = CameraPage.resolveLocalReadablePathForAnalysis(
+          preferredLocalPath: localAnalysisPath,
+          sourcePath: queuedItem.sourcePath,
         );
-
-        CustomLensSlot? activeCalibSlot = cachedCalibSlot;
+        if (resolvedLocalPath != null && !File(resolvedLocalPath).existsSync()) {
+          resolvedLocalPath = null;
+        }
+        final needSingleFrameSnr = mergedRawSnrDb == null &&
+            cap.isRaw &&
+            autoBinLowSnr &&
+            defaultBinning.resolveForImageSize(imgW, imgH) == PixelBinningMode.original;
+        final needLocalAnalysis = needSingleFrameSnr || spotMeterNorm != null;
+        if (resolvedLocalPath == null &&
+            needLocalAnalysis &&
+            queuedItem.sourcePath.isNotEmpty) {
+          try {
+            leasedReadablePath =
+                await StorageService.instance.acquireReadablePath(queuedItem.sourcePath);
+            if (leasedReadablePath.isNotEmpty && File(leasedReadablePath).existsSync()) {
+              resolvedLocalPath = leasedReadablePath;
+            }
+          } catch (e) {
+            debugPrint('[CameraAnalysis] acquireReadablePath failed: $e');
+          }
+        }
         try {
-          final savedSlots = await CameraLensCalibrationStore.instance.load();
-          if (savedSlots != null && activeLensId != null) {
-            for (final s in savedSlots) {
-              if (s.id == activeLensId || s.candidateId == activeLensId) {
-                activeCalibSlot = s;
-                break;
+          double? rawSnrDb = mergedRawSnrDb;
+          if (needSingleFrameSnr && resolvedLocalPath != null) {
+            try {
+              final snrRes = await PhotonWorker.instance.estimateRawSnr(resolvedLocalPath);
+              if (snrRes['ok'] == true) {
+                rawSnrDb = (snrRes['snr_db'] as num?)?.toDouble();
               }
+            } catch (e) {
+              debugPrint('[CameraAutoBin] estimateRawSnr failed: $e');
             }
           }
-        } catch (_) {}
-
-        if (!capturedWithFlash &&
-            activeCalibSlot != null &&
-            activeCalibSlot.hasCalibrationOverrides) {
-          doc = doc.copyWith(
-            input: doc.input.copyWith(
-              exposureEv: (doc.input.exposureEv + activeCalibSlot.exposureBiasEv).clamp(-3.0, 3.0),
-              highlights: (doc.input.highlights + activeCalibSlot.highlightsBias).clamp(-1.0, 1.0),
-              shadows: (doc.input.shadows + activeCalibSlot.shadowsBias).clamp(-1.0, 1.0),
+          final resolvedBinning = CameraPage.resolveCameraCaptureBinning(
+            defaultBinning: defaultBinning,
+            width: imgW,
+            height: imgH,
+            isRaw: cap.isRaw,
+            autoBinLowSnr: autoBinLowSnr,
+            snrDb: rawSnrDb,
+          );
+          if (rawSnrDb != null) {
+            debugPrint(
+              '[CameraAutoBin] snrDb=${rawSnrDb.toStringAsFixed(2)} '
+              'threshold=${AppSettings.kAutoBinLowSnrThresholdDb} '
+              'decision=${resolvedBinning.wire}',
+            );
+          }
+          var doc = queuedItem.document.copyWith(
+            input: queuedItem.document.input.copyWith(
+              pixelBinning: resolvedBinning,
+            ),
+            print: queuedItem.document.print.copyWith(
+              outputColorSpace: detectedCs ?? queuedItem.document.print.outputColorSpace,
             ),
           );
-        }
 
-        return queuedItem.copyWith(document: doc);
+          CustomLensSlot? activeCalibSlot = cachedCalibSlot;
+          try {
+            final savedSlots = await CameraLensCalibrationStore.instance.load();
+            if (savedSlots != null && activeLensId != null) {
+              for (final s in savedSlots) {
+                if (s.id == activeLensId || s.candidateId == activeLensId) {
+                  activeCalibSlot = s;
+                  break;
+                }
+              }
+            }
+          } catch (_) {}
+
+          if (!capturedWithFlash &&
+              activeCalibSlot != null &&
+              activeCalibSlot.hasCalibrationOverrides) {
+            doc = doc.copyWith(
+              input: doc.input.copyWith(
+                exposureEv: (doc.input.exposureEv + activeCalibSlot.exposureBiasEv).clamp(-3.0, 3.0),
+                highlights: (doc.input.highlights + activeCalibSlot.highlightsBias).clamp(-1.0, 1.0),
+                shadows: (doc.input.shadows + activeCalibSlot.shadowsBias).clamp(-1.0, 1.0),
+              ),
+            );
+          }
+
+          // Round 204/205: Unified post-capture projection spot metering (on fast low-res 640px
+          // lightplate using a verified local path) + capture-time EV overlay onto Print exposure.
+          if (spotMeterNorm != null || cameraEvOffset.abs() > 1e-4) {
+            double spotDeltaEv = 0.0;
+            if (spotMeterNorm != null) {
+              if (resolvedLocalPath != null) {
+                try {
+                  spotDeltaEv = await PhotonWorker.instance.measureProjectionSpotMeterEv(
+                    path: resolvedLocalPath,
+                    doc: doc,
+                    normX: spotMeterNorm.dx,
+                    normY: spotMeterNorm.dy,
+                    radiusFrac: CameraPage.kSpotAeRadiusFrac,
+                  );
+                } catch (e) {
+                  debugPrint('[CameraMetering] measureProjectionSpotMeterEv failed: $e');
+                }
+              } else {
+                debugPrint(
+                  '[CameraMetering] skipped spot meter: no local readable path '
+                  '(source=${queuedItem.sourcePath})',
+                );
+              }
+            }
+            final nextPrintEv = CameraPage.computePostCaptureProjectionEv(
+              baseProjectionEv: doc.print.exposureEv,
+              spotMeterDeltaEv: spotDeltaEv,
+              cameraEvOffset: cameraEvOffset,
+            );
+            doc = doc.copyWith(
+              print: doc.print.copyWith(exposureEv: nextPrintEv),
+            );
+            debugPrint(
+              '[CameraMetering] spotNorm=$spotMeterNorm path=$resolvedLocalPath '
+              'spotDeltaEv=${spotDeltaEv.toStringAsFixed(2)} '
+              'cameraEv=${cameraEvOffset.toStringAsFixed(2)} '
+              '-> printEv=${nextPrintEv.toStringAsFixed(2)}',
+            );
+          }
+
+          return queuedItem.copyWith(document: doc);
+        } finally {
+          if (leasedReadablePath != null && leasedReadablePath.isNotEmpty) {
+            StorageService.instance.releaseReadablePath(leasedReadablePath);
+          }
+        }
       }
 
       ExportQueueService.instance.enqueue(
@@ -2175,65 +2528,8 @@ class _CameraPageState extends State<CameraPage> with WidgetsBindingObserver, Ti
   void _toggleParamPanel(_ActiveParamPanel panel) {
     HapticFeedback.selectionClick();
     final nextPanel = _activeParamPanel == panel ? _ActiveParamPanel.none : panel;
-    final wasShutter = _activeParamPanel == _ActiveParamPanel.shutter;
-    final willBeShutter = nextPanel == _ActiveParamPanel.shutter;
-    final wasIso = _activeParamPanel == _ActiveParamPanel.iso;
-    final willBeIso = nextPanel == _ActiveParamPanel.iso;
-
     setState(() {
       _activeParamPanel = nextPanel;
-      final enteringManualFromAuto =
-          !wasShutter && !wasIso && (willBeShutter || willBeIso);
-      if (enteringManualFromAuto) {
-        _manualLinkProduct = _liveExposureNs.toDouble() * _liveIso.toDouble();
-      }
-      if (!willBeShutter && !willBeIso) {
-        _manualLinkProduct = null;
-      }
-
-      if (willBeShutter) {
-        final minNs = _session?.minExposureNs ?? 100000;
-        final maxNs = _session?.maxExposureNs ?? 1000000000;
-        final baseNs = (_manualShutterNs != null && _manualShutterNs! > 0)
-            ? _manualShutterNs!
-            : _liveExposureNs;
-        final clampedAnchor = baseNs.clamp(minNs, maxNs);
-        _shutterAnchorNs = clampedAnchor;
-        _shutterOffsetStops = 0.0;
-        _manualShutterNs = clampedAnchor;
-        if (widget.enableNativeCamera && Platform.isAndroid) {
-          unawaited(CameraBridge.instance.setManualShutter(clampedAnchor));
-        }
-      } else if (wasShutter) {
-        _manualShutterNs = null;
-        _shutterAnchorNs = null;
-        _shutterOffsetStops = 0.0;
-        if (widget.enableNativeCamera && Platform.isAndroid) {
-          unawaited(CameraBridge.instance.setManualShutter(null));
-        }
-      }
-
-      if (willBeIso) {
-        final minIso = _session?.minIso ?? 50;
-        final maxIso = _session?.maxTotalIso ?? 6400;
-        final baseIso = (_manualIso != null && _manualIso! > 0)
-            ? _manualIso!
-            : _liveIso;
-        final clampedAnchor = baseIso.clamp(minIso, maxIso);
-        _isoAnchor = clampedAnchor;
-        _isoOffsetStops = 0.0;
-        _manualIso = clampedAnchor;
-        if (widget.enableNativeCamera && Platform.isAndroid) {
-          unawaited(CameraBridge.instance.setManualIso(clampedAnchor));
-        }
-      } else if (wasIso) {
-        _manualIso = null;
-        _isoAnchor = null;
-        _isoOffsetStops = 0.0;
-        if (widget.enableNativeCamera && Platform.isAndroid) {
-          unawaited(CameraBridge.instance.setManualIso(null));
-        }
-      }
     });
   }
 
@@ -2304,23 +2600,44 @@ class _CameraPageState extends State<CameraPage> with WidgetsBindingObserver, Ti
       case _ActiveParamPanel.shutter:
         final minNs = _session?.minExposureNs ?? 100000;
         final maxNs = _session?.maxExposureNs ?? 1000000000;
-        final anchorNs = (_shutterAnchorNs ?? _liveExposureNs).clamp(minNs, maxNs);
         void applyShutterStops(double stops) {
           final clampedStops = stops.clamp(-8.0, 8.0).toDouble();
+          final anchorNs = (_shutterAnchorNs ?? _liveExposureNs).clamp(minNs, maxNs);
           final rawNs = (anchorNs * math.pow(2.0, clampedStops)).round();
           final nextManualNs = rawNs.clamp(minNs, maxNs);
           final minIso = _session?.minIso ?? 50;
           final maxIso = _session?.maxTotalIso ?? 6400;
           final product = _manualLinkProduct ?? (_liveExposureNs.toDouble() * _liveIso.toDouble());
-          final linkedIso = (product / nextManualNs.toDouble()).round().clamp(minIso, maxIso);
+          final linkedIso = _manualIso ??
+              (product / nextManualNs.toDouble()).round().clamp(minIso, maxIso);
+          _lastShutterDragMs = DateTime.now().millisecondsSinceEpoch;
           setState(() {
+            _shutterAnchorNs ??= anchorNs;
+            _manualLinkProduct ??= product;
             _shutterOffsetStops = clampedStops;
             _manualShutterNs = nextManualNs;
             _liveExposureNs = nextManualNs;
-            _liveIso = linkedIso;
+            if (_manualIso == null) {
+              _liveIso = linkedIso;
+            }
           });
           if (widget.enableNativeCamera && Platform.isAndroid) {
             unawaited(CameraBridge.instance.setManualShutter(nextManualNs));
+          }
+        }
+        void resetShutterToAuto() {
+          setState(() {
+            _manualShutterNs = null;
+            _shutterAnchorNs = null;
+            _shutterOffsetStops = 0.0;
+            if (_manualIso == null) {
+              _manualLinkProduct = null;
+              _meterStatus = 'ok';
+              _meterDeltaEv = 0.0;
+            }
+          });
+          if (widget.enableNativeCamera && Platform.isAndroid) {
+            unawaited(CameraBridge.instance.setManualShutter(null));
           }
         }
         return SizedBox(
@@ -2345,29 +2662,51 @@ class _CameraPageState extends State<CameraPage> with WidgetsBindingObserver, Ti
               extraBottomHitPadding: 16.0,
               onChanged: applyShutterStops,
               onChangeEnd: applyShutterStops,
+              onReset: resetShutterToAuto,
             ),
           ),
         );
       case _ActiveParamPanel.iso:
         final minIso = _session?.minIso ?? 50;
         final maxIso = _session?.maxTotalIso ?? 6400;
-        final anchorIso = (_isoAnchor ?? _liveIso).clamp(minIso, maxIso);
         void applyIsoStops(double stops) {
           final clampedStops = stops.clamp(-8.0, 8.0).toDouble();
+          final anchorIso = (_isoAnchor ?? _liveIso).clamp(minIso, maxIso);
           final rawIso = (anchorIso * math.pow(2.0, clampedStops)).round();
           final nextManualIso = rawIso.clamp(minIso, maxIso);
           final minNs = _session?.minExposureNs ?? 100000;
           final maxNs = _session?.maxExposureNs ?? 1000000000;
           final product = _manualLinkProduct ?? (_liveExposureNs.toDouble() * _liveIso.toDouble());
-          final linkedNs = (product / nextManualIso.toDouble()).round().clamp(minNs, maxNs);
+          final linkedNs = _manualShutterNs ??
+              (product / nextManualIso.toDouble()).round().clamp(minNs, maxNs);
+          _lastIsoDragMs = DateTime.now().millisecondsSinceEpoch;
           setState(() {
+            _isoAnchor ??= anchorIso;
+            _manualLinkProduct ??= product;
             _isoOffsetStops = clampedStops;
             _manualIso = nextManualIso;
             _liveIso = nextManualIso;
-            _liveExposureNs = linkedNs;
+            if (_manualShutterNs == null) {
+              _liveExposureNs = linkedNs;
+            }
           });
           if (widget.enableNativeCamera && Platform.isAndroid) {
             unawaited(CameraBridge.instance.setManualIso(nextManualIso));
+          }
+        }
+        void resetIsoToAuto() {
+          setState(() {
+            _manualIso = null;
+            _isoAnchor = null;
+            _isoOffsetStops = 0.0;
+            if (_manualShutterNs == null) {
+              _manualLinkProduct = null;
+              _meterStatus = 'ok';
+              _meterDeltaEv = 0.0;
+            }
+          });
+          if (widget.enableNativeCamera && Platform.isAndroid) {
+            unawaited(CameraBridge.instance.setManualIso(null));
           }
         }
         return SizedBox(
@@ -2392,6 +2731,7 @@ class _CameraPageState extends State<CameraPage> with WidgetsBindingObserver, Ti
               extraBottomHitPadding: 16.0,
               onChanged: applyIsoStops,
               onChangeEnd: applyIsoStops,
+              onReset: resetIsoToAuto,
             ),
           ),
         );
@@ -2962,8 +3302,11 @@ class _CameraPageState extends State<CameraPage> with WidgetsBindingObserver, Ti
                                     width: _session!.previewWidth.toDouble(),
                                     height: _session!.previewHeight.toDouble(),
                                     // Android Camera2 HAL SurfaceTexture already mirrors LENS_FACING_FRONT natively;
-                                    // do not double-flip Texture in Flutter.
-                                    child: Texture(textureId: _session!.textureId),
+                                    // apply optional per-lens orientationFix for folded-prism periscope lenses.
+                                    child: CameraPage.wrapPreviewWithOrientationFix(
+                                      orientationFix: _session!.orientationFix,
+                                      child: Texture(textureId: _session!.textureId),
+                                    ),
                                   ),
                                 ),
                                 if (shouldShowPreviewBlackGate(
@@ -3030,6 +3373,7 @@ class _CameraPageState extends State<CameraPage> with WidgetsBindingObserver, Ti
                   onPanStart: (d) => _onPreviewPanStart(d, boxSize),
                   onPanUpdate: (d) => _onPreviewPanUpdate(d, boxSize),
                   onPanEnd: (d) => _onPreviewPanEnd(d, boxSize),
+                  onPanCancel: () => _finishPreviewPan(boxSize),
                   child: CustomPaint(
                     key: ValueKey<String>(
                       'camera_af_ae_${_afAeState.name}_${_aeNorm != null ? "split" : "merged"}',
@@ -3040,7 +3384,10 @@ class _CameraPageState extends State<CameraPage> with WidgetsBindingObserver, Ti
                       aeNorm: _aeNorm,
                       draggingAe: _draggingAeRing,
                       draggingAf: _draggingAfRing,
-                      showAeRing: _manualShutterNs == null && _manualIso == null,
+                      showAeRing: CameraPage.shouldShowAeRing(
+                        manualShutterNs: _manualShutterNs,
+                        manualIso: _manualIso,
+                      ),
                     ),
                   ),
                 ),
@@ -3246,10 +3593,15 @@ class _CameraPageState extends State<CameraPage> with WidgetsBindingObserver, Ti
                             const SizedBox(width: 5),
                             Text(
                               _formatShutter(_manualShutterNs),
-                              style: const TextStyle(
+                              style: TextStyle(
                                 fontSize: 12,
                                 fontWeight: FontWeight.w600,
-                                fontFeatures: [FontFeature.tabularFigures()],
+                                color: (_manualShutterNs == null &&
+                                        _manualIso != null &&
+                                        _meterStatus != 'ok')
+                                    ? const Color(0xFFFFA726)
+                                    : null,
+                                fontFeatures: const [FontFeature.tabularFigures()],
                               ),
                             ),
                           ],
@@ -3281,10 +3633,15 @@ class _CameraPageState extends State<CameraPage> with WidgetsBindingObserver, Ti
                             const SizedBox(width: 5),
                             Text(
                               _formatIso(_manualIso),
-                              style: const TextStyle(
+                              style: TextStyle(
                                 fontSize: 12,
                                 fontWeight: FontWeight.w600,
-                                fontFeatures: [FontFeature.tabularFigures()],
+                                color: (_manualShutterNs != null &&
+                                        _manualIso == null &&
+                                        _meterStatus != 'ok')
+                                    ? const Color(0xFFFFA726)
+                                    : null,
+                                fontFeatures: const [FontFeature.tabularFigures()],
                               ),
                             ),
                           ],
@@ -3295,8 +3652,20 @@ class _CameraPageState extends State<CameraPage> with WidgetsBindingObserver, Ti
                         onTap: () => _toggleParamPanel(_ActiveParamPanel.ev),
                         active: _activeParamPanel == _ActiveParamPanel.ev || _evSteps != 0,
                         child: Text(
-                          'EV ${_formatEv()}',
-                          style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w600),
+                          (_manualShutterNs != null &&
+                                  _manualIso != null &&
+                                  _meterDeltaEv.abs() >= 0.25)
+                              ? 'EV ${_meterDeltaEv >= 0 ? '+' : ''}${_meterDeltaEv.toStringAsFixed(1)}'
+                              : 'EV ${_formatEv()}',
+                          style: TextStyle(
+                            fontSize: 12,
+                            fontWeight: FontWeight.w600,
+                            color: (_manualShutterNs != null &&
+                                    _manualIso != null &&
+                                    _meterDeltaEv.abs() >= 0.5)
+                                ? const Color(0xFFFFA726)
+                                : null,
+                          ),
                         ),
                       ),
                       _buildParamButton(
@@ -3535,7 +3904,10 @@ class _CameraPageState extends State<CameraPage> with WidgetsBindingObserver, Ti
                                                         width: _session!.previewWidth.toDouble(),
                                                         height: _session!.previewHeight.toDouble(),
                                                         // Android Camera2 HAL SurfaceTexture already mirrors front camera natively.
-                                                        child: Texture(textureId: _session!.textureId),
+                                                        child: CameraPage.wrapPreviewWithOrientationFix(
+                                                          orientationFix: _session!.orientationFix,
+                                                          child: Texture(textureId: _session!.textureId),
+                                                        ),
                                                       ),
                                                     ),
                                                     if (shouldShowPreviewBlackGate(

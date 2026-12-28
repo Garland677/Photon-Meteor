@@ -16,6 +16,21 @@ typedef _PhotonStringNoArgDart = Pointer<Utf8> Function();
 typedef _PhotonStringOneArgNative = Pointer<Utf8> Function(Pointer<Utf8>);
 typedef _PhotonStringOneArgDart = Pointer<Utf8> Function(Pointer<Utf8>);
 
+typedef _PhotonMeasureSpotMeterEvNative = Float Function(
+  Pointer<Utf8>,
+  Pointer<Utf8>,
+  Float,
+  Float,
+  Float,
+);
+typedef _PhotonMeasureSpotMeterEvDart = double Function(
+  Pointer<Utf8>,
+  Pointer<Utf8>,
+  double,
+  double,
+  double,
+);
+
 typedef _PhotonOpenPhotoNative = Pointer<Utf8> Function(Pointer<Utf8>, Uint32);
 typedef _PhotonOpenPhotoDart = Pointer<Utf8> Function(Pointer<Utf8>, int);
 
@@ -337,6 +352,8 @@ class PhotonBridge {
   _PhotonStringNoArgDart? _defaultDocFn;
   _PhotonStringOneArgDart? _validatePresetFn;
   _PhotonStringOneArgDart? _inspectImageFn;
+  _PhotonStringOneArgDart? _estimateRawSnrFn;
+  _PhotonMeasureSpotMeterEvDart? _measureSpotMeterEvFn;
   _PhotonStringOneArgDart? _generateReferencePmdngFn;
   _PhotonOpenPhotoDart? _openPhotoFn;
   _PhotonRenderPreviewDart? _renderPreviewFn;
@@ -420,6 +437,17 @@ class PhotonBridge {
       try {
         _inspectImageFn = _lib!
             .lookup<NativeFunction<_PhotonStringOneArgNative>>('photon_inspect_image_json')
+            .asFunction();
+      } catch (_) {}
+      try {
+        _estimateRawSnrFn = _lib!
+            .lookup<NativeFunction<_PhotonStringOneArgNative>>('photon_estimate_raw_snr_json')
+            .asFunction();
+      } catch (_) {}
+      try {
+        _measureSpotMeterEvFn = _lib!
+            .lookup<NativeFunction<_PhotonMeasureSpotMeterEvNative>>(
+                'photon_measure_projection_spot_meter_ev')
             .asFunction();
       } catch (_) {}
       try {
@@ -648,6 +676,44 @@ class PhotonBridge {
       return {'error': e.toString()};
     } finally {
       calloc.free(ptr);
+    }
+  }
+
+  Map<String, dynamic> estimateRawSnr(String path) {
+    _ensureLoaded();
+    final fn = _estimateRawSnrFn;
+    if (fn == null) return {'ok': false, 'error': _loadError ?? 'native library unavailable'};
+    final ptr = path.toNativeUtf8();
+    try {
+      final res = _takeCString(fn(ptr));
+      return jsonDecode(res) as Map<String, dynamic>;
+    } catch (e) {
+      return {'ok': false, 'error': e.toString()};
+    } finally {
+      calloc.free(ptr);
+    }
+  }
+
+  double measureProjectionSpotMeterEv({
+    required String path,
+    required String docJson,
+    required double normX,
+    required double normY,
+    double radiusFrac = 0.150,
+  }) {
+    _ensureLoaded();
+    final fn = _measureSpotMeterEvFn;
+    if (fn == null) return 0.0;
+    final pPath = path.toNativeUtf8();
+    final pDoc = docJson.toNativeUtf8();
+    try {
+      final ev = fn(pPath, pDoc, normX, normY, radiusFrac);
+      return ev.isFinite ? ev.clamp(-5.0, 5.0) : 0.0;
+    } catch (_) {
+      return 0.0;
+    } finally {
+      calloc.free(pPath);
+      calloc.free(pDoc);
     }
   }
 
@@ -1596,6 +1662,28 @@ class PhotonWorker {
     return Map<String, dynamic>.from(res);
   }
 
+  Future<Map<String, dynamic>> estimateRawSnr(String path) async {
+    final res = await _call<Map<Object?, Object?>>('estimateRawSnr', {'path': path});
+    return Map<String, dynamic>.from(res);
+  }
+
+  Future<double> measureProjectionSpotMeterEv({
+    required String path,
+    required EditDocument doc,
+    required double normX,
+    required double normY,
+    double radiusFrac = 0.150,
+  }) async {
+    final res = await _call<Object?>('measureProjectionSpotMeterEv', {
+      'path': path,
+      'docJson': jsonEncode(doc.toJson()),
+      'normX': normX,
+      'normY': normY,
+      'radiusFrac': radiusFrac,
+    });
+    return (res as num?)?.toDouble() ?? 0.0;
+  }
+
   Future<OpenedPhotoInfo> openPhoto(String path, {int maxPreviewEdge = 1280}) async {
     final raw = await _call<Map<Object?, Object?>>('open', {
       'path': path,
@@ -2034,6 +2122,18 @@ void _photonWorkerEntry(SendPort mainPort) {
       switch (op) {
         case 'inspect':
           result = PhotonBridge.instance.inspectImage(args['path'] as String);
+          break;
+        case 'estimateRawSnr':
+          result = PhotonBridge.instance.estimateRawSnr(args['path'] as String);
+          break;
+        case 'measureProjectionSpotMeterEv':
+          result = PhotonBridge.instance.measureProjectionSpotMeterEv(
+            path: args['path'] as String,
+            docJson: args['docJson'] as String,
+            normX: (args['normX'] as num).toDouble(),
+            normY: (args['normY'] as num).toDouble(),
+            radiusFrac: (args['radiusFrac'] as num?)?.toDouble() ?? 0.150,
+          );
           break;
         case 'open':
           final info = PhotonBridge.instance.openPhoto(

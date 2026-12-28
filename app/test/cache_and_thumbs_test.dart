@@ -126,12 +126,22 @@ void main() {
       }
     });
 
-    test('Round 183: Android export keeps GPU yield active in both foreground and background', () {
+    test('Round 204: Android export yields GPU only during active interaction or background, running full speed when idle foreground', () {
       expect(
         ExportQueueService.shouldEnableUiYieldMode(
           isAndroid: true,
           appForeground: true,
           running: true,
+          activeInteraction: false,
+        ),
+        isFalse,
+      );
+      expect(
+        ExportQueueService.shouldEnableUiYieldMode(
+          isAndroid: true,
+          appForeground: true,
+          running: true,
+          activeInteraction: true,
         ),
         isTrue,
       );

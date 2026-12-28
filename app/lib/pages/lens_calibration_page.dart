@@ -35,6 +35,18 @@ class LensCalibrationPage extends StatefulWidget {
   final List<CustomLensSlot>? initialSlots;
   final File? storeOverrideFile;
 
+  /// Strips synthetic candidate suffixes (`:phys`, `@phys_4_raw`, `@zoom_tele`, `_jpg`)
+  /// so CameraManager.getCameraCharacteristics() only ever receives a real device ID.
+  static String sanitizeOpenCameraId(String rawId) {
+    var clean = rawId.trim().split(':').first.split('@').first;
+    if (clean.endsWith('_jpg')) {
+      clean = clean.substring(0, clean.length - 4);
+    } else if (clean.endsWith('_raw')) {
+      clean = clean.substring(0, clean.length - 4);
+    }
+    return clean;
+  }
+
   @override
   State<LensCalibrationPage> createState() => _LensCalibrationPageState();
 }
@@ -190,11 +202,12 @@ class _LensCalibrationPageState extends State<LensCalibrationPage> with WidgetsB
             if (match != null) {
               return CustomLensSlot.fromCandidate(match, id: l.id, label: l.label);
             }
+            final cleanOpenId = LensCalibrationPage.sanitizeOpenCameraId(l.id);
             return CustomLensSlot(
               id: l.id,
               label: l.label,
               candidateId: l.id,
-              openCameraId: l.id.split(':').first,
+              openCameraId: cleanOpenId,
               focal35mm: 24.0 * l.zoomRatio,
               zoomRatio: l.zoomRatio,
               maxPixels: 12000000,
@@ -417,7 +430,7 @@ class _LensCalibrationPageState extends State<LensCalibrationPage> with WidgetsB
           initialCandidates: candidates.isNotEmpty ? candidates : null,
           existingSlots: _slots,
           autoApply: false,
-          keepDebugBundle: true,
+          keepDebugBundle: false,
           settleDelay: const Duration(milliseconds: 550),
         );
         recommendedSlots.addAll(calibRes.recommendedSlots);
@@ -463,41 +476,32 @@ class _LensCalibrationPageState extends State<LensCalibrationPage> with WidgetsB
     }
 
     var fullReport = reportBuf.toString();
+    if (debugDiagJson.isNotEmpty) {
+      fullReport = '${fullReport.trimRight()}\n\n--- Structured Diagnostics JSON ---\n$debugDiagJson\n';
+    }
     if (widget.enableNativeCamera && Platform.isAndroid) {
       final ts = DateTime.now().toIso8601String().replaceAll(RegExp(r'[:.T-]'), '').substring(0, 14);
       final savedNotes = <String>[];
       try {
+        // Round 201: Export all diagnostics into a single unified TXT file (no ZIP bundle).
         final saveRes = await CameraBridge.instance.saveDiagnosticsReport(
           report: fullReport,
-          fileName: 'camera_auto_calib_$ts.txt',
+          fileName: 'pm_camera_debug_$ts.txt',
         );
-        final savedFn = saveRes?['fileName']?.toString();
-        if (savedFn != null && savedFn.isNotEmpty) {
-          savedNotes.add('Saved text report: PMCamera/$savedFn');
+        if (saveRes?['ok'] == true) {
+          final loc = saveRes?['location']?.toString() ??
+              'Downloads/PhotonMeteor/${saveRes?['fileName'] ?? 'pm_camera_debug_$ts.txt'}';
+          final kb = (((saveRes?['bytes'] as num?)?.toDouble() ?? fullReport.length.toDouble()) / 1024.0)
+              .toStringAsFixed(1);
+          savedNotes.add('Saved Debug TXT (${kb}KB): $loc');
+        } else if (saveRes?['error'] != null) {
+          savedNotes.add('Debug TXT export failed: ${saveRes?['error']}');
         }
-      } catch (_) {}
-      // Round 110: Automatically export complete HDR raw+merged debug ZIP alongside text report
-      if (debugBundlePaths.isNotEmpty || debugDiagJson.isNotEmpty) {
-        try {
-          final zipRes = await CameraBridge.instance.saveDebugBundleZip(
-            filePaths: debugBundlePaths,
-            reportText: fullReport,
-            diagJson: debugDiagJson,
-            fileName: 'pm_hdr_debug_$ts.zip',
-          );
-          if (zipRes?['ok'] == true) {
-            final loc = zipRes?['location']?.toString() ?? 'Downloads/PhotonMeteor/pm_hdr_debug_$ts.zip';
-            final mb = (((zipRes?['bytes'] as num?)?.toDouble() ?? 0.0) / (1024 * 1024)).toStringAsFixed(1);
-            savedNotes.add('Saved HDR Debug ZIP (${zipRes?['fileCount'] ?? 0} files, ${mb}MB): $loc');
-          } else if (zipRes?['error'] != null) {
-            savedNotes.add('HDR Debug ZIP export failed: ${zipRes?['error']}');
-          }
-        } catch (e) {
-          savedNotes.add('HDR Debug ZIP export exception: $e');
-        } finally {
-          for (final bp in debugBundlePaths) {
-            StorageService.deleteCameraCaptureCacheFile(bp);
-          }
+      } catch (e) {
+        savedNotes.add('Debug TXT export exception: $e');
+      } finally {
+        for (final bp in debugBundlePaths) {
+          StorageService.deleteCameraCaptureCacheFile(bp);
         }
       }
       if (savedNotes.isNotEmpty) {
@@ -689,6 +693,35 @@ class _LensCalibrationPageState extends State<LensCalibrationPage> with WidgetsB
     await _persistSlots();
   }
 
+  String _orientationFixLabel(String mode) {
+    switch (mode) {
+      case 'flipV':
+        return _isZh ? '方向: 上下翻转' : 'Orient: Flip V';
+      case 'rotate180':
+        return _isZh ? '方向: 旋转180°' : 'Orient: 180°';
+      case 'flipH':
+        return _isZh ? '方向: 左右翻转' : 'Orient: Flip H';
+      default:
+        return _isZh ? '方向: 自动' : 'Orient: Auto';
+    }
+  }
+
+  Future<void> _cycleSelectedOrientationFix() async {
+    final slot = _selectedSlot;
+    if (slot == null) return;
+    const order = ['auto', 'flipV', 'rotate180', 'flipH'];
+    final nextIdx = (order.indexOf(slot.orientationFix) + 1) % order.length;
+    final updated = slot.copyWith(orientationFix: order[nextIdx]);
+    HapticFeedback.selectionClick();
+    setState(() {
+      _slots[_selectedSlotIndex] = updated;
+    });
+    await _persistSlots();
+    if (widget.enableNativeCamera && Platform.isAndroid) {
+      unawaited(_testSlotSafely(updated));
+    }
+  }
+
   Future<void> _resetToAutoDefaults() async {
     HapticFeedback.mediumImpact();
     await CameraLensCalibrationStore.instance.reset(
@@ -708,7 +741,7 @@ class _LensCalibrationPageState extends State<LensCalibrationPage> with WidgetsB
             id: l.id,
             label: l.label,
             candidateId: l.id,
-            openCameraId: l.id.split(':').first,
+            openCameraId: LensCalibrationPage.sanitizeOpenCameraId(l.id),
             focal35mm: 24.0 * l.zoomRatio,
             zoomRatio: l.zoomRatio,
             maxPixels: 12000000,
@@ -801,7 +834,10 @@ class _LensCalibrationPageState extends State<LensCalibrationPage> with WidgetsB
                     height: session.previewWidth > session.previewHeight
                         ? session.previewWidth.toDouble()
                         : session.previewHeight.toDouble(),
-                    child: Texture(textureId: session.textureId),
+                    child: CameraPage.wrapPreviewWithOrientationFix(
+                      orientationFix: _selectedSlot?.orientationFix ?? session.orientationFix,
+                      child: Texture(textureId: session.textureId),
+                    ),
                   ),
                 ),
               if (_testing || _debugStatusText != null)
@@ -849,20 +885,51 @@ class _LensCalibrationPageState extends State<LensCalibrationPage> with WidgetsB
               if (_selectedSlot != null)
                 Positioned(
                   bottom: 8,
-                  left: 0,
-                  right: 0,
-                  child: Center(
-                    child: Container(
-                      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
-                      decoration: BoxDecoration(
-                        color: Colors.black54,
+                  left: 8,
+                  right: 8,
+                  child: Row(
+                    mainAxisAlignment: MainAxisAlignment.center,
+                    children: [
+                      Flexible(
+                        child: Container(
+                          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+                          decoration: BoxDecoration(
+                            color: Colors.black54,
+                            borderRadius: BorderRadius.circular(14),
+                          ),
+                          child: Text(
+                            '${_selectedSlot!.label}  ·  ID ${_selectedSlot!.candidateId}',
+                            overflow: TextOverflow.ellipsis,
+                            style: const TextStyle(color: Colors.white, fontSize: 11),
+                          ),
+                        ),
+                      ),
+                      const SizedBox(width: 6),
+                      InkWell(
+                        key: const ValueKey<String>('lens_calib_orientation_fix_btn'),
+                        onTap: _cycleSelectedOrientationFix,
                         borderRadius: BorderRadius.circular(14),
+                        child: Container(
+                          padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 4),
+                          decoration: BoxDecoration(
+                            color: _selectedSlot!.orientationFix == 'auto'
+                                ? Colors.black54
+                                : const Color(0xCC1E5E38),
+                            borderRadius: BorderRadius.circular(14),
+                            border: Border.all(
+                              color: _selectedSlot!.orientationFix == 'auto'
+                                  ? Colors.white24
+                                  : const Color(0xFF4ADE80),
+                              width: 0.8,
+                            ),
+                          ),
+                          child: Text(
+                            _orientationFixLabel(_selectedSlot!.orientationFix),
+                            style: const TextStyle(color: Colors.white, fontSize: 11),
+                          ),
+                        ),
                       ),
-                      child: Text(
-                        '${_selectedSlot!.label}  ·  ID ${_selectedSlot!.candidateId}',
-                        style: const TextStyle(color: Colors.white, fontSize: 11),
-                      ),
-                    ),
+                    ],
                   ),
                 ),
                 ],

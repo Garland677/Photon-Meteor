@@ -1586,7 +1586,25 @@ pub fn merge_jpeg_burst_to_pmdng(
                         }
                         let g = hf.emp_gain.max(1.0);
                         let snr_w = hf.gain_conf / (g * g);
-                        let gate_strength = conf_w * unsat * bright_gate;
+                        // Round 199: On unclipped shoulder pixels, check normalized RGB chroma
+                        // agreement so misaligned moving bright edges fall back cleanly to 0EV.
+                        let chroma_gate = if peak_0ev >= 0.25
+                            && peak_0ev < 0.96
+                            && a_scaled_peak > 1e-4
+                        {
+                            let mut max_cdiff = 0.0_f32;
+                            for c in 0..3_usize {
+                                let d = (base_0ev[c] / peak_0ev - ap[c] / a_scaled_peak).abs();
+                                if d > max_cdiff {
+                                    max_cdiff = d;
+                                }
+                            }
+                            let clip_relax = smoothstep_f32(0.88, 0.96, peak_0ev);
+                            (1.0_f32 - smoothstep_f32(0.28, 0.55, max_cdiff)).max(clip_relax)
+                        } else {
+                            1.0_f32
+                        };
+                        let gate_strength = conf_w * unsat * bright_gate * chroma_gate;
                         let w = gate_strength * deep_suppress * snr_w;
                         hl_acc[0] += ap[0] * w;
                         hl_acc[1] += ap[1] * w;
@@ -1757,6 +1775,7 @@ pub fn merge_jpeg_burst_to_pmdng(
         frame_aligned_ratios,
         ref_noise_std,
         merged_noise_std: ref_noise_std / ((1 + base_frames.len()) as f32).sqrt(),
+        post_merge_snr_db: 99.0,
         empirical_gain_ratios,
         dng_white_level: 1,
         dng_baseline_exposure: baseline_ev,
@@ -2576,6 +2595,82 @@ mod tests {
             "front-camera highlight rim must not collapse into a black outline: min_rim_luma={min_rim_luma:.4}"
         );
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn round199_jpeg_moving_bright_edge_chroma_gate() {
+        // Verify that a misaligned -EV frame with false-color fringe on an unclipped neutral
+        // shoulder edge (peak_0ev ~ 0.88) is cleanly rejected by chroma_gate while static
+        // clipped highlights still recover.
+        let dir = std::env::temp_dir().join("pm_r199_jpeg_chroma_gate");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let w = 160_u32;
+        let h = 160_u32;
+        let mut paths = Vec::new();
+        let exps = [1.0_f32, 1.0, 0.25];
+        for (i, &exp_scale) in exps.iter().enumerate() {
+            let is_hl = exp_scale < 0.5;
+            let mut img = image::RgbImage::new(w, h);
+            for y in 0..h {
+                for x in 0..w {
+                    // Static alignment checkerboard at top
+                    let mut p = if y < 40 && ((x / 8 + y / 8) % 2 == 0) {
+                        [0.40_f32, 0.40, 0.40]
+                    } else {
+                        [0.14, 0.14, 0.14]
+                    };
+                    // Unclipped neutral bright mat edge (y in 60..130, x in 60..120)
+                    // In -EV, inject a misaligned false-color cyan/magenta fringe along x in 60..68
+                    if (60..130).contains(&y) && (60..120).contains(&x) {
+                        if is_hl && (60..68).contains(&x) {
+                            p = [0.20, 0.90, 0.95];
+                        } else {
+                            p = [0.88, 0.88, 0.88];
+                        }
+                    }
+                    let c = [p[0] * exp_scale, p[1] * exp_scale, p[2] * exp_scale];
+                    img.put_pixel(
+                        x,
+                        y,
+                        image::Rgb([
+                            lin_to_srgb_u8(c[0]),
+                            lin_to_srgb_u8(c[1]),
+                            lin_to_srgb_u8(c[2]),
+                        ]),
+                    );
+                }
+            }
+            let fp = dir.join(format!("r199_{i}.jpg"));
+            let mut out = Vec::new();
+            let mut enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 95);
+            enc.encode_image(&image::DynamicImage::ImageRgb8(img)).unwrap();
+            std::fs::write(&fp, out).unwrap();
+            paths.push(fp);
+        }
+
+        let out_dng = dir.join("r199_out.pmdng");
+        let path_refs: Vec<&Path> = paths.iter().map(|p| p.as_path()).collect();
+        let rep = merge_jpeg_burst_to_pmdng(&path_refs, Some(&exps), &out_dng, 4.0);
+        assert!(rep.ok, "merge failed: {:?}", rep.error);
+
+        let dec = crate::decode::decode_image_file(&out_dng, None).expect("decode output .pmdng");
+        let mut max_chroma = 0.0_f32;
+        for y in 70..120 {
+            for x in 61..67 {
+                let rgb = dec.linear_rec2020[(y * w + x) as usize];
+                let spread = rgb[0].max(rgb[1]).max(rgb[2]) - rgb[0].min(rgb[1]).min(rgb[2]);
+                if spread > max_chroma {
+                    max_chroma = spread;
+                }
+            }
+        }
+        assert!(
+            max_chroma < 0.14,
+            "JPEG HDR chroma_gate must reject misaligned false-color fringe on unclipped shoulder: max_chroma={max_chroma:.4}"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

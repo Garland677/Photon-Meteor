@@ -171,7 +171,14 @@ where
 {
     #[cfg(target_os = "android")]
     {
-        export_pool().install(f)
+        // Round 204: Only pin to the 2-3 thread nice +10 export pool during active
+        // interactive/camera throttling. When idle inside Photon Meteor or screen-off,
+        // use background_pool (nice +2, 4-8 threads) so EAS engages mid/big cores.
+        if is_background_throttled() {
+            export_pool().install(f)
+        } else {
+            background_pool().install(f)
+        }
     }
     #[cfg(not(target_os = "android"))]
     {

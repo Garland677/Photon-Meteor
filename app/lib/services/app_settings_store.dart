@@ -166,7 +166,12 @@ class AppSettings {
     this.cameraExportPixels = CameraExportPixels.full,
     this.cameraDefaultPresetId,
     this.cameraAspectRatio = 'r3x4',
+    this.cameraAutoBinLowSnr = true,
   });
+
+  /// Round 204: Unified full-image linear Bayer SNR threshold (dB) below which
+  /// camera-captured RAW photos automatically enable 1/4 (2x2) pixel binning.
+  static const double kAutoBinLowSnrThresholdDb = 9.0;
 
   factory AppSettings.defaults() => AppSettings(
         themeMode: ThemeMode.system,
@@ -182,6 +187,7 @@ class AppSettings {
         cameraExportPixels: CameraExportPixels.full,
         cameraDefaultPresetId: null,
         cameraAspectRatio: 'r3x4',
+        cameraAutoBinLowSnr: true,
       );
 
   final ThemeMode themeMode;
@@ -197,6 +203,7 @@ class AppSettings {
   final CameraExportPixels cameraExportPixels;
   final String? cameraDefaultPresetId;
   final String cameraAspectRatio;
+  final bool cameraAutoBinLowSnr;
 
   AppSettings copyWith({
     ThemeMode? themeMode,
@@ -215,6 +222,7 @@ class AppSettings {
     String? cameraDefaultPresetId,
     bool clearCameraDefaultPresetId = false,
     String? cameraAspectRatio,
+    bool? cameraAutoBinLowSnr,
   }) =>
       AppSettings(
         themeMode: themeMode ?? this.themeMode,
@@ -234,6 +242,7 @@ class AppSettings {
             ? null
             : (cameraDefaultPresetId ?? this.cameraDefaultPresetId),
         cameraAspectRatio: _normAspectRatio(cameraAspectRatio ?? this.cameraAspectRatio),
+        cameraAutoBinLowSnr: cameraAutoBinLowSnr ?? this.cameraAutoBinLowSnr,
       );
 
   Map<String, dynamic> toJson() => {
@@ -254,6 +263,7 @@ class AppSettings {
         'camera_export_pixels': cameraExportPixels.wire,
         'camera_default_preset_id': cameraDefaultPresetId,
         'camera_aspect_ratio': _normAspectRatio(cameraAspectRatio),
+        'camera_auto_bin_low_snr': cameraAutoBinLowSnr,
       };
 
   static String _normAntibanding(String? raw) {
@@ -298,6 +308,7 @@ class AppSettings {
           ? (json['camera_default_preset_id'] as String).trim()
           : null,
       cameraAspectRatio: _normAspectRatio(json['camera_aspect_ratio'] as String?),
+      cameraAutoBinLowSnr: json['camera_auto_bin_low_snr'] as bool? ?? true,
     );
   }
 }
