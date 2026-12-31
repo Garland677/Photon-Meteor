@@ -395,6 +395,9 @@ class AppLocalizationsZh extends AppLocalizations {
   String get presetAbsintheName => '苦艾酒';
 
   @override
+  String get presetTraumaName => '创伤';
+
+  @override
   String get filmModalTitle => '封装光片';
 
   @override

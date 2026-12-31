@@ -31,6 +31,9 @@ typedef _PhotonMeasureSpotMeterEvDart = double Function(
   double,
 );
 
+typedef _PhotonMeasureOrigBrightnessEvNative = Float Function(Pointer<Utf8>);
+typedef _PhotonMeasureOrigBrightnessEvDart = double Function(Pointer<Utf8>);
+
 typedef _PhotonOpenPhotoNative = Pointer<Utf8> Function(Pointer<Utf8>, Uint32);
 typedef _PhotonOpenPhotoDart = Pointer<Utf8> Function(Pointer<Utf8>, int);
 
@@ -354,6 +357,7 @@ class PhotonBridge {
   _PhotonStringOneArgDart? _inspectImageFn;
   _PhotonStringOneArgDart? _estimateRawSnrFn;
   _PhotonMeasureSpotMeterEvDart? _measureSpotMeterEvFn;
+  _PhotonMeasureOrigBrightnessEvDart? _measureOrigBrightnessEvFn;
   _PhotonStringOneArgDart? _generateReferencePmdngFn;
   _PhotonOpenPhotoDart? _openPhotoFn;
   _PhotonRenderPreviewDart? _renderPreviewFn;
@@ -448,6 +452,12 @@ class PhotonBridge {
         _measureSpotMeterEvFn = _lib!
             .lookup<NativeFunction<_PhotonMeasureSpotMeterEvNative>>(
                 'photon_measure_projection_spot_meter_ev')
+            .asFunction();
+      } catch (_) {}
+      try {
+        _measureOrigBrightnessEvFn = _lib!
+            .lookup<NativeFunction<_PhotonMeasureOrigBrightnessEvNative>>(
+                'photon_measure_original_brightness_ev')
             .asFunction();
       } catch (_) {}
       try {
@@ -714,6 +724,21 @@ class PhotonBridge {
     } finally {
       calloc.free(pPath);
       calloc.free(pDoc);
+    }
+  }
+
+  double measureOriginalBrightnessEv(String path) {
+    _ensureLoaded();
+    final fn = _measureOrigBrightnessEvFn;
+    if (fn == null) return 0.0;
+    final pPath = path.toNativeUtf8();
+    try {
+      final ev = fn(pPath);
+      return ev.isFinite ? ev.clamp(-5.0, 5.0) : 0.0;
+    } catch (_) {
+      return 0.0;
+    } finally {
+      calloc.free(pPath);
     }
   }
 
@@ -1684,6 +1709,11 @@ class PhotonWorker {
     return (res as num?)?.toDouble() ?? 0.0;
   }
 
+  Future<double> measureOriginalBrightnessEv(String path) async {
+    final res = await _call<Object?>('measureOriginalBrightnessEv', {'path': path});
+    return (res as num?)?.toDouble() ?? 0.0;
+  }
+
   Future<OpenedPhotoInfo> openPhoto(String path, {int maxPreviewEdge = 1280}) async {
     final raw = await _call<Map<Object?, Object?>>('open', {
       'path': path,
@@ -2133,6 +2163,11 @@ void _photonWorkerEntry(SendPort mainPort) {
             normX: (args['normX'] as num).toDouble(),
             normY: (args['normY'] as num).toDouble(),
             radiusFrac: (args['radiusFrac'] as num?)?.toDouble() ?? 0.150,
+          );
+          break;
+        case 'measureOriginalBrightnessEv':
+          result = PhotonBridge.instance.measureOriginalBrightnessEv(
+            args['path'] as String,
           );
           break;
         case 'open':

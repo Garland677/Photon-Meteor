@@ -77,7 +77,7 @@ void main() {
     });
 
     test('12.0 dB unified SNR threshold keeps 15 dB original and bins 11.5 dB RAW', () {
-      expect(AppSettings.kAutoBinLowSnrThresholdDb, 9.0);
+      expect(AppSettings.kAutoBinLowSnrThresholdDb, 7.5);
       expect(
         CameraPage.resolveCameraCaptureBinning(
           defaultBinning: DefaultBinningPreference.auto12Mp,
@@ -96,7 +96,7 @@ void main() {
           height: 3000,
           isRaw: true,
           autoBinLowSnr: true,
-          snrDb: 8.5,
+          snrDb: 6.8,
         ),
         PixelBinningMode.bin2x2,
       );

@@ -3,7 +3,7 @@
   <h1>光子流星 (Photon Meteor)</h1>
   <p><strong>面向 Android 与 Windows 的仿物理光谱成像照片调色软件与专业 RAW 相机</strong></p>
   <p>
-    <img alt="Version" src="https://img.shields.io/badge/version-1.3.6-blue.svg" />
+    <img alt="Version" src="https://img.shields.io/badge/version-1.3.7-blue.svg" />
     <img alt="License" src="https://img.shields.io/badge/License-CC%20BY--NC--SA%204.0-lightgrey.svg" />
     <img alt="Platforms" src="https://img.shields.io/badge/Platforms-Android%20(arm64)%20%7C%20Windows%20(x64)-success.svg" />
   </p>
@@ -47,8 +47,8 @@ flowchart TD
     F --> G["后台排队导出 (JPG / PNG / 8 & 16-bit TIFF / Ultra HDR GainMap JPG)"]
 ```
 
-### 内置光片预设（v1.3.6）
-光子流星内置 16 款光片，开箱即用于调色与相机实时取景：
+### 内置光片预设（v1.3.7）
+光子流星内置 17 款光片，开箱即用于调色与相机实时取景：
 - **自然（Natural）**：忠实还原、平直均衡的中性光谱基线。
 - **冷水（Cold Water）**：把当下用清水洗了一遍，感觉有些凉，东西仿佛变得更干净了，但又仿佛什么也没变。你再洗了一次，旧的东西还是旧的，新的东西还是新的。
 - **胶片（Film）**：光子流星的经典光片质感。
@@ -65,6 +65,7 @@ flowchart TD
 - **印蒂卡（Indika）**：名字取自同名游戏。印蒂卡是一名修女，她借着一次送信的机会逃离了捆绑人心的寺院，但自由的路程告诉她，爱情与死亡相随，自由与罪孽捆绑。调色呈现中，保留了那种冷漠冰凉的雪景世界，但通过对肤色的处理，附加了一种禁欲的炙热，就像印蒂卡一样。
 - **苦艾酒（Absinthe）**：你从那瓶绿色的酒中看世界，和他人产生一点隔阂，一株苦艾被浸泡在其中，尤其惹人怜爱。你上了头，不愿离开，宁愿这世界失去大小，却还剩色彩。
 - **鲸（Whale）**：你沉入了深海，但这里并不死气沉沉。那个庞然大物温柔地陪着你，水面上的世界也没有离你而去。
+- **创伤（Trauma）**：压抑的感觉扑面而来，身边没有什么东西是安全的。他人的眼神穿透了你的身体，空气也在折磨你的心肺。你的眼睛焦躁不安，它快要流出血泪。
 
 ### 学术致谢与核心算法参考
 光子流星在光谱还原、多帧 RAW 合成、边缘保持滤波及色彩科学方面借鉴并致谢以下开源灵感与学术成果（所有计算管线均由 Rust / WGSL / Dart 独立自主实现）：
@@ -98,12 +99,12 @@ flowchart TD
 
 | 术语 | 含义说明 |
 | :--- | :--- |
-| **光强测光（Exposure Metering）** | 决定进入还原流程前的初始光强基准：**原始光强（Original）**（导入照片默认，`0 EV`）严格保留原始解码曝光与真实场景动态范围；**平均测光（Average Metering）** 基于尺度无关的 P98-Winsorized 幂均值自动将全图亮度归一化至 `0.184` 中灰。**内置 Camera2 相机拍摄的所有照片均无条件默认设为「平均测光」（投影区为「锁定还原」）**，拍摄时的点按测光与 EV 调整均在拍摄后直接叠加至**投影曝光 (EV)**。 |
+| **光强测光（Exposure Metering）** | 决定进入还原流程前的初始光强基准：**平均测光（Average Metering）**（所有导入照片与相机拍摄照片默认）基于尺度无关的 P98-Winsorized 幂均值自动将全图亮度归一化至 `0.184` 中灰，并由投影曝光自动补偿回原始亮度，以正常发挥光片能力；**原始光强（Original）**（`0 EV`）可手动切换，严格保留原始解码曝光与真实场景动态范围。编辑页现默认打开**还原**区，方便快捷调整光强。**内置 Camera2 相机拍摄的所有照片均无条件默认设为「平均测光」（投影区为「锁定还原」）**，拍摄时的点按测光与 EV 调整均在拍摄后直接叠加至**投影曝光 (EV)**。 |
 | **光强 (EV)（Light Intensity (EV)）** | 在线性空间对入射光场进行的曝光增减调节（`-8.0` 至 `+8.0 EV`，默认 `0.0 EV`）。 |
 | **暗部 / 亮部（Darks / Brights）** | 合并式双滑块（各 `-1.0` 至 `+1.0`），左侧附带实时复合能量曲线缩略图；底层采用逐像素 32 档 3 层叠加线性光能量曲线展开（与底片工程 3 层能量叠加等价，并与能量曲线预烘焙），实现自然无空间光晕的高光与阴影恢复。 |
 | **色温（Temperature）** | 沿冷蓝—暖黄黑体轨迹调整白平衡（`-100` 至 `+100`）。 |
 | **色调（Tint）** | 沿绿—品红方向微调白平衡偏移（`-100` 至 `+100`）。 |
-| **像素合并（Pixel Binning）** | 同时支持 **RAW（CFA Bayer）与非 RAW（`JPG/PNG/TIFF`）** 线性解码阶段的像素合并（**原始 / `1/4` / `1/9` / `1/16`**），结合泊松-高斯方差加权稳健超像素合并与可分离 Mitchell–Netravali 抗混叠重采样，以分辨率换取极暗部色彩噪点的显著净化。设置中提供两项独立自动开关：**高分辨率像素合并**（`>2100 万像素` 默认自动 `1/4`）与**低信噪比像素合并（Low-SNR Pixel Binning）**（基于全图拉普拉斯信噪比估算自动对低信噪比相机 RAW 启用 `1/4` 合并）。 |
+| **像素合并（Pixel Binning）** | 同时支持 **RAW（CFA Bayer）与非 RAW（`JPG/PNG/TIFF`）** 线性解码阶段的像素合并（**原始 / `1/4` / `1/9` / `1/16`**），结合泊松-高斯方差加权稳健超像素合并与可分离 Mitchell–Netravali 抗混叠重采样，以分辨率换取极暗部色彩噪点的显著净化。设置中提供两项独立自动开关：**高分辨率像素合并**（`>2100 万像素` 默认自动 `1/4`）与**低信噪比像素合并（Low-SNR Pixel Binning）**（基于全图拉普拉斯信噪比估算自动对全图拉普拉斯信噪比低于 `7.5 dB` 的相机 RAW 启用 `1/4` 合并）。 |
 
 ### 2.2 成像区（Imaging）
 核心工作区，包含光片全局曲线、全光谱自适应初始化、风格工具栈以及可逐层精调的显色/滤镜层。*（自 v1.2.0 起，**能量曲线**与**宽容度**均已移入成像区并随光片一并封装。）*
@@ -208,9 +209,9 @@ copy app\android\key.properties.example app\android\key.properties
 .\scripts\package_release.ps1 -Target android -AllowDebugReleaseSigning
 ```
 
-打包完成后，成品统一位于 `dist/v1.3.6/`：
-- `Photon-Meteor-v1.3.6-android-arm64.apk`
-- `Photon-Meteor-v1.3.6-windows-x64.zip`（解压后双击 `photon_meteor.exe` 即可运行）
+打包完成后，成品统一位于 `dist/v1.3.7/`：
+- `Photon-Meteor-v1.3.7-android-arm64.apk`
+- `Photon-Meteor-v1.3.7-windows-x64.zip`（解压后双击 `photon_meteor.exe` 即可运行）
 - `SHA256SUMS.txt`
 
 ---

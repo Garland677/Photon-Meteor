@@ -23,9 +23,9 @@ void main() {
   });
 
   group('Round 200 (v1.3.6): Hidden OEM lens discovery, quality-gated fallback & version bump', () {
-    test('AppUpdateService default version is 1.3.6', () {
+    test('AppUpdateService default version is 1.3.7', () {
       AppUpdateService.instance.resetForTest();
-      expect(AppUpdateService.instance.currentVersion, '1.3.6');
+      expect(AppUpdateService.instance.currentVersion, '1.3.7');
     });
 
     test('RawCameraCandidate round-trips isHiddenId & isZoomFallback and formats subtitle', () {

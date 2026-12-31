@@ -77,7 +77,7 @@ void main() {
           height: 3000,
           isRaw: true,
           autoBinLowSnr: true,
-          snrDb: 8.2,
+          snrDb: 6.8,
         ),
         PixelBinningMode.bin2x2,
       );
@@ -110,7 +110,7 @@ void main() {
           height: 3000,
           isRaw: true,
           autoBinLowSnr: true,
-          snrDb: 8.0,
+          snrDb: 6.5,
         ),
         PixelBinningMode.bin2x2,
       );

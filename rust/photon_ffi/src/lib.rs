@@ -15,7 +15,8 @@ use photon_core::export::{
 use photon_core::schema::{AutoExposureMode, EditDocument, FilmPreset, OutputColorSpace};
 use photon_core::spectral::dominant_wavelength_from_rec2020;
 use photon_gpu::{
-    compute_input_meter_gain, render_original_preview_oriented, SpectralGpuEngine, ViewportRoiSpec,
+    compute_input_meter_gain, compute_original_brightness_ev, render_original_preview_oriented,
+    SpectralGpuEngine, ViewportRoiSpec,
 };
 use serde::Serialize;
 use std::collections::hash_map::DefaultHasher;
@@ -468,6 +469,23 @@ pub unsafe extern "C" fn photon_measure_projection_spot_meter_ev(
             0.0
         }
     }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn photon_measure_original_brightness_ev(
+    path_utf8: *const c_char,
+) -> f32 {
+    let Some(path_str) = (unsafe { from_c_str(path_utf8) }) else {
+        return 0.0;
+    };
+    let low_res_img = match decode_image_file_with_binning(Path::new(&path_str), Some(640), 1) {
+        Ok(img) => img,
+        Err(e) => {
+            eprintln!("[PhotonFFI] orig_brightness low-res decode failed for '{path_str}': {e}");
+            return 0.0;
+        }
+    };
+    compute_original_brightness_ev(&low_res_img)
 }
 
 #[no_mangle]

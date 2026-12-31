@@ -863,6 +863,12 @@ abstract class AppLocalizations {
   /// **'Absinthe'**
   String get presetAbsintheName;
 
+  /// No description provided for @presetTraumaName.
+  ///
+  /// In en, this message translates to:
+  /// **'Trauma'**
+  String get presetTraumaName;
+
   /// No description provided for @filmModalTitle.
   ///
   /// In en, this message translates to:

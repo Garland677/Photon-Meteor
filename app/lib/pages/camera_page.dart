@@ -288,7 +288,7 @@ class CameraPage extends StatefulWidget {
 
   /// Round 204: Unified full-image SNR auto 1/4 (2x2) pixel binning resolver for camera RAWs.
   /// Resolution-agnostic and shadow-fraction-agnostic: whenever `defaultBinning` is Auto,
-  /// `autoBinLowSnr` is enabled, the shot is RAW, and full-image `snrDb < 18.0 dB`, upgrades
+  /// `autoBinLowSnr` is enabled, the shot is RAW, and full-image `snrDb < 7.5 dB`, upgrades
   /// `original` to `bin2x2`.
   @visibleForTesting
   /// Round 207: Reference log-EV damped step solver mirroring Kotlin's continuous

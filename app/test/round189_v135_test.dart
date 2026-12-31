@@ -15,8 +15,8 @@ void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
 
   group('Round 189 (v1.3.5): Camera2 API metadata, calibration badges & Windows import', () {
-    test('AppUpdateService default version is 1.3.6', () {
-      expect(AppUpdateService.instance.currentVersion, '1.3.6');
+    test('AppUpdateService default version is 1.3.7', () {
+      expect(AppUpdateService.instance.currentVersion, '1.3.7');
     });
 
     test('CameraCaptureResult.fromMap parses HDR Camera2 API metadata', () {

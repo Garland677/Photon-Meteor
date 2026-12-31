@@ -211,12 +211,12 @@ enum InputMeteringMode {
   final String wire;
 
   static InputMeteringMode fromWire(String? w) =>
-      values.firstWhere((e) => e.wire == w, orElse: () => manual);
+      values.firstWhere((e) => e.wire == w, orElse: () => sceneAverage);
 }
 
 class InputParams {
   const InputParams({
-    this.autoExposureMode = InputMeteringMode.manual,
+    this.autoExposureMode = InputMeteringMode.sceneAverage,
     this.exposureEv = 0.0,
     this.temperature = 0.0,
     this.tint = 0.0,

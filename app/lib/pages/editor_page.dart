@@ -150,7 +150,7 @@ class _EditorPageState extends State<EditorPage>
   final RenderScheduler _bypassScheduler = RenderScheduler();
   String? _lastBypassRenderKey;
 
-  int _selectedSection = 1; // 0 = Input, 1 = Layers, 2 = Print
+  int _selectedSection = 0; // 0 = Input, 1 = Layers, 2 = Print
   OpenedPhotoInfo? _photoInfo;
   ui.Image? _previewImage;
   ui.Image? _dragPreviewImage;

@@ -342,6 +342,11 @@ class LibraryStore {
   }
 
   /// Imports references to existing files without duplicating original image files.
+  /// Round 211: Clamps imported photo's original-brightness projection EV compensation
+  /// to the editor Print exposure slider range `[-5.0, 5.0]`.
+  static double clampImportProjectionEv(double ev) =>
+      ev.isFinite ? ev.clamp(-5.0, 5.0) : 0.0;
+
   Future<List<PhotoLibraryItem>> importPaths(
     List<String> sourcePaths, {
     DefaultBinningPreference binningPreference = DefaultBinningPreference.auto12Mp,
@@ -378,10 +383,18 @@ class LibraryStore {
       );
       bool? detectedRaw;
       try {
-        final meta = await StorageService.instance.withReadablePath(
+        final probe = await StorageService.instance.withReadablePath(
           src,
-          (readable) => PhotonWorker.instance.inspectImage(readable),
+          (readable) async {
+            final meta = await PhotonWorker.instance.inspectImage(readable);
+            double origCompEv = 0.0;
+            try {
+              origCompEv = await PhotonWorker.instance.measureOriginalBrightnessEv(readable);
+            } catch (_) {}
+            return (meta: meta, origCompEv: origCompEv);
+          },
         );
+        final meta = probe.meta;
         if (meta['is_raw'] is bool) {
           detectedRaw = meta['is_raw'] as bool;
         }
@@ -394,10 +407,14 @@ class LibraryStore {
           );
         }
         final csWire = meta['detected_color_space'] as String?;
-        if (csWire != null && csWire.isNotEmpty) {
+        final compEv = clampImportProjectionEv(probe.origCompEv);
+        if ((csWire != null && csWire.isNotEmpty) || compEv.abs() > 1e-4) {
           initialDoc = initialDoc.copyWith(
             print: initialDoc.print.copyWith(
-              outputColorSpace: OutputColorSpace.fromWire(csWire),
+              outputColorSpace: (csWire != null && csWire.isNotEmpty)
+                  ? OutputColorSpace.fromWire(csWire)
+                  : initialDoc.print.outputColorSpace,
+              exposureEv: compEv,
             ),
           );
         }

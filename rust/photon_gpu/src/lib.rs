@@ -5,8 +5,8 @@ pub mod pipeline;
 use std::borrow::Cow;
 
 pub use pipeline::{
-    compute_input_meter_gain, render_original_preview, render_original_preview_oriented, GpuError,
-    RenderOutput, SpectralGpuEngine, ViewportRoiSpec,
+    compute_input_meter_gain, compute_original_brightness_ev, render_original_preview,
+    render_original_preview_oriented, GpuError, RenderOutput, SpectralGpuEngine, ViewportRoiSpec,
 };
 
 #[derive(Debug, Clone)]
@@ -750,6 +750,7 @@ mod tests {
         // Case B: [Chromo Top (abs=0.5), Filter (refl=1.0 vs 0.0)] -> refl=1.0 boosts Top absorption
         let make_top_doc = |refl: f32| {
             let mut d = EditDocument::default();
+            d.input.auto_exposure_mode = photon_core::schema::InputMeteringMode::Manual;
             d.print.auto_exposure_mode = photon_core::schema::AutoExposureMode::FollowRestore;
             d.layers = vec![
                 LayerItem {
@@ -1835,8 +1836,7 @@ mod tests {
         };
 
         let mut doc_def = EditDocument::default();
-        assert_eq!(doc_def.input.auto_exposure_mode, InputMeteringMode::Manual);
-        doc_def.input.auto_exposure_mode = InputMeteringMode::SceneAverage;
+        assert_eq!(doc_def.input.auto_exposure_mode, InputMeteringMode::SceneAverage);
         doc_def.print.auto_exposure_mode = photon_core::schema::AutoExposureMode::FollowRestore;
         let out_dark = engine.render_frame(&dark_img, &doc_def, false).unwrap();
         let out_bright = engine.render_frame(&bright_img, &doc_def, false).unwrap();
@@ -4328,7 +4328,7 @@ mod tests {
             detected_color_space: None,
         };
         let doc = EditDocument::default();
-        assert_eq!(doc.input.auto_exposure_mode, photon_core::schema::InputMeteringMode::Manual);
+        assert_eq!(doc.input.auto_exposure_mode, photon_core::schema::InputMeteringMode::SceneAverage);
         assert_eq!(doc.print.auto_exposure_mode, photon_core::schema::AutoExposureMode::SceneAverage);
 
         let ref_out = engine.render_frame_reference(&img, &doc, false).unwrap();
@@ -5490,11 +5490,6 @@ mod tests {
             doc
         };
 
-        // Verify 1, 2, and 3 stacked scattering layers at full view:
-        // - Visible halo outside bright edge
-        // - Strictly monotonic outward decay (<= 1 LSB tolerance)
-        // - Smooth outer gradient with no shelf/cliff (drop <= 8 LSB/px outside inner edge)
-        // - More stacked layers spread energy further into the outer halo
         let mut outer_means = Vec::new();
         for n_layers in [1_usize, 2, 3] {
             let doc = make_doc(n_layers);
@@ -5549,7 +5544,6 @@ mod tests {
             outer_means
         );
 
-        // Verify 332%-zoomed ROI on 2 stacked scattering layers (reproducing the zoomed layering case)
         let doc2 = make_doc(2);
         let zoom_spec = ViewportRoiSpec {
             roi_left: 0.35,
@@ -5565,7 +5559,6 @@ mod tests {
             .render_viewport_roi(&img, 17310, None, &doc2, &zoom_spec, 1.0, None)
             .unwrap();
         let yz = out_zoom.height / 2;
-        // Bright edge at x=220/384=0.5729 maps into roi [0.35, 0.65] at u = (0.5729-0.35)/0.30 = 0.743
         let edge_x = ((0.743_f32 * out_zoom.width as f32).round() as u32).min(out_zoom.width - 2);
         let sample_z = |x: u32| -> i32 {
             out_zoom.rgba8[((yz * out_zoom.width + x) * 4) as usize] as i32

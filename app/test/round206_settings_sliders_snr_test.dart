@@ -10,9 +10,9 @@ import 'package:photon_meteor/theme/app_theme.dart';
 void main() {
   group('Round 206: 9.0 dB SNR threshold, independent binning switches & settings sliders', () {
     test('9.0 dB (~8:1 power SNR) threshold & independent High-Res vs Low-SNR binning switches', () {
-      expect(AppSettings.kAutoBinLowSnrThresholdDb, 9.0);
+      expect(AppSettings.kAutoBinLowSnrThresholdDb, 7.5);
 
-      // High-Res OFF + Low-SNR ON -> still bins low-SNR camera RAW (<9.0 dB)
+      // High-Res OFF + Low-SNR ON -> still bins low-SNR camera RAW (<7.5 dB)
       expect(
         CameraPage.resolveCameraCaptureBinning(
           defaultBinning: DefaultBinningPreference.original,
@@ -20,7 +20,7 @@ void main() {
           height: 3000,
           isRaw: true,
           autoBinLowSnr: true,
-          snrDb: 8.5,
+          snrDb: 6.8,
         ),
         PixelBinningMode.bin2x2,
       );
@@ -38,7 +38,7 @@ void main() {
         PixelBinningMode.bin2x2,
       );
 
-      // High-Res ON + Low-SNR ON -> 9.5 dB stays original, 8.5 dB bins
+      // High-Res ON + Low-SNR ON -> 8.0 dB stays original, 6.8 dB bins
       expect(
         CameraPage.resolveCameraCaptureBinning(
           defaultBinning: DefaultBinningPreference.auto12Mp,
@@ -46,7 +46,7 @@ void main() {
           height: 3000,
           isRaw: true,
           autoBinLowSnr: true,
-          snrDb: 9.5,
+          snrDb: 8.0,
         ),
         PixelBinningMode.original,
       );
@@ -57,7 +57,7 @@ void main() {
           height: 3000,
           isRaw: true,
           autoBinLowSnr: true,
-          snrDb: 8.5,
+          snrDb: 6.8,
         ),
         PixelBinningMode.bin2x2,
       );

@@ -13,7 +13,7 @@ import 'package:photon_meteor/theme/app_theme.dart';
 void main() {
   test('Round 188: Glass Room above Vivid, updated Film/Vivid/Severe Winter & v33 migration', () async {
     final builtins = PresetStore.instance.builtinPresets();
-    expect(PresetStore.kBuiltinPresetVersion, 33);
+    expect(PresetStore.kBuiltinPresetVersion, 34);
 
     final glassIdx = builtins.indexWhere((p) => p.id == PresetStore.builtinGlassRoomId);
     final vividIdx = builtins.indexWhere((p) => p.id == PresetStore.builtinVividId);
@@ -56,7 +56,7 @@ void main() {
     expect(loaded[4].id, PresetStore.builtinVividId);
     expect(
       loaded.firstWhere((p) => p.id == PresetStore.builtinHighContrastFilmId).version,
-      33,
+      34,
     );
   });
 

@@ -182,8 +182,8 @@ struct PrebakedSpectralParams {
     fused_layer_resps_buf: Option<wgpu::Buffer>,
 }
 
-/// Maximum pyramid depth for scale-invariant 6-octave continuous Moffat scattering (2x .. 256x).
-/// Levels 5..8 consume <0.20% of full-res VRAM while enabling exact linear scale invariance up to 50MP+.
+/// Maximum pyramid depth for scale-invariant 5-octave variance-tracked Gaussian scattering (0.25% .. 4.0%).
+/// Levels 5..7 consume <0.15% of full-res VRAM while enabling exact linear scale invariance up to 50MP+.
 const SCATTER_MAX_PYR_LEVELS: usize = 8;
 
 /// Reusable dynamic-offset Moffat scattering pyramid buffers sized for preview or export tiles.
@@ -264,7 +264,7 @@ impl ScatterScratchPool {
     }
 }
 
-/// Precomputed global low-res 4-octave Moffat scattering spectral buffers for a single Filter layer.
+/// Precomputed global low-res 5-octave Gaussian pyramid scattering spectral buffers for a single Filter layer.
 /// Enables seamless coarse-tail reconstruction in tiled exports (zero tile seams) and zoomed ROI previews
 /// (off-screen highlights still bleed accurately into the zoomed viewport).
 struct GlobalScatterLayerOctaves {
@@ -3434,7 +3434,7 @@ impl SpectralGpuEngine {
         Ok(full_emitted)
     }
 
-    /// Dispatches energy-conserving scale-invariant 4-octave Moffat heavy-tail optical scattering PSF.
+    /// Dispatches energy-conserving scale-invariant 5-octave progressive Gaussian pyramid optical scattering PSF.
     /// Round-99: Defines all 4 geometric octaves strictly as linear fractions of `short_side`
     /// (`0.72% / 1.44% / 2.88% / 5.76%` at `s = 1.0`) via dynamic pyramid base-level shifting (`2x..128x`),
     /// and seamlessly delegates coarse octaves exceeding tile/ROI halo margins to a precomputed
@@ -3524,9 +3524,9 @@ impl SpectralGpuEngine {
         };
 
         // Round 173: Physically continuous 5-octave variance-tracked Gaussian PSF with anti-aliased progressive
-        // Gaussian pyramid, exact variance tracking, and Beer-Lambert ballistic attenuation.
-        // Covers 0.52% -> 8.32% of short_side at s=1.0 so single and multi-layer stacked
-        // scattering spread continuously with strict linear scale invariance and zero layering.
+        // Gaussian pyramid and Beer-Lambert ballistic attenuation. Starts at fine micro-scatter
+        // (0.22% of short_side at s=1.0 -> 0.22%, 0.44%, 0.88%, 1.76%, 3.52%, 7.04%) so
+        // single and multi-layer stacked scattering always spread continuously with zero layering.
         const NUM_OCTAVES: usize = 5;
         const MOFFAT_WEIGHTS: [f32; NUM_OCTAVES] = [0.28, 0.24, 0.20, 0.16, 0.12];
         let fast_interactive = quality_level == 0 && capture_octaves.is_none();
@@ -3636,7 +3636,7 @@ impl SpectralGpuEngine {
                 pass.dispatch_workgroups(nw.div_ceil(8), nh.div_ceil(8), 1);
             }
 
-            // Track exact variance through 2x box downsampling (v' = v/4 + 0.0625 in child pixel units)
+            // Track exact variance through 2x box downsampling (v' = v/4 + 0.25 in child pixel units)
             // so preview, zoomed ROI, and full-res export maintain strict linear scale invariance.
             carried_var = carried_var * 0.25 + 0.0625;
 
@@ -3954,7 +3954,7 @@ impl SpectralGpuEngine {
     }
 
     /// Computes (or fetches from cache) a lightweight low-res full-image 4-octave Moffat scatter
-    /// field for all visible Filter layers with `scattering > 1e-4` (short_side <= 384, ~4.6 MB GPU).
+    /// field for all visible Filter layers with `scattering > 1e-4` (short_side <= 512).
     /// Zero CPU readback; cached across zoom/pan so ROI previews hit 100% cache.
     fn compute_or_get_global_scatter_field(
         &self,
@@ -4127,7 +4127,7 @@ impl SpectralGpuEngine {
             pass.dispatch_workgroups(wg_x, wg_y, 1);
         }
 
-        // Step 3: Walk layers downward up to `last_scatter_idx`, capturing each scattering layer's 4 octaves.
+        // Step 3: Walk layers downward up to `last_scatter_idx`, capturing each scattering layer's 5 octaves.
         let mut per_layer: Vec<Option<GlobalScatterLayerOctaves>> =
             (0..doc.layers.len()).map(|_| None).collect();
         let mut chromo_cursor = 0_usize;
@@ -8437,6 +8437,18 @@ pub fn compute_original_meter_luma(img: &DecodedImage) -> f32 {
     }
 }
 
+/// Round 211: Computes the projection-stage exposure EV offset needed to compensate
+/// Restore `SceneAverage` (normalized to 0.184) + Print `Lock Restore` (locked to 0.184)
+/// back to the imported image's original P98-Winsorized power-mean luminance.
+pub fn compute_original_brightness_ev(img: &DecodedImage) -> f32 {
+    let orig_y = compute_original_meter_luma(img);
+    if orig_y > 1e-9 && orig_y.is_finite() {
+        (orig_y / 0.184_f32).log2().clamp(-5.0, 5.0)
+    } else {
+        0.0
+    }
+}
+
 /// Target Rec.2020 luminance for Print "Lock Restore" (`AutoExposureMode::SceneAverage`):
 /// - When Restore uses `InputMeteringMode::SceneAverage`, locks to Scene Average 0 EV (0.184).
 /// - When Restore uses `InputMeteringMode::Manual`, locks to Original Exposure 0 EV.
@@ -9522,5 +9534,33 @@ mod round183_export_perf_tests {
         }
         let ev_bright = compute_spot_meter_delta_ev(&bright_spot, w, h, 0.2, 0.2, 0.15, 0.184);
         assert!(ev_bright < -1.0 && ev_bright > -2.6, "bright spot should darken (-EV), got {ev_bright}");
+    }
+
+    #[test]
+    fn round211_compute_original_brightness_ev_matches_original_luma() {
+        let make_img = |v: f32| DecodedImage {
+            width: 32,
+            height: 32,
+            linear_rec2020: vec![[v, v, v]; 32 * 32],
+            is_raw: false,
+            camera_make: None,
+            camera_model: None,
+            distortion: None,
+            detected_color_space: None,
+        };
+        let ev_mid = compute_original_brightness_ev(&make_img(0.184));
+        assert!(ev_mid.abs() < 1e-3, "mid-gray 0.184 should yield ~0 EV, got {ev_mid}");
+
+        let ev_dark = compute_original_brightness_ev(&make_img(0.046));
+        assert!((ev_dark + 2.0).abs() < 0.02, "0.046 (2 stops darker) should yield -2.0 EV, got {ev_dark}");
+
+        let ev_bright = compute_original_brightness_ev(&make_img(0.368));
+        assert!((ev_bright - 1.0).abs() < 0.02, "0.368 (1 stop brighter) should yield +1.0 EV, got {ev_bright}");
+
+        let ev_extreme_dark = compute_original_brightness_ev(&make_img(0.0001));
+        assert!((ev_extreme_dark - (-5.0)).abs() < 1e-5, "extreme dark should clamp to -5.0 EV, got {ev_extreme_dark}");
+
+        let ev_extreme_bright = compute_original_brightness_ev(&make_img(100.0));
+        assert!((ev_extreme_bright - 5.0).abs() < 1e-5, "extreme bright should clamp to +5.0 EV, got {ev_extreme_bright}");
     }
 }

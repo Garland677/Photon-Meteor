@@ -3,7 +3,7 @@
   <h1>Photon Meteor (光子流星)</h1>
   <p><strong>Forward Physical-Spectral Photo Grading Pipeline &amp; RAW Camera for Android &amp; Windows</strong></p>
   <p>
-    <img alt="Version" src="https://img.shields.io/badge/version-1.3.6-blue.svg" />
+    <img alt="Version" src="https://img.shields.io/badge/version-1.3.7-blue.svg" />
     <img alt="License" src="https://img.shields.io/badge/License-CC%20BY--NC--SA%204.0-lightgrey.svg" />
     <img alt="Platforms" src="https://img.shields.io/badge/Platforms-Android%20(arm64)%20%7C%20Windows%20(x64)-success.svg" />
   </p>
@@ -48,8 +48,8 @@ flowchart TD
     F --> G["Background Export Queue (JPG / PNG / 8 & 16-bit TIFF / Ultra HDR GainMap JPG)"]
 ```
 
-### Built-in Lightplate Presets (v1.3.6)
-Photon Meteor ships with 16 built-in lightplates ready for grading and live Camera2 preview:
+### Built-in Lightplate Presets (v1.3.7)
+Photon Meteor ships with 17 built-in lightplates ready for grading and live Camera2 preview:
 - **Natural (`自然`)**: Neutral, color-accurate spectral baseline.
 - **Cold Water (`冷水`)**: The present moment rinsed once in clear water—slightly cool to the touch; things seem cleaner, yet nothing seems to have changed at all. You rinse it a second time: what was old remains old, and what was new remains new.
 - **Film (`胶片`)**: Classic Photon Meteor lightplate.
@@ -66,6 +66,7 @@ Photon Meteor ships with 16 built-in lightplates ready for grading and live Came
 - **Indika (`印蒂卡`)**: Named after the game of the same title. Indika is a nun who seizes an errand delivering a letter to escape the monastery that bound her spirit—only to discover along the road to freedom that love walks beside death, and freedom is bound to sin. The grade preserves that cold, austere snow-bound world while shaping skin tones with an ascetic heat—just like Indika herself.
 - **Absinthe (`苦艾酒`)**: You look at the world through that bottle of green liquor, feeling a faint distance from everyone else; a sprig of wormwood rests steeped inside, oddly endearing. It goes to your head—you do not want to leave, willing to let the world lose its scale so long as its colors remain.
 - **Whale (`鲸`)**: You sink into the deep sea, yet it is far from lifeless. That gentle leviathan keeps you company, and the world above the surface has never truly left you behind.
+- **Trauma (`创伤`)**: Oppression rushes over you, and nothing around you feels safe. Other people's gazes pierce through your body, and even the air torments your heart and lungs. Your eyes are restless and on edge, as if they are about to weep tears of blood.
 
 ### Acknowledgments & Scientific References
 Photon Meteor builds upon established research across spectral rendering, burst photography, image filtering, and color science (all compute kernels and pipelines are independently implemented in Rust/WGSL/Dart):
@@ -99,12 +100,12 @@ Prepares the raw physical light field before it enters the Lightplate stack.
 
 | Term | Meaning |
 | :--- | :--- |
-| **Exposure Metering (`光强测光`)** | Controls initial linear light calibration: **Original (`原始光强`)** (default for imported photos, `0 EV`) preserves raw decoded exposure and true scene dynamic range; **Average Metering (`平均测光`)** auto-normalizes scene luminance to middle grey (`0.184`) via scale-invariant P98-Winsorized power-mean metering. All photos captured by the built-in Camera2 camera unconditionally default to **Average Metering** (with Projection in **Lock Restore**), while tap-to-meter spot exposure and capture-time EV offsets are applied directly onto **Projection Exposure (EV)** post-capture. |
+| **Exposure Metering (`光强测光`)** | Controls initial linear light calibration: **Average Metering (`平均测光`)** (default for all imported and camera-captured photos) auto-normalizes scene luminance to middle grey (`0.184`) via scale-invariant P98-Winsorized power-mean metering, with Projection Exposure automatically compensating back to the original brightness so lightplates work as intended; **Original (`原始光强`)** (`0 EV`) can be selected manually to preserve raw decoded exposure and true scene dynamic range. The editor now opens on the **Restore** tab by default for quick light-intensity adjustment. All photos captured by the built-in Camera2 camera unconditionally default to **Average Metering** (with Projection in **Lock Restore**), while tap-to-meter spot exposure and capture-time EV offsets are applied directly onto **Projection Exposure (EV)** post-capture. |
 | **Light Intensity (EV) (`光强 (EV)`)** | Linear exposure compensation (`-8.0` to `+8.0 EV`, default `0.0 EV`) applied to the incident light field. |
 | **Darks / Brights (`暗部 / 亮部`)** | Merged dual slider (`-1.0` to `+1.0` each) with a live composite energy-curve thumbnail, implemented as a pointwise 32-stop 3-layer additive linear energy-curve expansion (equivalent to Raw Engineer's 3-layer energy stacking and pre-baked with the Energy Curve) for smooth, halo-free highlight/shadow recovery. |
 | **Temperature (`色温`)** | Warm/cool white balance shift along the Planckian/Bradford axis (`-100` to `+100`). |
 | **Tint (`色调`)** | Green/magenta white balance shift perpendicular to Temperature (`-100` to `+100`). |
-| **Pixel Binning (`像素合并`)** | Available for **both RAW (CFA Bayer) and non-RAW (`JPG/PNG/TIFF`)** linear decoding (`Orig`, `1/4`, `1/9`, `1/16`), combining Poisson–Gaussian variance-weighted robust superpixel binning with separable Mitchell–Netravali anti-aliased resampling to trade spatial resolution for cleaner deep-shadow chroma noise. Settings provides two automatic toggles: **High-Res Pixel Binning** (automatic `1/4` for `>21 MP` photos) and **Low-SNR Pixel Binning** (automatic `1/4` for low-SNR camera RAWs via full-image Laplacian SNR estimation). |
+| **Pixel Binning (`像素合并`)** | Available for **both RAW (CFA Bayer) and non-RAW (`JPG/PNG/TIFF`)** linear decoding (`Orig`, `1/4`, `1/9`, `1/16`), combining Poisson–Gaussian variance-weighted robust superpixel binning with separable Mitchell–Netravali anti-aliased resampling to trade spatial resolution for cleaner deep-shadow chroma noise. Settings provides two automatic toggles: **High-Res Pixel Binning** (automatic `1/4` for `>21 MP` photos) and **Low-SNR Pixel Binning** (automatic `1/4` for low-SNR camera RAWs whose full-image Laplacian SNR is below `7.5 dB`). |
 
 ### 2.2 Imaging (`成像`)
 Defines how incident spectra interact with the Lightplate stack, global lightplate curves, Style tools, and virtual laser emission. *(Since v1.2.0, **Energy Curve** and **Dynamic Range** reside in Imaging and are packaged directly inside lightplates.)*
@@ -209,9 +210,9 @@ copy app\android\key.properties.example app\android\key.properties
 .\scripts\package_release.ps1 -Target android -AllowDebugReleaseSigning
 ```
 
-Packaged outputs are placed in `dist/v1.3.6/`:
-- `Photon-Meteor-v1.3.6-android-arm64.apk`
-- `Photon-Meteor-v1.3.6-windows-x64.zip` (extract and run `photon_meteor.exe`)
+Packaged outputs are placed in `dist/v1.3.7/`:
+- `Photon-Meteor-v1.3.7-android-arm64.apk`
+- `Photon-Meteor-v1.3.7-windows-x64.zip` (extract and run `photon_meteor.exe`)
 - `SHA256SUMS.txt`
 
 ---

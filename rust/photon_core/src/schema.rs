@@ -83,8 +83,8 @@ impl Curve1D {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum InputMeteringMode {
-    SceneAverage,
     #[default]
+    SceneAverage,
     Manual,
 }
 
@@ -146,7 +146,7 @@ pub struct InputParams {
 impl Default for InputParams {
     fn default() -> Self {
         Self {
-            auto_exposure_mode: InputMeteringMode::Manual,
+            auto_exposure_mode: InputMeteringMode::SceneAverage,
             pixel_binning: PixelBinningMode::Original,
             exposure_ev: 0.0,
             temperature: 0.0,
@@ -918,19 +918,23 @@ mod tests {
     use super::*;
 
     #[test]
-    fn round98_input_metering_defaults_to_manual_and_unknown_falls_back_to_default() {
+    fn round98_input_metering_defaults_to_scene_average_and_preserves_explicit_manual() {
         let new_doc = EditDocument::default();
-        assert_eq!(new_doc.input.auto_exposure_mode, InputMeteringMode::Manual);
+        assert_eq!(new_doc.input.auto_exposure_mode, InputMeteringMode::SceneAverage);
         assert_eq!(new_doc.input.exposure_ev, 0.0);
-        assert_eq!(InputParams::default().auto_exposure_mode, InputMeteringMode::Manual);
+        assert_eq!(InputParams::default().auto_exposure_mode, InputMeteringMode::SceneAverage);
 
         let legacy_json = r#"{"schema_version":1,"input":{"exposure_ev":0.5,"temperature":0.0,"tint":0.0,"highlights":0.0,"shadows":0.0,"luma_curve":{"points":[{"x":-6.0,"y":-6.0},{"x":6.0,"y":6.0}]}},"layers":[],"print":{}}"#;
         let legacy_doc: EditDocument = serde_json::from_str(legacy_json).expect("legacy parse");
-        assert_eq!(legacy_doc.input.auto_exposure_mode, InputMeteringMode::Manual);
+        assert_eq!(legacy_doc.input.auto_exposure_mode, InputMeteringMode::SceneAverage);
+
+        let explicit_manual_json = r#"{"schema_version":1,"input":{"auto_exposure_mode":"manual"},"layers":[],"print":{}}"#;
+        let explicit_manual_doc: EditDocument = serde_json::from_str(explicit_manual_json).expect("explicit manual parse");
+        assert_eq!(explicit_manual_doc.input.auto_exposure_mode, InputMeteringMode::Manual);
 
         let unknown_json = r#"{"schema_version":1,"input":{"auto_exposure_mode":"nonexistent_mode"},"layers":[],"print":{}}"#;
         let unknown_doc: EditDocument = serde_json::from_str(unknown_json).expect("unknown input mode parse");
-        assert_eq!(unknown_doc.input.auto_exposure_mode, InputMeteringMode::Manual);
+        assert_eq!(unknown_doc.input.auto_exposure_mode, InputMeteringMode::SceneAverage);
     }
 
     #[test]

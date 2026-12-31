@@ -8,8 +8,8 @@ use std::path::Path;
 use std::time::Instant;
 
 use crate::hdr_merge::{
-    align_half_luma_pyramid, compute_half_luma_sharpness, FrameRole, HdrMergeReport,
-    RefAlignPyramid, TileAlignment,
+    align_half_luma_pyramid, compute_half_luma_sharpness, prepare_tile_fusion_confs, FrameRole,
+    HdrMergeReport, RefAlignPyramid, TileAlignment,
 };
 
 /// Lightweight EXIF APP1 parser for camera-captured JPEG frames.
@@ -328,6 +328,54 @@ fn sample_tile_shift_and_conf(aln: &TileAlignment, hx: f32, hy: f32) -> (f32, f3
 /// low-texture dark straight edges (e.g. doorframes) and rejects catastrophically divergent
 /// alignments. Returns `false` if the frame's tile shifts are globally incoherent and should be
 /// dropped.
+/// Round 210: Lightweight 3x3 central-difference luma gradient-orientation gate for JPEG HDR.
+/// Catches locally rotating edges (spokes, fan blades, turning signs) even on achromatic objects
+/// where RGB color-ratio gates return 1.0, while staying 1.0 in flat/noisy regions.
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn jpeg_grad_orient_gate(
+    ref_rgb: &[[f32; 3]],
+    alt_rgb: &[[f32; 3]],
+    w: usize,
+    h: usize,
+    x: usize,
+    y: usize,
+    dx: f32,
+    dy: f32,
+    alt_scale: f32,
+    grad_thresh: f32,
+) -> f32 {
+    if x == 0 || x + 1 >= w || y == 0 || y + 1 >= h {
+        return 1.0;
+    }
+    let row = y * w;
+    let r_l = rec2020_luma(ref_rgb[row + x - 1]);
+    let r_r = rec2020_luma(ref_rgb[row + x + 1]);
+    let r_t = rec2020_luma(ref_rgb[(y - 1) * w + x]);
+    let r_b = rec2020_luma(ref_rgb[(y + 1) * w + x]);
+    let gx_r = r_r - r_l;
+    let gy_r = r_b - r_t;
+    let gr_mag = (gx_r * gx_r + gy_r * gy_r).sqrt();
+    if gr_mag <= grad_thresh {
+        return 1.0;
+    }
+    let xf = x as f32 + dx;
+    let yf = y as f32 + dy;
+    let a_l = rec2020_luma(sample_rgb_bilinear(alt_rgb, w, h, xf - 1.0, yf)) * alt_scale;
+    let a_r = rec2020_luma(sample_rgb_bilinear(alt_rgb, w, h, xf + 1.0, yf)) * alt_scale;
+    let a_t = rec2020_luma(sample_rgb_bilinear(alt_rgb, w, h, xf, yf - 1.0)) * alt_scale;
+    let a_b = rec2020_luma(sample_rgb_bilinear(alt_rgb, w, h, xf, yf + 1.0)) * alt_scale;
+    let gx_a = a_r - a_l;
+    let gy_a = a_b - a_t;
+    let ga_mag = (gx_a * gx_a + gy_a * gy_a).sqrt();
+    if ga_mag <= grad_thresh {
+        // Only gate on symmetric strong-edge orientation disagreement (preserves single-frame speckle cancellation)
+        return 1.0;
+    }
+    let cos_t = ((gx_r * gx_a + gy_r * gy_a) / (gr_mag * ga_mag)).clamp(-1.0, 1.0);
+    smoothstep_f32(0.55, 0.85, cos_t)
+}
+
 fn regularize_jpeg_tile_alignment(aln: &mut TileAlignment, role: FrameRole) -> bool {
     let n = aln.shifts_f.len();
     if n == 0 || aln.tiles_x == 0 || aln.tiles_y == 0 {
@@ -425,19 +473,43 @@ fn regularize_jpeg_tile_alignment(aln: &mut TileAlignment, role: FrameRole) -> b
             };
 
             let jump = ((cur_dy - ref_dy).powi(2) + (cur_dx - ref_dx).powi(2)).sqrt();
+            let r_nr = aln.residual_nonrigid.get(idx).copied().unwrap_or(0.0);
             if cur_c < 0.25 {
                 // Low-confidence tile: snap to local/global consensus so it never warps neighbors
                 aln.shifts_f[idx] = (ref_dy, ref_dx);
             } else if jump > max_local_jump {
-                // Outlier tile jump (e.g. low-texture dark wall/doorframe drift or moving subject):
-                // pull shift smoothly back toward local consensus and attenuate confidence.
-                let keep_frac = (max_local_jump / jump).clamp(0.0, 1.0);
-                let new_dy = ref_dy + (cur_dy - ref_dy) * keep_frac;
-                let new_dx = ref_dx + (cur_dx - ref_dx) * keep_frac;
-                aln.shifts_f[idx] = (new_dy, new_dx);
-                aln.confidences[idx] = cur_c * (keep_frac * keep_frac);
+                // Round 210: Hard-reject severe local jumps or high-curl/shear rotational tiles
+                // instead of pulling them back with residual nonzero confidence.
+                aln.shifts_f[idx] = (ref_dy, ref_dx);
+                if jump > max_local_jump * 1.4 || r_nr > 1.4 {
+                    aln.confidences[idx] = 0.0;
+                } else {
+                    let keep_frac = (max_local_jump / jump).clamp(0.0, 1.0);
+                    aln.confidences[idx] = cur_c * (keep_frac * keep_frac) * 0.5;
+                }
             }
         }
+    }
+    // Round 210: Apply shared neighbor motion / curl / shear gating and per-tile residual decay
+    // so JPEG HDR enjoys the same rotational ghost suppression as RAW HDR.
+    let gated_confs = prepare_tile_fusion_confs(aln, role);
+    for (idx, gc) in gated_confs.into_iter().enumerate() {
+        let err = aln.tile_errs.get(idx).copied().unwrap_or(0.0);
+        let err_q = if err.is_finite() && err > 0.0 {
+            1.0 / (1.0 + (err / 0.10) * (err / 0.10))
+        } else {
+            1.0
+        };
+        let combined = if role == FrameRole::HighlightMinusEv {
+            gc * (0.25 + 0.75 * err_q)
+        } else {
+            gc * err_q
+        };
+        aln.confidences[idx] = if role != FrameRole::HighlightMinusEv && combined < 0.12 {
+            0.0
+        } else {
+            combined
+        };
     }
     true
 }
@@ -1336,10 +1408,26 @@ pub fn merge_jpeg_burst_to_pmdng(
                         ap_raw[1] * bf.emp_gain,
                         ap_raw[2] * bf.emp_gain,
                     ];
+                    let orient_g = jpeg_grad_orient_gate(
+                        ref_rgb,
+                        &decoded_frames[bf.frame_idx].0,
+                        ref_w,
+                        ref_h,
+                        x,
+                        y,
+                        dx,
+                        dy,
+                        bf.emp_gain,
+                        (ref_noise_std * 4.5).clamp(0.04, 0.14),
+                    );
+                    let eff_conf = conf * orient_g;
+                    if eff_conf < 0.15 {
+                        continue;
+                    }
                     alt_rgbs[alt_cnt] = ap;
-                    alt_confs[alt_cnt] = conf;
+                    alt_confs[alt_cnt] = eff_conf;
                     alt_lums[alt_cnt] = rec2020_luma(ap);
-                    if conf >= 0.35 {
+                    if eff_conf >= 0.35 {
                         strong_cnt += 1;
                     }
                     alt_cnt += 1;
@@ -1475,9 +1563,21 @@ pub fn merge_jpeg_burst_to_pmdng(
                             .max((ap[1] - base_0ev[1]).abs())
                             .max((ap[2] - base_0ev[2]).abs());
                         let diff = luma_diff.max(rgb_diff * 0.75);
-                        let g_sig = (0.022 + 0.30 * lum_0ev).max(0.018);
+                        let g_sig = (0.020 + 0.20 * lum_0ev).max(0.016);
                         let ghost = (-diff * diff / (2.0 * g_sig * g_sig)).exp();
-                        let gate = conf_w * unsat * ghost;
+                        let orient_g = jpeg_grad_orient_gate(
+                            ref_rgb,
+                            &decoded_frames[sf.frame_idx].0,
+                            ref_w,
+                            ref_h,
+                            x,
+                            y,
+                            dx,
+                            dy,
+                            sf.emp_gain,
+                            (0.025 + 0.12 * lum_0ev).clamp(0.025, 0.08),
+                        );
+                        let gate = conf_w * unsat * ghost * orient_g;
                         if gate <= 1e-4 {
                             continue;
                         }
@@ -1604,7 +1704,34 @@ pub fn merge_jpeg_burst_to_pmdng(
                         } else {
                             1.0_f32
                         };
-                        let gate_strength = conf_w * unsat * bright_gate * chroma_gate;
+                        let upper_gate = if peak_0ev < 0.72 {
+                            let clip_relax = smoothstep_f32(0.55, 0.72, peak_0ev);
+                            let u_lo = peak_0ev * 1.85 + 0.15;
+                            let u_hi = peak_0ev * 2.80 + 0.25;
+                            (1.0_f32 - smoothstep_f32(u_lo, u_hi, a_scaled_peak)).max(clip_relax)
+                        } else {
+                            1.0_f32
+                        };
+                        let orient_gate = if peak_0ev < 0.92 {
+                            let clip_relax = smoothstep_f32(0.86, 0.92, peak_0ev);
+                            jpeg_grad_orient_gate(
+                                ref_rgb,
+                                src_buf,
+                                ref_w,
+                                ref_h,
+                                x,
+                                y,
+                                dx,
+                                dy,
+                                hf.emp_gain,
+                                0.06,
+                            )
+                            .max(clip_relax)
+                        } else {
+                            1.0_f32
+                        };
+                        let gate_strength =
+                            conf_w * unsat * bright_gate * chroma_gate * upper_gate * orient_gate;
                         let w = gate_strength * deep_suppress * snr_w;
                         hl_acc[0] += ap[0] * w;
                         hl_acc[1] += ap[1] * w;
@@ -2670,6 +2797,124 @@ mod tests {
         assert!(
             max_chroma < 0.14,
             "JPEG HDR chroma_gate must reject misaligned false-color fringe on unclipped shoulder: max_chroma={max_chroma:.4}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn round210_jpeg_hdr_rotating_achromatic_spokes_no_ghost() {
+        let dir = std::env::temp_dir().join(format!(
+            "pm_jpeg_hdr_r210_rot_spokes_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let w = 256_u32;
+        let h = 256_u32;
+        let cx = 128.0_f32;
+        let cy = 128.0_f32;
+        let deg = std::f32::consts::PI / 180.0;
+
+        let scene_val = |x: f32, y: f32, ang: f32| -> f32 {
+            let dx = x - cx;
+            let dy = y - cy;
+            let r = (dx * dx + dy * dy).sqrt();
+            if r < 46.0 {
+                if r < 8.0 {
+                    return 0.50;
+                }
+                let theta = dy.atan2(dx) - ang;
+                if (theta * 4.0).sin().abs() < 0.24 {
+                    0.62
+                } else {
+                    0.06
+                }
+            } else {
+                0.22 + 0.08 * (x * 0.14).sin() * (y * 0.13).cos()
+            }
+        };
+
+        let specs: &[(f32, f32, u64)] = &[
+            (1.0, 0.0, 11),
+            (1.0, 22.0 * deg, 22),
+            (1.0, 26.0 * deg, 33),
+            (4.0, 24.0 * deg, 44),
+            (0.125, 24.0 * deg, 55),
+        ];
+        let mut paths = Vec::new();
+        let mut exps = Vec::new();
+        for (i, &(exp_scale, ang, seed)) in specs.iter().enumerate() {
+            let mut img = image::RgbImage::new(w, h);
+            let mut rng = seed;
+            for y in 0..h {
+                for x in 0..w {
+                    rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                    let n = (((rng >> 33) as f32 / (u32::MAX as f32 / 2.0)) - 0.5) * 0.015;
+                    let lin = (scene_val(x as f32, y as f32, ang) * exp_scale + n).clamp(0.0, 1.0);
+                    let srgb = (lin.powf(1.0 / 2.2) * 255.0).round().clamp(0.0, 255.0) as u8;
+                    img.put_pixel(x, y, image::Rgb([srgb, srgb, srgb]));
+                }
+            }
+            let fp = dir.join(format!("f_{i}.jpg"));
+            let mut out = Vec::new();
+            let mut enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 95);
+            enc.encode_image(&image::DynamicImage::ImageRgb8(img)).unwrap();
+            std::fs::write(&fp, out).unwrap();
+            paths.push(fp);
+            exps.push(exp_scale);
+        }
+
+        let out_dng = dir.join("r210_rot_out.pmdng");
+        let path_refs: Vec<&Path> = paths.iter().map(|p| p.as_path()).collect();
+        let rep = merge_jpeg_burst_to_pmdng(&path_refs, Some(&exps), &out_dng, 4.0);
+        assert!(rep.ok, "JPEG HDR merge failed: {:?}", rep.error);
+
+        let dec = crate::decode::decode_image_file(&out_dng, None).expect("decode output .pmdng");
+        // Identify which 0EV frame lucky-ref selected by minimum L1 inside the wheel
+        let mut best_k = 0_usize;
+        let mut best_l1 = f32::MAX;
+        for k in 0..3 {
+            let ang = specs[k].1;
+            let mut l1 = 0.0_f32;
+            for y in 92..164 {
+                for x in 92..164 {
+                    let rgb = dec.linear_rec2020[(y * w + x) as usize];
+                    let lum = 0.2627 * rgb[0] + 0.6780 * rgb[1] + 0.0593 * rgb[2];
+                    l1 += (lum - scene_val(x as f32, y as f32, ang)).abs();
+                }
+            }
+            if l1 < best_l1 {
+                best_l1 = l1;
+                best_k = k;
+            }
+        }
+        let ref_ang = specs[best_k].1;
+        let alt_ang = specs[if best_k == 0 { 1 } else { 0 }].1;
+        let mut ghost_sum = 0.0_f32;
+        let mut ghost_cnt = 0_usize;
+        for y in 86..170 {
+            for x in 86..170 {
+                let dx = x as f32 - cx;
+                let dy = y as f32 - cy;
+                let r = (dx * dx + dy * dy).sqrt();
+                if r > 14.0 && r < 40.0 {
+                    let rc = scene_val(x as f32, y as f32, ref_ang);
+                    let ac = scene_val(x as f32, y as f32, alt_ang);
+                    if rc < 0.10 && ac > 0.45 {
+                        let rgb = dec.linear_rec2020[(y * w + x) as usize];
+                        let lum = 0.2627 * rgb[0] + 0.6780 * rgb[1] + 0.0593 * rgb[2];
+                        ghost_sum += (lum - 0.06).max(0.0);
+                        ghost_cnt += 1;
+                    }
+                }
+            }
+        }
+        assert!(ghost_cnt > 50);
+        let ghost_mean = ghost_sum / ghost_cnt as f32;
+        assert!(
+            ghost_mean < 0.075,
+            "JPEG HDR rotating achromatic spokes must suppress swept-sector ghosting: mean_excess={ghost_mean:.4}"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }

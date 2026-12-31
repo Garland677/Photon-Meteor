@@ -171,7 +171,7 @@ class AppSettings {
 
   /// Round 204: Unified full-image linear Bayer SNR threshold (dB) below which
   /// camera-captured RAW photos automatically enable 1/4 (2x2) pixel binning.
-  static const double kAutoBinLowSnrThresholdDb = 9.0;
+  static const double kAutoBinLowSnrThresholdDb = 7.5;
 
   factory AppSettings.defaults() => AppSettings(
         themeMode: ThemeMode.system,

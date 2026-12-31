@@ -689,15 +689,15 @@ void main() {
     tester.view.devicePixelRatio = 1.0;
     addTearDown(tester.view.resetPhysicalSize);
 
-    // 1. InputMeteringMode: Round-98 defaults to manual (original light intensity), legacy JSON without key defaults to manual
-    expect(EditDocument.defaults().input.autoExposureMode, InputMeteringMode.manual);
+    // 1. InputMeteringMode: Round-211 defaults to sceneAverage (average metering), legacy JSON without key defaults to sceneAverage
+    expect(EditDocument.defaults().input.autoExposureMode, InputMeteringMode.sceneAverage);
     final legacyDoc = EditDocument.fromJson(<String, dynamic>{
       'schema_version': 1,
       'input': <String, dynamic>{'exposure_ev': 0.5},
       'layers': <dynamic>[],
       'print': <String, dynamic>{},
     });
-    expect(legacyDoc.input.autoExposureMode, InputMeteringMode.manual);
+    expect(legacyDoc.input.autoExposureMode, InputMeteringMode.sceneAverage);
 
     // 2. Physical spectral border colors for chromogenic & filter layers
     final redBorder = chromogenicSourcesBorderColor(
@@ -1041,7 +1041,7 @@ void main() {
     addTearDown(() => tmpDir.deleteSync(recursive: true));
     final presetFile = File('${tmpDir.path}${Platform.pathSeparator}presets.json');
     final loaded = await PresetStore.instance.loadPresets(overrideFile: presetFile);
-    expect(loaded.length, 16);
+    expect(loaded.length, 17);
     expect(loaded[0].id, PresetStore.builtinNaturalId);
     expect(loaded[1].id, PresetStore.builtinColdWaterId);
     expect(loaded[2].id, PresetStore.builtinHighContrastFilmId);
@@ -1634,11 +1634,11 @@ void main() {
 ]
 ''');
     final loaded = await PresetStore.instance.loadPresets(overrideFile: presetFile);
-    expect(loaded.length, 17);
-    for (int i = 0; i < 16; i++) {
+    expect(loaded.length, 18);
+    for (int i = 0; i < 17; i++) {
       expect(PresetStore.isBuiltin(loaded[i]), isTrue);
     }
-    expect(loaded[16].id, 'custom_z');
+    expect(loaded[17].id, 'custom_z');
 
     final renamed = await PresetStore.instance.renamePreset(
       'custom_z',
@@ -1949,7 +1949,7 @@ void main() {
     final builtins = (await tester.runAsync(
       () => PresetStore.instance.loadPresets(overrideFile: presetFile),
     ))!;
-    expect(builtins.length, 16);
+    expect(builtins.length, 17);
     const imagingIds = {
       PresetStore.builtinVividId,
       PresetStore.builtinZeroDegreeId,
@@ -1958,6 +1958,7 @@ void main() {
       PresetStore.builtinGoldLeafId,
       PresetStore.builtinAbsintheId,
       PresetStore.builtinWhaleId,
+      PresetStore.builtinTraumaId,
     };
     for (final p in builtins) {
       expect(p.version, PresetStore.kBuiltinPresetVersion);
@@ -2117,7 +2118,7 @@ void main() {
     final migrated = (await tester.runAsync(
       () => PresetStore.instance.loadPresets(overrideFile: presetFile),
     ))!;
-    expect(migrated.length, 17);
+    expect(migrated.length, 18);
     expect(migrated[0].id, PresetStore.builtinNaturalId);
     expect(migrated[1].id, PresetStore.builtinColdWaterId);
     expect(migrated[2].id, PresetStore.builtinHighContrastFilmId);
@@ -2134,7 +2135,8 @@ void main() {
     expect(migrated[13].id, PresetStore.builtinIndikaId);
     expect(migrated[14].id, PresetStore.builtinAbsintheId);
     expect(migrated[15].id, PresetStore.builtinWhaleId);
-    expect(migrated[16].id, 'custom_keep');
+    expect(migrated[16].id, PresetStore.builtinTraumaId);
+    expect(migrated[17].id, 'custom_keep');
     expect(migrated.any((p) => p.id == PresetStore.builtinKodak400Id), isFalse);
 
     // 3. Stray light tolerance logStrength = 2.45 puts midpoint t=0.5 cleanly at 0.350
@@ -5208,7 +5210,9 @@ void main() {
     );
     await tester.pumpAndSettle();
 
-    // Directly in Imaging -> SpectralWheelInitializer -> Sensory sub-tab (Round-51 default)
+    // Round-211: EditorPage opens on Restore by default; switch to Imaging to test SpectralWheelInitializer
+    await tester.tap(find.byKey(const ValueKey<String>('editor_tab_layers')));
+    await tester.pumpAndSettle();
     expect(find.byType(SpectralWheelInitializer), findsOneWidget);
     expect(find.byKey(const ValueKey<String>('spectral_ribbon_canvas')), findsOneWidget);
     expect(find.byType(StyleStackPanel), findsNothing);
@@ -7435,7 +7439,9 @@ void main() {
     );
     await tester.pumpAndSettle();
 
-    // Default tab is Sensory, assemble icon is square
+    // Round-211: EditorPage opens on Restore by default; switch to Imaging -> default sub-tab is Sensory
+    await tester.tap(find.byKey(const ValueKey<String>('editor_tab_layers')));
+    await tester.pumpAndSettle();
     expect(find.byKey(const ValueKey<String>('spectral_ribbon_canvas')), findsOneWidget);
     expect(find.byIcon(Icons.crop_square_rounded), findsOneWidget);
 
@@ -7511,9 +7517,10 @@ void main() {
     );
 
     // Add currently previewed Film preset as temporary lightplate
+    final panelFinder = find.byType(LightfilmPresetPanel);
     await tester.tap(addTempBtn);
     await tester.pumpAndSettle();
-    expect(find.text('0'), findsOneWidget);
+    expect(find.descendant(of: panelFinder, matching: find.text('0')), findsOneWidget);
 
     // Tap Film row again -> deselects (apply check disappears) and restores pre-panel state
     await tester.tap(filmRow);
@@ -7526,10 +7533,10 @@ void main() {
     // Two-tap clear temporary lightplates: 1st tap arms only (use pump < 3.5s so disarm timer does not expire), 2nd tap clears all
     await tester.tap(clearTempBtn);
     await tester.pump(const Duration(milliseconds: 120));
-    expect(find.text('0'), findsOneWidget);
+    expect(find.descendant(of: panelFinder, matching: find.text('0')), findsOneWidget);
     await tester.tap(clearTempBtn);
     await tester.pumpAndSettle();
-    expect(find.text('0'), findsNothing);
+    expect(find.descendant(of: panelFinder, matching: find.text('0')), findsNothing);
 
     // Close panel -> undo must still be disabled (0 history entries added by panel actions)
     await tester.tap(find.byKey(const ValueKey<String>('editor_preset_toggle_btn')));
@@ -8195,6 +8202,7 @@ void main() {
         PresetStore.builtinIndikaId,
         PresetStore.builtinAbsintheId,
         PresetStore.builtinWhaleId,
+        PresetStore.builtinTraumaId,
       ],
     );
     final l10nZh = await AppLocalizations.delegate.load(const Locale('zh'));
@@ -8227,6 +8235,8 @@ void main() {
     expect(PresetStore.displayName(builtins[14], l10nEn), 'Absinthe');
     expect(PresetStore.displayName(builtins[15], l10nZh), '鲸');
     expect(PresetStore.displayName(builtins[15], l10nEn), 'Whale');
+    expect(PresetStore.displayName(builtins[16], l10nZh), '创伤');
+    expect(PresetStore.displayName(builtins[16], l10nEn), 'Trauma');
     const imagingIds = {
       PresetStore.builtinVividId,
       PresetStore.builtinZeroDegreeId,
@@ -8235,6 +8245,7 @@ void main() {
       PresetStore.builtinGoldLeafId,
       PresetStore.builtinAbsintheId,
       PresetStore.builtinWhaleId,
+      PresetStore.builtinTraumaId,
     };
     for (final p in builtins) {
       if (imagingIds.contains(p.id)) {
@@ -8423,7 +8434,6 @@ void main() {
     expect(foundGreenBorder, isTrue);
   });
 
-
   test('Round-72: auto-generates missing covers and regenerates on reference/preset version change', () async {
     final tmpDir = Directory.systemTemp.createTempSync('pm_round72_covers_');
     addTearDown(() => tmpDir.deleteSync(recursive: true));
@@ -8465,8 +8475,8 @@ void main() {
       },
     );
 
-    // All 16 builtins + CustomMissingCover = 17 generated; CustomPhotoCover skipped
-    expect(count1, 17);
+    // All 17 builtins + CustomMissingCover = 18 generated; CustomPhotoCover skipped
+    expect(count1, 18);
     expect(renderedIdsPass1, contains(PresetStore.builtinTomatoSoupId));
     expect(renderedIdsPass1, contains(savedMissing.preset.id));
     expect(renderedIdsPass1, isNot(contains(savedCustomPhoto.preset.id)));
@@ -8498,7 +8508,7 @@ void main() {
         return fakePng;
       },
     );
-    expect(count3, 17);
+    expect(count3, 18);
     expect(renderedIdsPass3, contains(PresetStore.builtinNaturalId));
     expect(renderedIdsPass3, contains(savedMissing.preset.id));
     expect(renderedIdsPass3, isNot(contains(savedCustomPhoto.preset.id)));
@@ -8974,7 +8984,6 @@ void main() {
       expect(rawImages.any((r) => identical(r.image, roiImg)), isTrue);
     },
   );
-
   test('CameraPage shutter groove glows red while capturing regardless of flash state', () {
     const red = Color(0xFFFF2A3B);
     const green = Color(0xFF00E676);
@@ -9226,9 +9235,13 @@ void main() {
       expect(panel.thumbnailBaseDocument!.print.dynamicRangeStops, closeTo(12.0, 1e-6));
 
       // Deselect Indika by tapping again -> reverts to baseline
-      await tester.ensureVisible(find.byKey(const ValueKey<String>('preset_row_builtin_indika')));
+      final reopenedScrollable = find.descendant(
+        of: find.byType(LightfilmPresetPanel),
+        matching: find.byType(Scrollable),
+      ).first;
+      await tester.scrollUntilVisible(indikaRow, 180.0, scrollable: reopenedScrollable);
       await tester.pump();
-      await tester.tap(find.byKey(const ValueKey<String>('preset_row_builtin_indika')));
+      await tester.tap(indikaRow);
       await tester.pump(); await tester.pump(const Duration(milliseconds: 300));
       panel = tester.widget<LightfilmPresetPanel>(find.byType(LightfilmPresetPanel));
       expect(panel.selectedPresetId, isNull);
@@ -9267,11 +9280,11 @@ void main() {
       expect(panel.selectedPresetId, isNull);
       expect(panel.currentDocument.print.dynamicRangeStops, closeTo(12.0, 1e-6));
 
-      final reopenedScrollable = find.descendant(
+      final applyScrollable = find.descendant(
         of: find.byType(LightfilmPresetPanel),
         matching: find.byType(Scrollable),
       ).first;
-      await tester.scrollUntilVisible(indikaRow, 180.0, scrollable: reopenedScrollable);
+      await tester.scrollUntilVisible(indikaRow, 180.0, scrollable: applyScrollable);
       await tester.pump();
       await tester.tap(indikaRow);
       await tester.pump(); await tester.pump(const Duration(milliseconds: 300));
@@ -9435,11 +9448,12 @@ void main() {
 
   test('Round-98: exposure defaults, fallback deserialization & zoom decode edge', () {
     final doc = EditDocument.defaults();
-    // 1. Restore defaults to Manual (original light intensity) with 0.0 EV
-    expect(doc.input.autoExposureMode, InputMeteringMode.manual);
+    // 1. Restore defaults to SceneAverage (Round 211 unified average metering) with 0.0 EV
+    expect(doc.input.autoExposureMode, InputMeteringMode.sceneAverage);
     expect(doc.input.exposureEv, closeTo(0.0, 1e-9));
-    expect(InputMeteringMode.fromWire('unknown_value'), InputMeteringMode.manual);
-    expect(InputMeteringMode.fromWire(null), InputMeteringMode.manual);
+    expect(InputMeteringMode.fromWire('unknown_value'), InputMeteringMode.sceneAverage);
+    expect(InputMeteringMode.fromWire(null), InputMeteringMode.sceneAverage);
+    expect(InputMeteringMode.fromWire('manual'), InputMeteringMode.manual);
 
     // 2. Print defaults to SceneAverage; VirtualGreyCard removed; unknown falls back to default
     expect(doc.print.autoExposureMode, AutoExposureMode.sceneAverage);
@@ -9748,9 +9762,9 @@ void main() {
     },
   );
 
-  test('Round-192 default input metering stays Manual while camera capture can override to SceneAverage', () {
+  test('Round-192 default input metering unifies to SceneAverage while explicit Manual still round-trips', () {
     final defaultDoc = EditDocument.defaults();
-    expect(defaultDoc.input.autoExposureMode, InputMeteringMode.manual);
+    expect(defaultDoc.input.autoExposureMode, InputMeteringMode.sceneAverage);
     expect(defaultDoc.print.autoExposureMode, AutoExposureMode.sceneAverage);
 
     final cameraDoc = defaultDoc.copyWith(

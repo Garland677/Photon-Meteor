@@ -397,6 +397,9 @@ class AppLocalizationsEn extends AppLocalizations {
   String get presetAbsintheName => 'Absinthe';
 
   @override
+  String get presetTraumaName => 'Trauma';
+
+  @override
   String get filmModalTitle => 'Packaged Lightplates';
 
   @override

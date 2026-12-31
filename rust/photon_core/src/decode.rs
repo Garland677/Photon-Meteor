@@ -6684,16 +6684,16 @@ mod hot_pixel_tests {
         assert!((sig_clean - 0.20).abs() < 0.02);
         assert!(snr_clean > 35.0, "clean SNR should be >35 dB, got {snr_clean}");
 
-        // Noisy Bayer (signal ~0.12, heavy noise std ~0.045 -> ~8.5 dB < 9.0 dB threshold)
+        // Noisy Bayer (signal ~0.12, heavy noise std ~0.056 -> ~6.6 dB < 7.5 dB threshold)
         let mut noisy = vec![0.12_f32; w * h];
         for p in &mut noisy {
-            let n = (next_u() + next_u() + next_u()) * 0.095;
+            let n = (next_u() + next_u() + next_u()) * 0.115;
             *p += n;
         }
         let (snr_noisy, _, _, cnt_noisy) =
             estimate_bayer_snr_from_linear_slice(&noisy, w, h, false, None);
         assert!(cnt_noisy >= 1000);
-        assert!(snr_noisy < 9.0, "noisy SNR should be <9.0 dB, got {snr_noisy}");
+        assert!(snr_noisy < 7.5, "noisy SNR should be <7.5 dB, got {snr_noisy}");
     }
 
     #[test]
